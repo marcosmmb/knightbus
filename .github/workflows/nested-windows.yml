@@ -24,6 +24,7 @@ permissions:
   actions: read
 jobs:
   payload:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[image-prep]')
     runs-on: windows-2022
     timeout-minutes: 15
     steps:

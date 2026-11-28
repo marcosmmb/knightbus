@@ -19,6 +19,7 @@ POLL_SECONDS = 5
 SCREENSHOT_SECONDS = 120
 MAX_RESULT_BYTES = 1024 * 1024
 PACKET_HEADER_BYTES = 96  # Ethernet/IP/TCP headers; avoid capturing full payloads.
+SHUTDOWN_SECONDS = 120
 REQUIRED_NATIVE_ASSERTIONS = frozenset({
     "windows_guest_booted_and_reached_host",
     "signed_driver_controller_started_in_guest",
@@ -36,7 +37,7 @@ REQUIRED_NATIVE_ASSERTIONS = frozenset({
 
 
 def screenshot_guest(monitor, root):
-    screenshot = root / "guest-screen.ppm"
+    screenshot = root / "guest-screen.png"
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(POLL_SECONDS)
         sock.connect(str(monitor))
@@ -44,7 +45,7 @@ def screenshot_guest(monitor, root):
             json.loads(connection.readline())  # QMP greeting.
             for request in [
                 {"execute": "qmp_capabilities"},
-                {"execute": "screendump", "arguments": {"filename": str(screenshot)}},
+                {"execute": "screendump", "arguments": {"filename": str(screenshot), "format": "png"}},
                 {"execute": "query-status"},
                 {"execute": "query-blockstats"},
                 {"execute": "human-monitor-command", "arguments": {"command-line": "info registers"}},
@@ -59,8 +60,6 @@ def screenshot_guest(monitor, root):
                         break
                 if request["execute"].startswith("query-") or request["execute"] == "human-monitor-command":
                     (root / f'qemu-{request["execute"]}.json').write_text(json.dumps(response))
-    subprocess.run(["sips", "-s", "format", "png", str(screenshot), "--out", str(root / "guest-screen.png")],
-                   check=True, capture_output=True, timeout=POLL_SECONDS)
 
 
 def main():
@@ -136,20 +135,23 @@ def main():
     if not qemu:
         raise RuntimeError("QEMU is not installed")
     accelerator = os.environ.get("QEMU_ACCEL", "hvf")
-    if accelerator not in ("hvf", "tcg"):
+    if accelerator not in ("hvf", "tcg", "kvm"):
         raise ValueError("Unsupported experiment accelerator")
-    cpu = "host" if accelerator == "hvf" else "max"
-    acceleration = "hvf" if accelerator == "hvf" else "tcg,thread=multi"
+    cpu = "max" if accelerator == "tcg" else "host"
+    acceleration = "tcg,thread=multi" if accelerator == "tcg" else accelerator
+    persist_boot = os.environ.get("PERSIST_GUEST_BOOT") == "1"
     legacy = os.environ.get("QEMU_PROFILE") == "legacy"
     if legacy and accelerator == "tcg":
         cpu = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"
     command = [qemu, "-machine", "pc" if legacy else "q35", "-accel", acceleration, "-cpu", cpu,
                "-smp", str(1 if legacy else GUEST_CPUS),
                "-m", str(GUEST_MEMORY_MIB), "-drive", f"file={image},format=vpc,if=ide",
-               "-snapshot", "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
+               "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
                "-object", f"filter-dump,id=nettrace,netdev=net0,file={root / 'guest-network.pcap'},maxlen={PACKET_HEADER_BYTES}",
                "-display", "none", "-serial", f"file:{root / 'serial.log'}",
                "-qmp", f"unix:{monitor},server=on,wait=off", "-rtc", "base=utc"]
+    if not persist_boot:
+        command.append("-snapshot")
     with (root / "qemu.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -167,6 +169,10 @@ def main():
                         print(f"Screenshot unavailable: {error}", flush=True)
                     print("Waiting for Windows guest", flush=True)
                     next_screenshot = time.monotonic() + SCREENSHOT_SECONDS
+            if persist_boot:
+                process.wait(timeout=SHUTDOWN_SECONDS)
+                if process.returncode != 0:
+                    raise RuntimeError("Prepared Windows image did not shut down cleanly")
         except Exception as error:
             result["error"] = str(error)
         finally:

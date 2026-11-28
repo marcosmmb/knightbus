@@ -1,0 +1,79 @@
+name: Prepare booted Windows guest
+on:
+  push:
+    branches: [ci/cross-platform-forwarding-e2e]
+    paths: [.github/workflows/prime-windows.yml, tests/ci/prime-windows-guest.ps1]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      QEMU_ACCEL: kvm
+      QEMU_PROFILE: legacy
+      PERSIST_GUEST_BOOT: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare hardware-accelerated image setup
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y qemu-system-x86
+          echo "PROBE_DIR=$RUNNER_TEMP/guest-prime" >> "$GITHUB_ENV"
+          echo "WINDOWS_VHD=$RUNNER_TEMP/guest-image/windows.vhd" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/guest-prime"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-evaluation-guest
+          path: ${{ runner.temp }}/guest-image
+          run-id: 46124227997
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: guest-payload
+          path: ${{ env.PROBE_DIR }}
+          run-id: 46126029699
+          github-token: ${{ github.token }}
+      - name: Supply first-boot preparation task
+        run: |
+          python - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+          root = Path(os.environ['PROBE_DIR'])
+          with zipfile.ZipFile(root / 'guest-payload.zip') as source, zipfile.ZipFile(root / 'payload.zip', 'w', zipfile.ZIP_DEFLATED) as target:
+              for entry in source.infolist():
+                  if entry.filename not in ('native-test.ps1', 'hid-reader.cs', 'knightbus-windows-importer.exe'):
+                      target.writestr(entry, source.read(entry))
+              target.write('tests/ci/prime-windows-guest.ps1', 'native-test.ps1')
+          PY
+      - name: Complete Windows setup and shut down cleanly
+        run: |
+          python tests/ci/guest_probe.py
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          result = json.loads((Path(os.environ['PROBE_DIR']) / 'guest-result.json').read_text())
+          assert 'windows_startup_test_task_installed' in result['assertions']
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-prebooted-guest
+          path: ${{ env.WINDOWS_VHD }}
+          compression-level: 1
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-first-boot-evidence
+          path: |
+            ${{ env.PROBE_DIR }}/*.json
+            ${{ env.PROBE_DIR }}/*.log
+            ${{ env.PROBE_DIR }}/*.png
+            ${{ env.PROBE_DIR }}/*.pcap
+          retention-days: 1
