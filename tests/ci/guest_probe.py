@@ -18,6 +18,21 @@ GUEST_TIMEOUT_SECONDS = 1200
 POLL_SECONDS = 5
 SCREENSHOT_SECONDS = 120
 MAX_RESULT_BYTES = 1024 * 1024
+PACKET_HEADER_BYTES = 96  # Ethernet/IP/TCP headers; avoid capturing full payloads.
+REQUIRED_NATIVE_ASSERTIONS = frozenset({
+    "windows_guest_booted_and_reached_host",
+    "signed_driver_controller_started_in_guest",
+    "fresh_identities_paired_in_both_real_hosts",
+    "real_windows_importer_attached_over_knightbus_tls",
+    "windows_hid_vid_pid_enumerated",
+    "windows_control_input_payload_exact",
+    "windows_interrupt_input_payload_exact",
+    "windows_control_output_echo_exact",
+    "windows_interrupt_output_completed",
+    "windows_interrupt_round_trip_payload_exact",
+    "windows_hid_device_removed_after_detach",
+    "native_windows_importer_budget_zero_after_detach",
+})
 
 
 def screenshot_guest(monitor, root):
@@ -31,6 +46,8 @@ def screenshot_guest(monitor, root):
                 {"execute": "qmp_capabilities"},
                 {"execute": "screendump", "arguments": {"filename": str(screenshot)}},
                 {"execute": "query-status"},
+                {"execute": "query-blockstats"},
+                {"execute": "human-monitor-command", "arguments": {"command-line": "info registers"}},
             ]:
                 connection.write(json.dumps(request).encode() + b"\n")
                 connection.flush()
@@ -40,7 +57,8 @@ def screenshot_guest(monitor, root):
                         raise RuntimeError(f"QEMU monitor: {response}")
                     if "return" in response:
                         break
-            (root / "qemu-status.json").write_text(json.dumps(response))
+                if request["execute"].startswith("query-") or request["execute"] == "human-monitor-command":
+                    (root / f'qemu-{request["execute"]}.json').write_text(json.dumps(response))
     subprocess.run(["sips", "-s", "format", "png", str(screenshot), "--out", str(root / "guest-screen.png")],
                    check=True, capture_output=True, timeout=POLL_SECONDS)
 
@@ -99,6 +117,11 @@ def main():
                 self.wfile.write(response)
                 return
             result = incoming
+            if native and result.get("passed"):
+                missing = REQUIRED_NATIVE_ASSERTIONS.difference(result.get("assertions", []))
+                if missing:
+                    result["passed"] = False
+                    result["error"] = f"Guest omitted required native assertions: {sorted(missing)}"
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"OK")
@@ -117,9 +140,14 @@ def main():
         raise ValueError("Unsupported experiment accelerator")
     cpu = "host" if accelerator == "hvf" else "max"
     acceleration = "hvf" if accelerator == "hvf" else "tcg,thread=multi"
-    command = [qemu, "-machine", "q35", "-accel", acceleration, "-cpu", cpu, "-smp", str(GUEST_CPUS),
+    legacy = os.environ.get("QEMU_PROFILE") == "legacy"
+    if legacy and accelerator == "tcg":
+        cpu = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"
+    command = [qemu, "-machine", "pc" if legacy else "q35", "-accel", acceleration, "-cpu", cpu,
+               "-smp", str(1 if legacy else GUEST_CPUS),
                "-m", str(GUEST_MEMORY_MIB), "-drive", f"file={image},format=vpc,if=ide",
                "-snapshot", "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
+               "-object", f"filter-dump,id=nettrace,netdev=net0,file={root / 'guest-network.pcap'},maxlen={PACKET_HEADER_BYTES}",
                "-display", "none", "-serial", f"file:{root / 'serial.log'}",
                "-qmp", f"unix:{monitor},server=on,wait=off", "-rtc", "base=utc"]
     with (root / "qemu.log").open("w") as log:
@@ -155,7 +183,7 @@ def main():
                     native.close()
                 except Exception as error:
                     result["passed"] = False
-                    result["error"] = str(error)
+                    result["cleanup_error"] = str(error)
                 result.setdefault("assertions", []).extend(native.assertions)
     (root / "guest-result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)

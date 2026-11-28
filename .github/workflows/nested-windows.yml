@@ -11,6 +11,11 @@ on:
         type: choice
         options: [tcg, hvf]
         default: tcg
+      profile:
+        description: Virtual PC configuration
+        type: choice
+        options: [legacy, modern]
+        default: legacy
   push:
     branches: [ci/cross-platform-forwarding-e2e]
     paths: [.github/workflows/nested-windows.yml, tests/ci/guest_probe.py, tests/ci/native_host.py, tests/ci/native-test.ps1, tests/ci/hid-reader.cs]
@@ -65,6 +70,7 @@ jobs:
       IMAGE_RUN: ${{ inputs.image_run || '46124227997' }}
       NATIVE_E2E: '1'
       QEMU_ACCEL: ${{ inputs.accelerator || 'tcg' }}
+      QEMU_PROFILE: ${{ inputs.profile || 'legacy' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -117,7 +123,7 @@ jobs:
           CHECKPOINT_SECONDS = 180
           POLL_SECONDS = 5
           deadline = time.monotonic() + CHECKPOINT_SECONDS
-          while time.monotonic() < deadline and not (root / 'exit-code').exists() and not (root / 'guest-screen.png').exists():
+          while time.monotonic() < deadline and not (root / 'exit-code').exists():
               time.sleep(POLL_SECONDS)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -127,6 +133,7 @@ jobs:
             ${{ env.PROBE_DIR }}/*.png
             ${{ env.PROBE_DIR }}/*.log
             ${{ env.PROBE_DIR }}/*.json
+            ${{ env.PROBE_DIR }}/*.pcap
           retention-days: 1
       - name: Await native end-to-end assertions
         shell: bash
@@ -153,4 +160,5 @@ jobs:
             ${{ env.PROBE_DIR }}/*.json
             ${{ env.PROBE_DIR }}/*.log
             ${{ env.PROBE_DIR }}/*.png
+            ${{ env.PROBE_DIR }}/*.pcap
           retention-days: 7
