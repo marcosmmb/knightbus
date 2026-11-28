@@ -97,6 +97,9 @@ impl Drop for Service {
     }
 }
 fn property(entry: u32, key: &'static std::ffi::CStr) -> Option<u64> {
+    u64::try_from(signed_property(entry, key)?).ok()
+}
+fn signed_property(entry: u32, key: &'static std::ffi::CStr) -> Option<i64> {
     // SAFETY: retained CF values, checked dynamic type, fixed UTF-8 keys.
     unsafe {
         let name = CFStringCreateWithCString(ptr::null(), key.as_ptr(), CF_STRING_ENCODING_UTF8);
@@ -112,8 +115,16 @@ fn property(entry: u32, key: &'static std::ffi::CStr) -> Option<u64> {
         let valid = CFGetTypeID(value) == CFNumberGetTypeID()
             && CFNumberGetValue(value, CF_NUMBER_SINT64, &mut n);
         CFRelease(value);
-        if valid { u64::try_from(n).ok() } else { None }
+        valid.then_some(n)
     }
+}
+
+fn port_location(value: i64) -> Option<u32> {
+    // IOKit may sign-extend the 32-bit locationID (e.g. ports on a
+    // controller with the high bit set). Preserve its unsigned bit pattern.
+    u32::try_from(value)
+        .ok()
+        .or_else(|| i32::try_from(value).ok().map(|signed| signed as u32))
 }
 
 /// Physical selector. Registry ID is an incarnation token, not an authorization
@@ -170,7 +181,7 @@ fn identity(entry: &Service) -> Option<Identity> {
     // IOUSBHostConnectionSpeed differs from the legacy Device Speed enum.
     Some(Identity {
         registry_id,
-        location: property(entry.0, c"locationID")? as u32,
+        location: port_location(signed_property(entry.0, c"locationID")?)?,
         vendor: property(entry.0, c"idVendor")? as u16,
         product: property(entry.0, c"idProduct")? as u16,
         speed: match HostSpeed(u32::try_from(property(entry.0, c"USBSpeed")?).ok()?) {
@@ -1173,6 +1184,18 @@ impl Identity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn location_ids_preserve_high_bit_without_truncating_wider_values() {
+        const HIGH_PORT: u32 = 0x8010_0000;
+        assert_eq!(super::port_location(i64::from(HIGH_PORT)), Some(HIGH_PORT));
+        assert_eq!(
+            super::port_location(i64::from(HIGH_PORT as i32)),
+            Some(HIGH_PORT)
+        );
+        assert_eq!(super::port_location(0x0790_0000), Some(0x0790_0000));
+        assert_eq!(super::port_location(i64::from(u32::MAX) + 1), None);
+        assert_eq!(super::port_location(i64::from(i32::MIN) - 1), None);
+    }
     #[test]
     fn disconnected_user_client_port_retires_the_device_generation() {
         // Rejected enqueue observed after physical unplug in

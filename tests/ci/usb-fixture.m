@@ -218,7 +218,6 @@ static void interest(void *context, io_service_t service, uint32_t message, void
         if (endpoint.endpointState != IOUSBHostCIEndpointStateActive || !message || !(message->control & IOUSBHostCIMessageControlValid)) return;
         NSUInteger length = 0;
         IOUSBHostCIMessageStatus status = IOUSBHostCIMessageStatusSuccess;
-        NSLog(@"transfer endpoint=%lu type=%u length=%u flags=%x", (unsigned long)endpoint.endpointAddress, messageType(message), message->data0, message->control);
         switch (messageType(message)) {
             case IOUSBHostCIMessageTypeSetupTransfer:
                 if (![self setup:message->data1]) status = IOUSBHostCIMessageStatusStallError;
