@@ -125,6 +125,10 @@ def main():
         except Exception as error:
             result["error"] = str(error)
         finally:
+            registry_dump = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w", "0"], capture_output=True, text=True, timeout=OPERATION_SECONDS)
+            (root / "usb-registry.txt").write_text(registry_dump.stdout + registry_dump.stderr)
+            registry_dump = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w", "0"], capture_output=True, text=True, timeout=OPERATION_SECONDS)
+            (root / "usb-host-devices.txt").write_text(registry_dump.stdout + registry_dump.stderr)
             for process in (exporter, fixture):
                 if process and process.poll() is None:
                     subprocess.run(["sudo", "kill", str(process.pid)], check=False, timeout=OPERATION_SECONDS)
