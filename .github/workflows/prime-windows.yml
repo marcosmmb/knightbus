@@ -2,7 +2,7 @@ name: Prepare booted Windows guest
 on:
   push:
     branches: [ci/cross-platform-forwarding-e2e]
-    paths: [.github/workflows/prime-windows.yml, tests/ci/prime-windows-guest.ps1]
+    paths: [.github/workflows/prime-windows.yml, tests/ci/prime-windows-guest.ps1, tests/ci/trace-guest-install.ps1]
   workflow_dispatch:
 permissions:
   contents: read
@@ -48,9 +48,13 @@ jobs:
           root = Path(os.environ['PROBE_DIR'])
           with zipfile.ZipFile(root / 'guest-payload.zip') as source, zipfile.ZipFile(root / 'payload.zip', 'w', zipfile.ZIP_DEFLATED) as target:
               for entry in source.infolist():
+                  if entry.filename == 'install-driver.ps1':
+                      target.writestr('install-driver-real.ps1', source.read(entry))
+                      continue
                   if entry.filename not in ('native-test.ps1', 'hid-reader.cs', 'knightbus-windows-importer.exe'):
                       target.writestr(entry, source.read(entry))
               target.write('tests/ci/prime-windows-guest.ps1', 'native-test.ps1')
+              target.write('tests/ci/trace-guest-install.ps1', 'install-driver.ps1')
           PY
       - name: Complete Windows setup and shut down cleanly
         run: |

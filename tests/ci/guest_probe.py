@@ -93,7 +93,7 @@ def main():
 
         def do_POST(self):
             nonlocal result
-            if self.path not in ("/result", "/enroll"):
+            if self.path not in ("/result", "/enroll", "/progress"):
                 self.send_error(404)
                 return
             length = int(self.headers.get("Content-Length", "0"))
@@ -101,6 +101,14 @@ def main():
                 self.send_error(413)
                 return
             incoming = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+            if self.path == "/progress":
+                with (root / "guest-progress.log").open("a") as log:
+                    log.write(json.dumps(incoming) + "\n")
+                print(f"Guest progress: {incoming}", flush=True)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"OK")
+                return
             if self.path == "/enroll":
                 try:
                     if not native:
