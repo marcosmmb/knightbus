@@ -24,6 +24,7 @@ class NativeHost:
         self.logs = []
         self.assertions = []
         self.exporter = None
+        self.shutdown_confirmed = False
 
     def command(self, *args):
         completed = subprocess.run(["sudo", str(self.executable), *map(str, args)],
@@ -88,11 +89,15 @@ class NativeHost:
 
     def close(self):
         try:
-            if self.exporter is not None and self.exporter.poll() is None:
+            if self.exporter is not None and not self.shutdown_confirmed:
+                exit_code = self.exporter.poll()
+                if exit_code is not None:
+                    raise RuntimeError(f"Exporter exited before managed shutdown (exit code {exit_code})")
                 self.command("manage", self.management, "shutdown")
                 self.exporter.wait(timeout=COMMAND_SECONDS)
                 if self.exporter.returncode != 0:
                     raise RuntimeError("Exporter did not shut down cleanly")
+                self.shutdown_confirmed = True
                 self.assertions.append("native_macos_exporter_shutdown_completed")
         finally:
             for process in reversed(self.processes):
