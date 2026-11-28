@@ -4,7 +4,7 @@ on:
     branches: [ci/cross-platform-forwarding-e2e]
     paths:
       - .github/workflows/native-tailscale.yml
-      - tests/ci/hosted_native.py
+      - tests/ci/**
   workflow_dispatch:
 permissions:
   contents: read

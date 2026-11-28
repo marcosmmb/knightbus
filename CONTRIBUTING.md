@@ -50,6 +50,43 @@ one local toolchain and OS; desktop, UI, installer and fuzz checks are separate.
 Ordinary workspace tests need no USB hardware or administrator access. Generated
 API docs describe individual types and methods; keep those comments beside the code.
 
+## Native USB CI
+
+The native USB workflows use disposable GitHub-hosted runners. A macOS fixture
+creates an OS-visible USB HID peripheral through IOUSBHostControllerInterface;
+the real macOS exporter captures it. The Windows test installs the pinned,
+signed USB/IP controller and runs the real importer. Windows HID API calls
+check control and interrupt transfers, payload integrity, device removal, and
+resource cleanup. These tests exercise the native adapters without physical USB
+hardware. The fixture implements peripheral behavior, not forwarding logic.
+
+The two runners communicate over Tailscale using the normal KnightBus TLS
+connection. Configure repository variables `TS_CLIENT_ID` and `TS_AUDIENCE`
+for a Tailscale OIDC trust credential with Auth Keys write access and
+`tag:knightbus-ci`. Grant tagged peers TCP access to ports 39472 (test
+coordination), 39473 (KnightBus data), and 39474 (KnightBus control).
+The credential's subject must match GitHub's actual repository identity and the
+workflow event. Inspect the repository's subject prefix with:
+
+```sh
+gh api repos/OWNER/REPOSITORY/actions/oidc/customization/sub
+```
+
+Newer GitHub subjects include permanent owner and repository IDs. The Tailscale
+action authenticates with short-lived GitHub tokens and removes its temporary
+nodes during job cleanup. Client binaries are cached; the first macOS run builds
+the client from source. The workflows preserve the hosted Mac's DNS settings
+and address peers by their overlay IPs.
+
+Each native job uploads its assertion results and diagnostic logs. Private
+identity keys are excluded. The macOS component workflow also checks native
+transfers independently, without Tailscale. Neither workflow depends on `lab/`.
+Native fixtures require privileges provided by the hosted runner images; they
+are separate from the unprivileged workspace tests. Current device coverage is
+a vendor-defined USB 2 full-speed HID peripheral with control and interrupt
+IN/OUT endpoints. Bulk, isochronous, desktop UI, and physical-hardware behavior
+require separate coverage.
+
 ## Packaging
 
 On macOS or Windows, `make package` builds the real app and daemon, then creates
