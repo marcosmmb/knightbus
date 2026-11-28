@@ -59,6 +59,11 @@ static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
     return (message->control & IOUSBHostCIMessageControlType) >> IOUSBHostCIMessageControlTypePhase;
 }
 
+static void interest(void *context, io_service_t service, uint32_t message, void *argument) {
+    (void)context; (void)service;
+    NSLog(@"controller notification message=%x argument=%p", message, argument);
+}
+
 @interface Fixture : NSObject
 @property IOUSBHostControllerInterface *controller;
 @property IOUSBHostCIDeviceStateMachine *device;
@@ -108,7 +113,7 @@ static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
                     if ([endpoint processDoorbell:bells[index] error:NULL]) [self drain:endpoint];
                 }
             }
-        } interestHandler:NULL];
+        } interestHandler:interest];
     if (!self.controller) { NSLog(@"controller creation failed: %@", error); return NO; }
     NSLog(@"fixture controller ready; VID=1209 PID=4b01");
     return YES;
@@ -154,8 +159,10 @@ static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
         IOUSBHostCIEndpointStateMachine *endpoint = [[IOUSBHostCIEndpointStateMachine alloc]
             initWithInterface:host command:&command error:&error];
         if (endpoint) {
-            self.endpoints[@(endpoint.endpointAddress)] = endpoint;
             success = [endpoint respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:&error];
+            NSUInteger address = (command.data0 & IOUSBHostCICommandMessageData0EndpointAddress) >> IOUSBHostCICommandMessageData0EndpointAddressPhase;
+            self.endpoints[@(address)] = endpoint;
+            NSLog(@"created endpoint selector=%lu address=%lu state=%u", (unsigned long)address, (unsigned long)endpoint.endpointAddress, endpoint.endpointState);
         }
     } else {
         for (NSNumber *key in self.endpoints.allKeys) {
