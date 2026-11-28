@@ -1,4 +1,4 @@
-"""Boot the official Windows guest with QEMU/HVF and collect native-driver evidence."""
+"""Boot the official Windows guest with QEMU and collect native USB evidence."""
 import http.server
 import json
 import os

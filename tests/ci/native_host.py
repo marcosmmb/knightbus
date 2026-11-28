@@ -25,9 +25,11 @@ class NativeHost:
         self.exporter = None
 
     def command(self, *args):
-        return subprocess.run(["sudo", str(self.executable), *map(str, args)],
-                              capture_output=True, text=True, check=True,
-                              timeout=COMMAND_SECONDS).stdout.strip()
+        completed = subprocess.run(["sudo", str(self.executable), *map(str, args)],
+                                   capture_output=True, text=True, timeout=COMMAND_SECONDS)
+        if completed.returncode:
+            raise RuntimeError(f"Native exporter {args[0]} failed: {completed.stderr.strip()}")
+        return completed.stdout.strip()
 
     def launch(self, name, command):
         log = (self.root / name).open("w")
