@@ -14,10 +14,35 @@ from native_host import NativeHost
 HTTP_PORT = 39472
 GUEST_MEMORY_MIB = 4096
 GUEST_CPUS = 2
-GUEST_TIMEOUT_SECONDS = 1800
+GUEST_TIMEOUT_SECONDS = 600
 POLL_SECONDS = 5
 SCREENSHOT_SECONDS = 120
 MAX_RESULT_BYTES = 1024 * 1024
+
+
+def screenshot_guest(monitor, root):
+    screenshot = root / "guest-screen.ppm"
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(POLL_SECONDS)
+        sock.connect(str(monitor))
+        with sock.makefile("rwb") as connection:
+            json.loads(connection.readline())  # QMP greeting.
+            for request in [
+                {"execute": "qmp_capabilities"},
+                {"execute": "screendump", "arguments": {"filename": str(screenshot)}},
+                {"execute": "query-status"},
+            ]:
+                connection.write(json.dumps(request).encode() + b"\n")
+                connection.flush()
+                while True:
+                    response = json.loads(connection.readline())
+                    if "error" in response:
+                        raise RuntimeError(f"QEMU monitor: {response}")
+                    if "return" in response:
+                        break
+            (root / "qemu-status.json").write_text(json.dumps(response))
+    subprocess.run(["sips", "-s", "format", "png", str(screenshot), "--out", str(root / "guest-screen.png")],
+                   check=True, capture_output=True, timeout=POLL_SECONDS)
 
 
 def main():
@@ -91,29 +116,21 @@ def main():
                "-m", str(GUEST_MEMORY_MIB), "-drive", f"file={image},format=vpc,if=ide",
                "-snapshot", "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
                "-display", "none", "-serial", f"file:{root / 'serial.log'}",
-               "-monitor", f"unix:{monitor},server=on,wait=off", "-rtc", "base=utc"]
+               "-qmp", f"unix:{monitor},server=on,wait=off", "-rtc", "base=utc"]
     with (root / "qemu.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + GUEST_TIMEOUT_SECONDS
-            next_screenshot = time.monotonic() + SCREENSHOT_SECONDS
+            next_screenshot = time.monotonic() + POLL_SECONDS
             while not completed.wait(POLL_SECONDS):
                 if process.poll() is not None:
                     raise RuntimeError(f"QEMU exited with {process.returncode}: {(root / 'qemu.log').read_text()}")
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Windows guest did not report before deadline")
                 if time.monotonic() >= next_screenshot:
-                    screenshot = root / "guest-screen.ppm"
                     try:
-                        with socket.socket(socket.AF_UNIX) as sock:
-                            sock.settimeout(POLL_SECONDS)
-                            sock.connect(str(monitor))
-                            sock.recv(MAX_RESULT_BYTES)
-                            sock.sendall(f"screendump {screenshot}\n".encode())
-                            sock.recv(MAX_RESULT_BYTES)
-                        if screenshot.exists():
-                            subprocess.run(["sips", "-s", "format", "png", str(screenshot), "--out", str(root / "guest-screen.png")], check=False, capture_output=True, timeout=POLL_SECONDS)
-                    except OSError as error:
+                        screenshot_guest(monitor, root)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         print(f"Screenshot unavailable: {error}", flush=True)
                     print("Waiting for Windows guest", flush=True)
                     next_screenshot = time.monotonic() + SCREENSHOT_SECONDS

@@ -100,7 +100,45 @@ jobs:
         shell: bash
         run: |
           mv "$PROBE_DIR/guest-payload.zip" "$PROBE_DIR/payload.zip"
-          python tests/ci/guest_probe.py
+          nohup bash -c 'python tests/ci/guest_probe.py; result=$?; echo "$result" > "$PROBE_DIR/exit-code"' > "$PROBE_DIR/harness.log" 2>&1 &
+      - name: Wait for first boot evidence
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, time
+          from pathlib import Path
+          root = Path(os.environ['PROBE_DIR'])
+          CHECKPOINT_SECONDS = 180
+          POLL_SECONDS = 5
+          deadline = time.monotonic() + CHECKPOINT_SECONDS
+          while time.monotonic() < deadline and not (root / 'exit-code').exists() and not (root / 'guest-screen.png').exists():
+              time.sleep(POLL_SECONDS)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-boot-checkpoint
+          path: |
+            ${{ env.PROBE_DIR }}/*.png
+            ${{ env.PROBE_DIR }}/*.log
+            ${{ env.PROBE_DIR }}/*.json
+          retention-days: 1
+      - name: Await native end-to-end assertions
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, time
+          from pathlib import Path
+          root = Path(os.environ['PROBE_DIR'])
+          RESULT_SECONDS = 900
+          POLL_SECONDS = 5
+          deadline = time.monotonic() + RESULT_SECONDS
+          while not (root / 'exit-code').exists():
+              if time.monotonic() >= deadline:
+                  raise TimeoutError('Native test did not finish')
+              time.sleep(POLL_SECONDS)
+          print((root / 'harness.log').read_text())
+          raise SystemExit(int((root / 'exit-code').read_text()))
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
