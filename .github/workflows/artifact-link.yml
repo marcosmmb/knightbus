@@ -1,0 +1,39 @@
+name: Hosted runner artifact link experiment
+on:
+  push:
+    branches: [ci/cross-platform-forwarding-e2e]
+    paths: [.github/workflows/artifact-link.yml, tests/ci/artifact-link/**]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  link:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            role: mac
+          - os: windows-2022
+            role: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --prefix tests/ci/artifact-link
+      - uses: ./tests/ci/artifact-link
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LINK_ROLE: ${{ matrix.role }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: artifact-link-result-${{ matrix.role }}
+          path: ${{ runner.temp }}/artifact-link/result.json
+          retention-days: 1
