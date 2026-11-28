@@ -60,6 +60,7 @@ jobs:
           from pathlib import Path
           result = json.loads((Path(os.environ['PROBE_DIR']) / 'guest-result.json').read_text())
           assert 'windows_startup_test_task_installed' in result['assertions']
+          assert 'windows_guest_clean_shutdown' in result['assertions']
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

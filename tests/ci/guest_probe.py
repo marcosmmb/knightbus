@@ -173,7 +173,9 @@ def main():
                 process.wait(timeout=SHUTDOWN_SECONDS)
                 if process.returncode != 0:
                     raise RuntimeError("Prepared Windows image did not shut down cleanly")
+                result.setdefault("assertions", []).append("windows_guest_clean_shutdown")
         except Exception as error:
+            result["passed"] = False
             result["error"] = str(error)
         finally:
             if process.poll() is None:
