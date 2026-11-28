@@ -1,6 +1,7 @@
 name: Native USB over Tailscale
 on:
   push:
+    branches: [main, master]
     paths:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
