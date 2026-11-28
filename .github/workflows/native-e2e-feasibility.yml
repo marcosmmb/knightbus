@@ -49,7 +49,7 @@ jobs:
           path: ${{ env.PROBE_DIR }}/endpoint.json
           retention-days: 1
       - name: Check macOS virtual USB controller permissions
-        if: runner.os == 'macOS'
+        if: always() && runner.os == 'macOS'
         shell: bash
         run: |
           csrutil status | tee "$PROBE_DIR/sip.txt"
@@ -65,7 +65,7 @@ jobs:
           sudo "$PROBE_DIR/controller" > "$PROBE_DIR/controller-entitled-root.json" || true
           cat "$PROBE_DIR"/controller-*.json
       - name: Install the actual pinned Windows driver
-        if: runner.os == 'Windows'
+        if: always() && runner.os == 'Windows'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'

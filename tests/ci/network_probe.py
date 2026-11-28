@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 
 PORT = 39470
 BUFFER_BYTES = 256
@@ -24,8 +23,11 @@ PUBLIC_IP_URL = "https://api.ipify.org"
 
 
 def public_ip():
-    with urllib.request.urlopen(PUBLIC_IP_URL, timeout=IO_TIMEOUT_SECONDS) as response:
-        return str(ipaddress.IPv4Address(response.read(BUFFER_BYTES).decode().strip()))
+    response = subprocess.run(
+        ["curl", "--fail", "--silent", "--show-error", "--max-time", str(PROBE_SECONDS), PUBLIC_IP_URL],
+        check=True, capture_output=True, text=True, timeout=PROBE_SECONDS,
+    )
+    return str(ipaddress.IPv4Address(response.stdout.strip()))
 
 
 def serve(directory):
@@ -39,7 +41,6 @@ def serve(directory):
     (directory / "endpoint.json").write_text(json.dumps({
         "ip": public_ip(), "port": PORT, "token": token,
         "hostname": socket.gethostname(),
-        "local_ips": socket.gethostbyname_ex(socket.gethostname())[2],
     }))
     deadline = time.monotonic() + SERVER_SECONDS
 
