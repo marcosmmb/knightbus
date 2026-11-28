@@ -1,0 +1,91 @@
+name: Hosted Mac Windows guest experiment
+on:
+  workflow_dispatch:
+    inputs:
+      image_run:
+        description: Workflow run containing windows-evaluation-guest
+        required: true
+        default: '46124227997'
+  push:
+    branches: [ci/cross-platform-forwarding-e2e]
+    paths: [.github/workflows/nested-windows.yml, tests/ci/guest_probe.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  payload:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare exact signed driver payload
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = Get-ChildItem 'C:/Program Files (x86)/Windows Kits/10/bin/*/x64/signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+          $env:PATH = $tool.DirectoryName + ';' + $env:PATH
+          @'
+          import os, sys, shutil
+          from pathlib import Path
+          sys.path.insert(0, 'tools')
+          import windows_driver
+          root = Path(os.environ['RUNNER_TEMP']) / 'guest-payload'
+          root.mkdir()
+          shutil.copy('tools/install/install-driver.ps1', root)
+          windows_driver.prepare(root / 'driver', Path(os.environ['RUNNER_TEMP']) / 'driver-cache')
+          shutil.make_archive(str(root), 'zip', root)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Driver preparation failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: guest-payload
+          path: ${{ runner.temp }}/guest-payload.zip
+          retention-days: 1
+  guest:
+    needs: payload
+    runs-on: macos-15-intel
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE_RUN: ${{ inputs.image_run || '46124227997' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare QEMU and output directory
+        shell: bash
+        run: |
+          brew install qemu
+          echo "PROBE_DIR=$RUNNER_TEMP/guest-probe" >> "$GITHUB_ENV"
+          echo "WINDOWS_VHD=$RUNNER_TEMP/guest-image/windows.vhd" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/guest-probe"
+          df -h
+      - name: Wait for prepared evaluation image
+        shell: bash
+        run: gh run watch "$IMAGE_RUN" --interval 30
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-evaluation-guest
+          path: ${{ runner.temp }}/guest-image
+          run-id: ${{ env.IMAGE_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: guest-payload
+          path: ${{ env.PROBE_DIR }}
+      - name: Boot native Windows and install real driver
+        shell: bash
+        run: |
+          mv "$PROBE_DIR/guest-payload.zip" "$PROBE_DIR/payload.zip"
+          python tests/ci/guest_probe.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: nested-windows-evidence
+          path: |
+            ${{ env.PROBE_DIR }}/*.json
+            ${{ env.PROBE_DIR }}/*.log
+            ${{ env.PROBE_DIR }}/*.png
+          retention-days: 7
