@@ -45,6 +45,7 @@ pub fn configuration(bytes: &[u8]) -> Result<Configuration> {
                 if len != usb::interface::BYTES
                     || result.interfaces.len() == limits::MAX_INTERFACE_ALTERNATES
                     || usize::from(d[usb::interface::ENDPOINTS]) > usb::MAX_ENDPOINTS
+                    || d[usb::interface::NUMBER] >= bytes[usb::configuration::INTERFACES]
                     || result.interfaces.iter().any(|i| {
                         i.number == d[usb::interface::NUMBER]
                             && i.alternate == d[usb::interface::ALTERNATE]
@@ -80,6 +81,7 @@ pub fn configuration(bytes: &[u8]) -> Result<Configuration> {
                 let interface = result.interfaces.last_mut().ok_or(Error::Invalid)?;
                 if len < usb::endpoint::MIN_BYTES
                     || d[usb::endpoint::ADDRESS] & usb::ENDPOINT_RESERVED_MASK != 0
+                    || !usb::valid_endpoint_attributes(d[usb::endpoint::ATTRIBUTES])
                     || d[usb::endpoint::ADDRESS] & usb::ENDPOINT_NUMBER_MASK == 0
                     || usb::u16_at(d, usb::endpoint::MAX_PACKET) & usb::PACKET_SIZE_MASK == 0
                     || interface.endpoints.len() >= expected
@@ -203,7 +205,17 @@ pub fn device(
     }
     let configurations: Vec<_> = configs
         .iter()
-        .map(|c| configuration(c))
+        .map(|c| {
+            // Inventory and native publication share the same speed, reserved-bit,
+            // interface and companion validation before building owned metadata.
+            usb::validate(
+                descriptor,
+                c,
+                usb::Speed::try_from(speed).map_err(|_| Error::Invalid)?,
+            )
+            .map_err(|_| Error::Invalid)?;
+            configuration(c)
+        })
         .collect::<Result<_>>()?;
     let mut seen = BTreeSet::new();
     if configurations.iter().any(|c| !seen.insert(c.value)) {

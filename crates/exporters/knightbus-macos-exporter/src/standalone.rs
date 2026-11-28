@@ -267,7 +267,10 @@ mod tests {
 
     #[test]
     fn management_socket_cannot_enter_the_credential_directory() {
-        let root = std::env::temp_dir().join(format!("kb-socket-location-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "kb-socket-location-{}",
+            knightbus_transport::security::epoch().unwrap()
+        ));
         let state = root.join("state");
         let control = root.join("control");
         std::fs::create_dir_all(&state).unwrap();

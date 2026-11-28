@@ -131,8 +131,9 @@ try {
  Get-NetFirewallRule -Name $firewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
  New-NetFirewallRule -Name $firewallRule -DisplayName 'KnightBus LAN discovery' -Direction Inbound -Action Allow -Program $daemonPath -Protocol UDP -LocalPort $mdnsPort -RemoteAddress LocalSubnet -Profile Private | Out-Null
  Get-NetFirewallRule -Name $pairingFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
- # The ephemeral listener exists only during an explicit PIN pairing window.
- New-NetFirewallRule -Name $pairingFirewallRule -DisplayName 'KnightBus PIN pairing' -Direction Inbound -Action Allow -Program $daemonPath -Protocol TCP -RemoteAddress LocalSubnet -Profile Private | Out-Null
+ # The fixed pairing port is opened only during an explicit PIN window.
+ $pairingPort=3339
+ New-NetFirewallRule -Name $pairingFirewallRule -DisplayName 'KnightBus PIN pairing' -Direction Inbound -Action Allow -Program $daemonPath -Protocol TCP -LocalPort $pairingPort -RemoteAddress LocalSubnet -Profile Private | Out-Null
  Start-ScheduledTask -TaskName $taskName
  $deadline=(Get-Date).AddSeconds($startupTimeoutSeconds)
  do {

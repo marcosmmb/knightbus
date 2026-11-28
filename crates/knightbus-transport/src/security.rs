@@ -122,7 +122,7 @@ pub fn epoch() -> Result<u64> {
 }
 
 /// Bounded, default-deny trust store. Enrollment never changes device permissions.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Peers(BTreeMap<PeerId, CertificateDer<'static>>);
 impl Peers {
     /// Enroll a certificate only after confirming its fingerprint out of band.
@@ -174,6 +174,17 @@ impl Peers {
         identity: &Identity,
         channel: Channel,
     ) -> Result<rustls::Connection> {
+        Ok(
+            rustls::ServerConnection::new(self.server_config(identity, channel)?)
+                .map_err(|_| Error::Invalid)?
+                .into(),
+        )
+    }
+    pub(crate) fn server_config(
+        &self,
+        identity: &Identity,
+        channel: Channel,
+    ) -> Result<Arc<ServerConfig>> {
         let mut roots = RootCertStore::empty();
         for certificate in self.0.values() {
             roots.add(certificate.clone()).map_err(|_| Error::Invalid)?;
@@ -194,9 +205,7 @@ impl Peers {
         config.max_early_data_size = 0;
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        Ok(rustls::ServerConnection::new(Arc::new(config))
-            .map_err(|_| Error::Invalid)?
-            .into())
+        Ok(Arc::new(config))
     }
     pub(crate) fn verify(
         &self,
@@ -249,6 +258,16 @@ impl Store {
         store.identity()?;
         Ok(store)
     }
+    /// Open protected enrollment storage without rebuilding the cached local identity.
+    pub fn open_enrollment(path: &std::path::Path) -> Result<Self> {
+        Ok(Self {
+            directory: knightbus_ipc::private::Directory::open(path)?,
+        })
+    }
+    /// Read the protected public identity without parsing the private key.
+    pub fn certificate(&self) -> Result<Vec<u8>> {
+        self.directory.read("certificate.der", MAX_CREDENTIAL_BYTES)
+    }
     /// Load the local identity. Never include returned key bytes in logs.
     pub fn identity(&self) -> Result<Identity> {
         let bytes =
@@ -284,7 +303,8 @@ impl Store {
                     Err(error) => return Err(error),
                 };
                 peers.pair(certificate, peer)?;
-            } else if name != Self::IDENTITY && name != "certificate.der" {
+            } else if name != Self::IDENTITY && name != "certificate.der" && !name.starts_with('.')
+            {
                 return Err(Error::Invalid);
             }
         }

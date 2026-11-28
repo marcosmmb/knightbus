@@ -153,9 +153,16 @@ impl Listener {
     }
     /// Accept only an OS-authorized connection. No request can supply its own authority.
     pub fn accept(&self) -> Result<Option<Connection>> {
+        self.accept_for(ACCEPT_TIMEOUT)
+    }
+    /// Check local admission without delaying a shared network accept loop.
+    pub fn try_accept(&self) -> Result<Option<Connection>> {
+        self.accept_for(Duration::ZERO)
+    }
+    fn accept_for(&self, timeout: Duration) -> Result<Option<Connection>> {
         let stream = match self
             .runtime
-            .block_on(async { tokio::time::timeout(ACCEPT_TIMEOUT, self.listener.accept()).await })
+            .block_on(async { tokio::time::timeout(timeout, self.listener.accept()).await })
         {
             Ok(Ok(s)) => s,
             Err(_) => return Ok(None),
@@ -419,15 +426,21 @@ impl RequestRate {
 }
 
 fn runtime() -> Result<Arc<Runtime>> {
-    Builder::new_multi_thread()
-        .worker_threads(IO_WORKERS)
-        .enable_all()
-        .build()
-        .map(Arc::new)
-        .map_err(|_| Error::Unavailable)
+    // A single I/O driver serves all blocking clients and listener owners.
+    static RUNTIME: std::sync::OnceLock<Result<Arc<Runtime>>> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(IO_WORKERS)
+                .enable_all()
+                .build()
+                .map(Arc::new)
+                .map_err(|_| Error::Unavailable)
+        })
+        .clone()
 }
 async fn read_frame(stream: &mut Stream, idle: Duration) -> Result<Vec<u8>> {
-    let mut buffer = [0; MAX_FRAME + LENGTH_PREFIX_BYTES];
+    let mut buffer = vec![0; LENGTH_PREFIX_BYTES];
     let mut used = 0;
     let mut expected = LENGTH_PREFIX_BYTES;
     let mut deadline = tokio::time::Instant::now() + idle;
@@ -450,8 +463,9 @@ async fn read_frame(stream: &mut Stream, idle: Duration) -> Result<Vec<u8>> {
                 return Err(Error::Invalid);
             }
             expected = LENGTH_PREFIX_BYTES + size;
+            buffer.resize(expected, 0);
         } else if used == expected {
-            return Ok(buffer[..used].to_vec());
+            return Ok(buffer);
         }
     }
 }
@@ -470,7 +484,11 @@ mod tests {
     use super::*;
     #[test]
     fn accepted_socket_credentials_must_match_the_configured_owner() {
-        let path = std::path::PathBuf::from(format!("/tmp/kb-ipc-uid-{}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("kb-ipc-uid-{}-{nonce}", std::process::id()));
         let directory = crate::private::Directory::open(&path).unwrap();
         let socket = path.join("socket");
         let mut listener = Listener::bind(&socket).unwrap();

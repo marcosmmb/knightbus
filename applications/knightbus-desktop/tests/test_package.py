@@ -29,10 +29,13 @@ class PackageTests(unittest.TestCase):
             release.mkdir(parents=True)
             for name in ("knightbus", "knightbusd", "knightbus-desktop", "knightbus-launcher"):
                 (release / name).write_bytes(name.encode())
-            output = root / "package"
+            output = root / "package.review"
             args = ["package.py", "--skip-build", "--output", str(output), "--target-dir", str(target)]
             with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Darwin"), patch.object(package, "run"):
                 package.main()
+            archive = Path(str(output) + ".zip")
+            self.assertEqual(archive.with_suffix(".zip.sha256").read_text(),
+                             f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
             contents = output / "KnightBus.app" / "Contents"
             self.assertEqual((contents / "MacOS" / "knightbusd").read_bytes(), b"knightbusd")
             self.assertEqual((contents / "MacOS" / "knightbus-launcher").read_bytes(), b"knightbus-launcher")
@@ -40,6 +43,12 @@ class PackageTests(unittest.TestCase):
             info = plistlib.loads((contents / "Info.plist").read_bytes())
             self.assertIn("NSRemovableVolumesUsageDescription", info)
             self.assertTrue((contents / "Resources" / info["CFBundleIconFile"]).is_file())
+
+    def test_pairing_firewall_matches_the_protocol_port(self):
+        rust = (ROOT / "crates/knightbus-core/src/host.rs").read_text()
+        installer = (ROOT / "tools/install/install-windows.ps1").read_text()
+        self.assertEqual(re.search(r"PAIRING_PORT: u16 = (\d+)", rust)[1],
+                         re.search(r"\$pairingPort=(\d+)", installer)[1])
 
     def test_privileged_launcher_and_installer_agree_on_fixed_paths(self):
         paths = dict(re.findall(r'^pub const (\w+): &str = "([^"]+)";',
@@ -127,17 +136,21 @@ class PackageTests(unittest.TestCase):
             for name in names: (release / name).write_bytes(name.encode())
             output = root / "package"
             args = ["package.py", "--skip-build", "--output", str(output), "--target-dir", str(target)]
+            args += ["--windows-certificate", "A" * 40, "--timestamp-url", "https://timestamp.example.test"]
             with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Windows"), patch.object(package.platform, "machine", return_value="AMD64"), patch.object(driver, "prepare") as prepare, patch.object(package, "run") as command:
                 package.main()
                 prepare.assert_called_once()
                 self.assertTrue(any(call.args[0] == "makensis" for call in command.call_args_list))
+                signed = [call.args[-1] for call in command.call_args_list if call.args[:2] == ("signtool", "sign")]
+                self.assertEqual([Path(path).name for path in signed], [*names, "KnightBus-Setup-x64.exe"])
+
             self.assertEqual(len({p.name.casefold() for p in output.glob("*.exe")}), len(names))
             self.assertTrue((output / "install-driver.ps1").is_file())
             self.assertTrue((output / "windows-installation.ps1").is_file())
             self.assertFalse((output / "DRIVER-NOT-INCLUDED.txt").exists())
             self.assertTrue(output.with_suffix(".zip").is_file())
             args[args.index(str(output))] = str(root / "failed")
-            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Windows"), patch.object(package.platform, "machine", return_value="AMD64"), patch.object(driver, "prepare", side_effect=ValueError("driver unavailable")):
+            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Windows"), patch.object(package.platform, "machine", return_value="AMD64"), patch.object(driver, "prepare", side_effect=ValueError("driver unavailable")), patch.object(package, "run"):
                 with self.assertRaises(ValueError): package.main()
             self.assertFalse((root / "failed.zip").exists())
 

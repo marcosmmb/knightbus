@@ -5,7 +5,9 @@ pub mod backend;
 mod channel;
 #[cfg(any(windows, test))]
 mod driver_abi;
+#[allow(unsafe_code)]
 mod notification;
 pub use notification::Notification as DriverWake;
 #[cfg(windows)]
+#[allow(unsafe_code)]
 pub mod native;

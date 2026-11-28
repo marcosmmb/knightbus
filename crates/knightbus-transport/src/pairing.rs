@@ -63,7 +63,10 @@ pub fn validate_pin(pin: &str) -> Result<()> {
 pub fn validate_contact(contact: &NearbyComputer) -> Result<()> {
     if contact.name.trim().is_empty()
         || contact.name.len() > MAX_COMPUTER_NAME_BYTES
-        || contact.name.chars().any(char::is_control)
+        || contact
+            .name
+            .chars()
+            .any(knightbus_core::host::hidden_character)
         || contact.pairing_port.is_some()
     {
         return Err(Error::Invalid);
@@ -250,6 +253,13 @@ fn decode_identity(bytes: &[u8], peers: &mut Peers) -> Result<Remote> {
         contact,
     })
 }
+fn validate_source(contact: &NearbyComputer, source: SocketAddr) -> Result<()> {
+    let declared: SocketAddr = contact.control.parse().map_err(|_| Error::Invalid)?;
+    if declared.ip() != source.ip() {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
 fn enroll(store: &Store, remote: &Remote, op: &Operation<'_>) -> Result<()> {
     op.check()?;
     store.pair(
@@ -288,6 +298,10 @@ pub fn join(
     let mut channel = Channel::new(&secret, true)?;
     channel.send(&mut stream, &local, op)?;
     let remote = decode_identity(&channel.receive(&mut stream, op)?, &mut store.peers()?)?;
+    validate_source(
+        &remote.contact,
+        stream.peer_addr().map_err(|_| Error::Unavailable)?,
+    )?;
     channel.send(&mut stream, READY, op)?;
     channel.expect(&mut stream, STORED, op)?;
     enroll(store, &remote, op)?;
@@ -320,11 +334,20 @@ pub fn accept(
         &PakeIdentity::new(CLIENT_ID),
         &PakeIdentity::new(SERVER_ID),
     );
+    // Invalid group elements or framing do not constitute a PIN guess. Only
+    // failure to authenticate the encrypted proof consumes an attempt.
+    let secret = Zeroizing::new(pake.finish(&message).map_err(|_| Error::Invalid)?);
     send(&mut stream, &reply, op)?;
-    let secret = Zeroizing::new(pake.finish(&message).map_err(|_| Error::Denied)?);
     let mut channel = Channel::new(&secret, false)?;
-    let remote = decode_identity(&channel.receive(&mut stream, op)?, &mut store.peers()?)?;
-    *authenticated = true; // Consume the PIN even if the later commit is interrupted.
+    let proof = channel.receive(&mut stream, op)?;
+    // Authentication consumes the PIN even if identity validation or the later
+    // commit fails. Invalid metadata must not reopen an authenticated window.
+    *authenticated = true;
+    let remote = decode_identity(&proof, &mut store.peers()?)?;
+    validate_source(
+        &remote.contact,
+        stream.peer_addr().map_err(|_| Error::Unavailable)?,
+    )?;
     channel.send(&mut stream, &local, op)?;
     channel.expect(&mut stream, READY, op)?;
     enroll(store, &remote, op)?;
@@ -469,8 +492,7 @@ mod tests {
             Err(Error::Denied)
         ));
     }
-    #[test]
-    fn dropping_before_confirmation_consumes_the_pin_but_does_not_enroll() {
+    fn interrupted_authenticated_attempt(invalid_identity: bool) {
         let host = Fixture::new();
         let client = Fixture::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -497,22 +519,55 @@ mod tests {
             .finish(&receive(&mut stream, PAKE_MESSAGE_BYTES, &op).unwrap())
             .unwrap();
         let mut channel = Channel::new(&secret, true).unwrap();
-        channel
-            .send(
-                &mut stream,
-                &encode_identity(
-                    &client.store().identity().unwrap(),
-                    &client.contact("Client"),
-                )
-                .unwrap(),
-                &op,
+        let identity = if invalid_identity {
+            vec![0] // Authenticated encryption, truncated identity prefix.
+        } else {
+            encode_identity(
+                &client.store().identity().unwrap(),
+                &client.contact("Client"),
             )
-            .unwrap();
-        let _ = channel.receive(&mut stream, &op).unwrap();
+            .unwrap()
+        };
+        channel.send(&mut stream, &identity, &op).unwrap();
+        if !invalid_identity {
+            let _ = channel.receive(&mut stream, &op).unwrap();
+        }
         drop(stream);
         let (result, authenticated) = worker.join().unwrap();
         assert!(result.is_err());
         assert!(authenticated);
+        assert_eq!(host.store().peers().unwrap().identities().count(), 0);
+    }
+    #[test]
+    fn dropping_before_confirmation_consumes_the_pin_but_does_not_enroll() {
+        interrupted_authenticated_attempt(false);
+    }
+    #[test]
+    fn invalid_authenticated_identity_consumes_the_pin_but_does_not_enroll() {
+        interrupted_authenticated_attempt(true);
+    }
+    #[test]
+    fn malformed_pake_is_not_counted_as_a_pin_guess() {
+        let host = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let op = Operation::new(Instant::now() + TEST_TIMEOUT, &|| false);
+        write_all(&mut client, PROTOCOL, &op).unwrap();
+        send(&mut client, &[0], &op).unwrap();
+        let mut authenticated = false;
+        assert_eq!(
+            accept(
+                server,
+                "123456",
+                &host.store(),
+                &host.contact("Host"),
+                &op,
+                &mut authenticated
+            ),
+            Err(Error::Invalid)
+        );
+        assert!(!authenticated);
         assert_eq!(host.store().peers().unwrap().identities().count(), 0);
     }
     #[test]

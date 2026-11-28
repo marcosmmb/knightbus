@@ -3,6 +3,7 @@ use crate::{
     resource::Credit,
     usbip::{self, Direction, IsoPacket, SubmitHeader},
 };
+use knightbus_usb as usb;
 
 /// Owned native request. Header uses USB/IP types; payload and ISO storage are
 /// admitted before allocation. No clone or uncharged ownership extraction exists.
@@ -20,7 +21,7 @@ impl Transfer {
     /// ISO layout separately; it is frozen.
     /// IN storage starts zeroed; OUT callers fill `buffer_mut` before submission.
     pub fn new(budget: &Budget, header: SubmitHeader, layout: &[IsoPacket]) -> Result<Self> {
-        Self::prepare(budget, header, layout, None)
+        Self::prepare(budget, header, layout, None, None)
     }
     /// Move already charged transport/parser storage into a native transfer,
     /// without copying its payload or releasing its byte credits in between.
@@ -36,16 +37,33 @@ impl Transfer {
         {
             return Err(Error::Invalid);
         }
-        Self::prepare(budget, header, layout, Some(buffer))
+        Self::prepare(budget, header, layout, Some(buffer), None)
+    }
+    pub(crate) fn reserve(budget: &Budget, bytes: usize, packets: usize) -> Result<Credit> {
+        let metadata = packets
+            .checked_mul(2 * size_of::<IsoPacket>())
+            .and_then(|n| n.checked_add(size_of::<Self>()))
+            .and_then(|n| n.checked_add(bytes))
+            .ok_or(Error::Exhausted)?;
+        budget.reserve(metadata, 1)
+    }
+    pub(crate) fn reserved(
+        credit: Credit,
+        header: SubmitHeader,
+        layout: &[IsoPacket],
+    ) -> Result<Self> {
+        let budget = credit.budget.clone();
+        Self::prepare(&budget, header, layout, None, Some(credit))
     }
     fn prepare(
         budget: &Budget,
         header: SubmitHeader,
         layout: &[IsoPacket],
         buffer: Option<Buffer>,
+        reserved: Option<Credit>,
     ) -> Result<Self> {
         if header.seqnum == 0
-            || header.endpoint > 15
+            || header.endpoint > u32::from(usb::ENDPOINT_NUMBER_MASK)
             || header.number_of_packets < -1
             || header.number_of_packets.max(0) as usize != layout.len()
             || header.transfer_buffer_length > i32::MAX as u32
@@ -70,9 +88,14 @@ impl Transfer {
             .checked_mul(2 * std::mem::size_of::<IsoPacket>())
             .and_then(|n| n.checked_add(std::mem::size_of::<Self>()))
             .ok_or(Error::Exhausted)?;
-        let mut credit = budget.reserve(metadata, 1)?;
+        let prepaid = reserved.is_some();
+        let mut credit = match reserved {
+            Some(credit) => credit,
+            None => budget.reserve(metadata, 1)?,
+        };
         let buffer = match buffer {
             Some(buffer) => buffer,
+            None if prepaid => credit.buffer(header.transfer_buffer_length as usize)?,
             None => budget.buffer(header.transfer_buffer_length as usize)?,
         };
         let mut original = Vec::new();
@@ -83,9 +106,8 @@ impl Transfer {
         packets
             .try_reserve_exact(layout.len())
             .map_err(|_| Error::Exhausted)?;
-        credit.grow(
-            (original.capacity() + packets.capacity() - 2 * layout.len())
-                * std::mem::size_of::<IsoPacket>(),
+        credit.keep_bytes(
+            size_of::<Self>() + (original.capacity() + packets.capacity()) * size_of::<IsoPacket>(),
         )?;
         // Linux initializes pending ISO packets to -EXDEV before submission.
         // Only packet ranges are input; native result fields start empty.
@@ -244,21 +266,28 @@ impl Transfer {
             return Err(Error::Unsupported);
         }
         if kind == TransferKind::Control {
-            let direction = if s.setup[0] & 0x80 != 0 {
+            let direction = if s.setup[usb::SETUP_TYPE] & usb::DIRECTION_IN != 0 {
                 Direction::In
             } else {
                 Direction::Out
             };
             if direction != s.direction
-                || u32::from(u16::from_le_bytes([s.setup[6], s.setup[7]]))
-                    != s.transfer_buffer_length
+                || u32::from(u16::from_le_bytes([
+                    s.setup[usb::SETUP_LENGTH],
+                    s.setup[usb::SETUP_LENGTH + 1],
+                ])) != s.transfer_buffer_length
             {
                 return Err(Error::Invalid);
             }
             // Configuration/alternate changes require topology coordination, not
             // a raw transfer that could invalidate outstanding endpoint requests.
-            if s.setup[0] & 0x60 == 0
-                && (s.setup[1] == 5 || (!managed && matches!(s.setup[1], 9 | 11)))
+            if s.setup[usb::SETUP_TYPE] & usb::REQUEST_TYPE_MASK == 0
+                && (s.setup[usb::SETUP_REQUEST] == usb::SET_ADDRESS
+                    || (!managed
+                        && matches!(
+                            s.setup[usb::SETUP_REQUEST],
+                            usb::SET_CONFIGURATION | usb::SET_INTERFACE
+                        )))
             {
                 return Err(Error::Unsupported);
             }

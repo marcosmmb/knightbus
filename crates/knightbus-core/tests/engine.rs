@@ -488,7 +488,7 @@ fn cancellation_and_timeout_retain_credits_until_retirement() {
 }
 
 #[test]
-fn completion_wins_and_sequence_wrap_is_rejected() {
+fn completion_wins_and_stale_sequences_are_rejected() {
     let (mut e, mock, _) = fixture(Config::default());
     let id = active(&mut e);
     e.submit(USER, id, transfer(&e, 1, 8), END).unwrap();
@@ -499,9 +499,9 @@ fn completion_wins_and_sequence_wrap_is_rejected() {
         e.next_transfer_event(USER, id).unwrap(),
         Some(TransferEvent::Complete(_))
     ));
-    e.submit(USER, id, transfer(&e, u32::MAX, 1), END).unwrap();
-    assert!(e.submit(USER, id, transfer(&e, 3, 1), END).is_err());
-    assert!(e.unlink(USER, id, 4, u32::MAX).is_err());
+    assert!(e.submit(USER, id, transfer(&e, u32::MAX, 1), END).is_err());
+    e.submit(USER, id, transfer(&e, 3, 1), END).unwrap();
+    assert!(e.unlink(USER, id, 4, 5).is_err());
 }
 
 #[test]
@@ -1927,4 +1927,88 @@ fn sharing_state_tracks_grants_and_can_be_enabled_again() {
     assert!(!shared(&mut engine));
     grant(&mut engine, KEY, PEER);
     assert!(shared(&mut engine));
+}
+
+#[test]
+fn sequences_wrap_without_reusing_pending_requests() {
+    let (mut engine, mock, _) = fixture(Config::default());
+    let id = active(&mut engine);
+    for sequence in [u32::MAX - 1, u32::MAX, 1] {
+        engine
+            .submit(USER, id, transfer(&engine, sequence, 8), END)
+            .unwrap();
+    }
+    assert!(
+        engine
+            .submit(USER, id, transfer(&engine, u32::MAX, 8), END)
+            .is_err()
+    );
+    assert_eq!(
+        engine.unlink(USER, id, 2, u32::MAX),
+        Ok(UnlinkState::Pending)
+    );
+    ready(&mock, id, u32::MAX);
+    engine.tick();
+    assert!(matches!(
+        engine.next_transfer_event(USER, id).unwrap(),
+        Some(TransferEvent::Unlinked { sequence: 2 })
+    ));
+}
+
+#[test]
+fn first_unlink_after_deadline_joins_native_retirement() {
+    let (mut engine, mock, time) = fixture(Config::default());
+    let id = active(&mut engine);
+    engine
+        .submit(USER, id, transfer(&engine, 1, 8), 10)
+        .unwrap();
+    time.0.set(10);
+    engine.tick();
+    assert_eq!(engine.unlink(USER, id, 2, 1), Ok(UnlinkState::Pending));
+    assert_eq!(
+        engine.unlink(USER, id, 3, 1),
+        Err(knightbus_core::Error::State)
+    );
+    ready(&mock, id, 1);
+    engine.tick();
+    assert!(matches!(
+        engine.next_transfer_event(USER, id).unwrap(),
+        Some(TransferEvent::Unlinked { sequence: 2 })
+    ));
+}
+
+#[test]
+fn revocation_reclaims_peer_subscriptions() {
+    let (mut engine, _, _) = fixture(Config::default());
+    let Reply::Subscription(subscription) = engine.execute(USER, Command::Subscribe, END).unwrap()
+    else {
+        panic!()
+    };
+    engine.revoke_peer(USER.peer);
+    assert_eq!(
+        engine.execute(USER, Command::Poll(subscription), END),
+        Err(knightbus_core::Error::Denied)
+    );
+}
+
+#[test]
+fn wrapping_jumps_cannot_reuse_a_queued_reply() {
+    let (mut engine, mock, _) = fixture(Config::default());
+    let id = active(&mut engine);
+    for sequence in [1, 0x7000_0000, 0xe000_0000] {
+        engine
+            .submit(USER, id, transfer(&engine, sequence, 8), END)
+            .unwrap();
+        ready(&mock, id, sequence);
+        engine.tick();
+    }
+    assert!(
+        engine
+            .submit(USER, id, transfer(&engine, 1, 8), END)
+            .is_err()
+    );
+    assert_eq!(
+        engine.unlink(USER, id, 1, 0xe000_0000),
+        Err(knightbus_core::Error::Invalid)
+    );
 }

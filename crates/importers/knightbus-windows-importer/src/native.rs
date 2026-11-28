@@ -36,7 +36,6 @@ const MAX_INTERFACE_UNITS: u32 = 16384;
 const HARDWARE_ID_UNITS: usize = 512;
 const IO_TIMEOUT_MS: u32 = 5000;
 const CANCEL_TIMEOUT_MS: u32 = 1000;
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const NONCE_BYTES: usize = 15; // 120 random bits, hex fits the driver's bus ID.
 const TIMEOUT: Duration = Duration::from_millis(IO_TIMEOUT_MS as u64);
 
@@ -45,40 +44,23 @@ struct Handle(HANDLE);
 unsafe impl Send for Handle {}
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: Handle owns this non-null OS handle and closes it exactly once.
         unsafe {
             CloseHandle(self.0);
         }
     }
 }
-struct Admission(Handle);
-impl Admission {
-    fn acquire() -> Result<Self> {
-        // Serialize admission across KnightBus processes; the driver also bounds
-        // allocation under its own lock, including callers outside KnightBus.
-        let handle =
-            unsafe { CreateMutexW(ptr::null(), 0, w!("Global\\KnightBusUsbipWin2Admission")) };
-        if handle.is_null() {
-            return Err(last_error());
-        }
-        let handle = Handle(handle);
-        match unsafe { WaitForSingleObject(handle.0, IO_TIMEOUT_MS) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
-            WAIT_TIMEOUT => Err(Error::Deadline),
-            _ => Err(last_error()),
-        }
-    }
-}
-impl Drop for Admission {
-    fn drop(&mut self) {
-        unsafe {
-            ReleaseMutex(self.0.0);
-        }
-    }
+fn admission() -> Result<knightbus_ipc::private::AdmissionMutex> {
+    knightbus_ipc::private::AdmissionMutex::acquire(
+        "Global\\KnightBusUsbipWin2Admission",
+        IO_TIMEOUT_MS,
+    )
 }
 struct Io {
-    overlapped: Box<OVERLAPPED>,
-    buffer: Buffer,
-    _event: Handle,
+    handle: HANDLE,
+    overlapped: std::mem::ManuallyDrop<Box<OVERLAPPED>>,
+    buffer: std::mem::ManuallyDrop<Buffer>,
+    _event: std::mem::ManuallyDrop<Handle>,
     pending: bool,
     ready: Option<usize>,
 }
@@ -90,18 +72,21 @@ impl Io {
         input: &[u8],
         output: usize,
     ) -> Result<Self> {
+        // SAFETY: Null attributes/name request an unnamed event; the returned handle is checked and owned.
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if event.is_null() {
             return Err(last_error());
         }
         let event = Handle(event);
+        let buffer = budget.buffer(input.len().max(output))?;
         let mut io = Self {
-            overlapped: Box::new(OVERLAPPED {
+            handle,
+            overlapped: std::mem::ManuallyDrop::new(Box::new(OVERLAPPED {
                 hEvent: event.0,
                 ..Default::default()
-            }),
-            buffer: budget.buffer(input.len().max(output))?,
-            _event: event,
+            })),
+            buffer: std::mem::ManuallyDrop::new(buffer),
+            _event: std::mem::ManuallyDrop::new(event),
             pending: false,
             ready: None,
         };
@@ -119,11 +104,12 @@ impl Io {
                 bytes.as_mut_ptr().cast(),
                 output as u32,
                 &mut count,
-                &mut *io.overlapped,
+                &mut **io.overlapped,
             )
         };
         if success != 0 {
             io.ready = Some(count as usize);
+        // SAFETY: GetLastError reads this thread's result from DeviceIoControl.
         } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
             io.pending = true;
         } else {
@@ -140,12 +126,14 @@ impl Io {
         }
         let mut count = 0;
         let success =
-            unsafe { GetOverlappedResultEx(handle, &*self.overlapped, &mut count, timeout, 0) };
+            // SAFETY: The original handle and pinned OVERLAPPED remain alive; count is writable output storage.
+            unsafe { GetOverlappedResultEx(handle, &**self.overlapped, &mut count, timeout, 0) };
         if success != 0 {
             self.pending = false;
             return Ok(Some(count as usize));
         }
         if matches!(
+            // SAFETY: GetLastError reads this thread's result from the overlapped query.
             unsafe { GetLastError() },
             ERROR_IO_INCOMPLETE | WAIT_TIMEOUT
         ) {
@@ -158,8 +146,9 @@ impl Io {
         if !self.pending {
             return Ok(());
         }
+        // SAFETY: The original handle and OVERLAPPED are retained until cancellation is confirmed.
         unsafe {
-            CancelIoEx(handle, &*self.overlapped);
+            CancelIoEx(handle, &**self.overlapped);
         }
         let result = self.poll(handle, CANCEL_TIMEOUT_MS);
         if self.pending {
@@ -167,6 +156,21 @@ impl Io {
         } else {
             result.map(|_| ()).or(Ok(()))
         }
+    }
+}
+
+impl Drop for Io {
+    fn drop(&mut self) {
+        let _ = self.cancel(self.handle);
+        if !self.pending {
+            // SAFETY: confirmed retirement means the OS no longer owns these addresses.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.overlapped);
+                std::mem::ManuallyDrop::drop(&mut self.buffer);
+                std::mem::ManuallyDrop::drop(&mut self._event);
+            }
+        }
+        // Otherwise keep the OVERLAPPED, event, buffer and budget charged forever.
     }
 }
 
@@ -246,33 +250,58 @@ impl Controller {
         descriptors: &DescriptorSet,
         deadline: Instant,
     ) -> Result<()> {
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((s, peer)) if peer.ip().is_loopback() => break s,
-                Ok(_) => return Err(Error::Denied),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => pause(deadline)?,
-                Err(_) => return Err(Error::Unavailable),
-            }
-        };
-        stream
-            .set_nonblocking(true)
-            .map_err(|_| Error::Unavailable)?;
-        stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
-        let mut request = [0; usbip::IMPORT_REQUEST_BYTES];
-        read_exact_until(&mut stream, &mut request, deadline)?;
+        const CLIENT_TIMEOUT: Duration = Duration::from_millis(250);
         let expected = usbip::Message::ImportRequest(
             usbip::WireString::new(bus.as_bytes()).map_err(|_| Error::Invalid)?,
         );
-        let (message, used) = usbip::decode(
-            &request,
-            usbip::Context::Management,
-            usbip::Limits::default(),
-            &mut |_| Ok(()),
-        )
-        .map_err(|_| Error::Invalid)?;
-        if message != expected || used != request.len() {
-            return Err(Error::Denied);
-        }
+        let mut stream = loop {
+            if Instant::now() >= deadline {
+                return Err(Error::Deadline);
+            }
+            let mut stream = match listener.accept() {
+                Ok((stream, peer)) if peer.ip().is_loopback() => stream,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    wait_socket(listener, POLLRDNORM, deadline)?;
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(Error::Unavailable),
+            };
+            stream
+                .set_nonblocking(true)
+                .map_err(|_| Error::Unavailable)?;
+            stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
+            let mut request = [0; usbip::IMPORT_REQUEST_BYTES];
+            if read_exact_until(
+                &mut stream,
+                &mut request,
+                deadline.min(Instant::now() + CLIENT_TIMEOUT),
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if usbip::decode(
+                &request,
+                usbip::Context::ManagementRequests,
+                usbip::Limits::default(),
+                &mut |_| Ok(()),
+            )
+            .is_ok_and(|(message, used)| message == expected && used == request.len())
+            {
+                break stream;
+            }
+        };
         let device = descriptors.device();
         let config = descriptors.configuration();
         let reply = usbip::Message::ImportReply {
@@ -311,7 +340,7 @@ impl Driver for Controller {
             return Err(Error::State);
         }
         crate::backend::CAPABILITIES.descriptors(descriptors)?;
-        let _admission = Admission::acquire()?;
+        let _admission = admission()?;
         self.handle = Some(Handle(open()?));
         self.budget = Some(budget.clone());
         let devices = self.devices()?;
@@ -320,12 +349,40 @@ impl Driver for Controller {
             descriptors.speed(),
             port_capacity(descriptors.speed())?,
         )?;
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        const LISTEN_BACKLOG: i32 = 8;
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .map_err(|_| Error::Unavailable)?;
+        let exclusive: i32 = 1;
+        // SAFETY: synchronous socket option reads one initialized BOOL-sized integer.
+        if unsafe {
+            setsockopt(
+                socket.as_raw_socket() as SOCKET,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&exclusive as *const i32).cast(),
+                size_of::<i32>() as i32,
+            )
+        } != 0
+        {
+            return Err(Error::Unavailable);
+        }
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        socket
+            .bind(&address.into())
             .map_err(|_| Error::Unavailable)?;
+        socket
+            .listen(LISTEN_BACKLOG)
+            .map_err(|_| Error::Unavailable)?;
+        let listener: TcpListener = socket.into();
         listener
             .set_nonblocking(true)
             .map_err(|_| Error::Unavailable)?;
         let mut nonce = [0; NONCE_BYTES];
+        // SAFETY: The system RNG writes exactly the initialized nonce slice; no provider handle is required.
         if unsafe {
             BCryptGenRandom(
                 ptr::null_mut(),
@@ -378,6 +435,7 @@ impl Driver for Controller {
         );
         let socket = self.stream.as_ref().ok_or(Error::State)?.as_raw_socket() as SOCKET;
         // WSAEventSelect keeps this socket nonblocking; the worker owns reads.
+        // SAFETY: The live socket and retained event outlive the registered notifications.
         if unsafe {
             WSAEventSelect(
                 socket,
@@ -394,6 +452,7 @@ impl Driver for Controller {
     fn read(&mut self, output: &mut [u8]) -> Result<usize> {
         let stream = self.stream.as_mut().ok_or(Error::State)?;
         let mut events = WSANETWORKEVENTS::default();
+        // SAFETY: Socket and event stay retained; events is writable WSANETWORKEVENTS storage.
         if unsafe {
             WSAEnumNetworkEvents(
                 stream.as_raw_socket() as SOCKET,
@@ -435,7 +494,6 @@ impl Driver for Controller {
             return Err(Error::Cleanup);
         }
         if let Some(location) = self.location {
-            let _admission = Admission::acquire()?;
             let devices = self.devices()?;
             // Match the whole private location before using a global port number.
             if let Some(device) = abi::devices(&devices)?.find(|d| abi::same_location(d, &location))
@@ -473,12 +531,35 @@ impl Drop for Controller {
         let _ = self.detach();
     }
 }
-fn pause(deadline: Instant) -> Result<()> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(Error::Deadline)?;
-    std::thread::sleep(POLL_INTERVAL.min(remaining));
-    Ok(())
+fn wait_socket(
+    socket: &impl AsRawSocket,
+    interest: WSAPOLL_EVENT_FLAGS,
+    deadline: Instant,
+) -> Result<()> {
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Error::Deadline)?;
+        let timeout = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+        let mut descriptor = WSAPOLLFD {
+            fd: socket.as_raw_socket() as SOCKET,
+            events: interest,
+            revents: 0,
+        };
+        // SAFETY: The caller retains the live socket; descriptor is one initialized writable poll entry.
+        let result = unsafe { WSAPoll(&mut descriptor, 1, timeout) };
+        if result > 0 {
+            // The following read/write reports hangup and socket errors as well.
+            return Ok(());
+        }
+        if result == 0 {
+            return Err(Error::Deadline);
+        }
+        // SAFETY: WSAGetLastError reads this thread's preceding WSAPoll result.
+        if unsafe { WSAGetLastError() } != WSAEINTR {
+            return Err(Error::Unavailable);
+        }
+    }
 }
 fn read_exact_until(
     stream: &mut TcpStream,
@@ -492,7 +573,9 @@ fn read_exact_until(
         match stream.read(output) {
             Ok(0) => return Err(Error::NotFound),
             Ok(n) => output = &mut output[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => pause(deadline)?,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_socket(stream, POLLRDNORM, deadline)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return Err(Error::Unavailable),
         }
@@ -507,7 +590,9 @@ fn write_all_until(stream: &mut TcpStream, mut input: &[u8], deadline: Instant) 
         match stream.write(input) {
             Ok(0) => return Err(Error::NotFound),
             Ok(n) => input = &input[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => pause(deadline)?,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_socket(stream, POLLWRNORM, deadline)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return Err(Error::Unavailable),
         }
@@ -518,6 +603,7 @@ fn port_capacity(speed: usb::Speed) -> Result<usize> {
     fn configured(name: *const u16) -> Result<usize> {
         let mut value = abi::DEFAULT_CLASS_PORTS as u32;
         let mut size = size_of_val(&value) as u32;
+        // SAFETY: Registry strings are static and the data/size pointers refer to initialized bounded storage.
         let status = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
@@ -550,12 +636,14 @@ fn path() -> Result<Vec<u16>> {
     struct Info(HDEVINFO);
     impl Drop for Info {
         fn drop(&mut self) {
+            // SAFETY: This RAII owner destroys its valid SetupAPI device-information set once.
             unsafe {
                 SetupDiDestroyDeviceInfoList(self.0);
             }
         }
     }
     // SAFETY: owned SetupAPI set; every variable output is bounded before use.
+    // SAFETY: Each SetupAPI output is initialized and size-checked; aligned bounded buffers and RAII handles outlive calls.
     unsafe {
         let set = SetupDiGetClassDevsW(
             &INTERFACE,
@@ -652,6 +740,7 @@ fn path() -> Result<Vec<u16>> {
 fn open() -> Result<HANDLE> {
     let path = path()?;
     // SAFETY: validated terminated PnP path; shared controller with per-operation overlapped storage.
+    // SAFETY: The validated UTF-16 path is NUL-terminated and the returned handle is checked before ownership.
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
@@ -678,6 +767,7 @@ pub fn driver_staged() -> Result<bool> {
     }
 }
 fn last_error() -> Error {
+    // SAFETY: GetLastError reads only the calling thread's last Win32 error.
     match unsafe { GetLastError() } {
         ERROR_ACCESS_DENIED => Error::Denied,
         ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND | ERROR_DEVICE_NOT_CONNECTED => Error::NotFound,
@@ -688,5 +778,66 @@ fn last_error() -> Error {
         }
         ERROR_TIMEOUT | ERROR_SEM_TIMEOUT => Error::Deadline,
         _ => Error::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_loopback_clients_do_not_abort_driver_bootstrap() {
+        let budget = Budget::new(knightbus_core::ResourceLimits {
+            bytes: MAX_MESSAGE,
+            requests: 1,
+        });
+        let device = [18, 1, 0, 2, 0, 0, 0, 64, 9, 0x12, 1, 0, 0, 1, 0, 0, 0, 1];
+        let config = [
+            9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 0xff, 0, 0, 0, 7, 5, 0x81, 3, 8, 0, 1,
+        ];
+        let descriptors =
+            DescriptorSet::new(&budget, &device, &config, &[], usb::Speed::High).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut controller = Controller::owned();
+            controller.budget = Some(budget);
+            controller.bootstrap(
+                &listener,
+                "expected",
+                &descriptors,
+                Instant::now() + TIMEOUT,
+            )
+        });
+        for bus in [b"intruder".as_slice(), b"expected".as_slice()] {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let request = usbip::Message::ImportRequest(usbip::WireString::new(bus).unwrap());
+            stream
+                .write_all(
+                    &usbip::encode(&request, usbip::Limits::default(), &mut |_| Ok(())).unwrap(),
+                )
+                .unwrap();
+            if bus == b"intruder" {
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            } else {
+                let mut reply = [0; usbip::IMPORT_REPLY_BYTES];
+                stream.read_exact(&mut reply).unwrap();
+                assert!(matches!(
+                    usbip::decode(
+                        &reply,
+                        usbip::Context::ManagementReplies,
+                        usbip::Limits::default(),
+                        &mut |_| Ok(())
+                    )
+                    .unwrap()
+                    .0,
+                    usbip::Message::ImportReply { status: 0, .. }
+                ));
+            }
+        }
+        assert_eq!(worker.join().unwrap(), Ok(()));
     }
 }

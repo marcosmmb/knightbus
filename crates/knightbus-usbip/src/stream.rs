@@ -90,9 +90,7 @@ impl Decoder {
                     return Ok((used, Some(message)));
                 }
                 Err(Error::Incomplete(n)) => {
-                    if self.context != Context::Management
-                        && self.bytes.len() == TRANSFER_HEADER_LEN
-                    {
+                    if !self.context.management() && self.bytes.len() == TRANSFER_HEADER_LEN {
                         self.transfer_header = Some(self.bytes[..].try_into().unwrap());
                         self.bytes.clear();
                         self.needed = n - TRANSFER_HEADER_LEN;

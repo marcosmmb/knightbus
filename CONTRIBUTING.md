@@ -110,16 +110,27 @@ On Linux or macOS with a C++ compiler, run from the repository root:
 ```sh
 rustup toolchain install nightly-2026-05-25 --profile minimal
 cargo +1.88.0 install cargo-fuzz --version 0.13.1 --locked
-cargo +nightly-2026-05-25 fetch --manifest-path crates/knightbus-usbip/tests/fuzz/Cargo.toml --locked
+cargo +nightly-2026-05-25 fetch --manifest-path tests/fuzz/Cargo.toml --locked
 cargo test -p knightbus-usbip --locked --offline --test protocol write_fuzz_seeds -- --ignored
 ```
 
 Then run each target (`decode`, `stream` and `control`) using:
 
 ```sh
-ASAN_OPTIONS=quarantine_size_mb=32 CARGO_NET_OFFLINE=true cargo +nightly-2026-05-25 fuzz run --fuzz-dir crates/knightbus-usbip/tests/fuzz decode -- -max_total_time=45 -max_len=8192 -rss_limit_mb=512
+ASAN_OPTIONS=quarantine_size_mb=32 CARGO_NET_OFFLINE=true cargo +nightly-2026-05-25 fuzz run --fuzz-dir tests/fuzz decode -- -max_total_time=45 -max_len=8192 -rss_limit_mb=512
 ```
 
 Keep generated corpora and crash artifacts untracked. Minimize failures and add
 regression tests. Contributions to KnightBus are licensed under [MIT](LICENSE);
 third-party code retains its own license and notices.
+
+Windows packaging runs the SHA-256-pinned third-party `innounp.exe` from
+[Inno Unpacker](https://github.com/jrathlev/InnoUnpacker-Windows-GUI) to extract
+the upstream driver installer. Use an unprivileged, disposable build account.
+The installer itself is not run; every extracted driver file is also hash checked.
+
+Release packaging supports Developer ID signing with `--sign`, `--team-id`, and
+`--notary-profile` on macOS, or Authenticode with `--windows-certificate` and
+`--timestamp-url` on Windows. The macOS Team ID is compiled into the helpers;
+unsigned development builds cannot install privileged capture helpers.
+Publish the generated ZIP checksum file through your trusted release channel.

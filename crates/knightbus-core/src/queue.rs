@@ -6,6 +6,12 @@ use crate::{Budget, Error, Result, TransferEvent, resource::Credit};
 pub(crate) struct ReplyQueue {
     head: Option<usize>,
     tail: Option<usize>,
+    count: usize,
+}
+impl ReplyQueue {
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
 }
 struct Slot {
     event: Option<TransferEvent>,
@@ -40,6 +46,23 @@ impl ReplyPool {
     pub(crate) fn len(&self) -> usize {
         self.used
     }
+    pub(crate) fn contains_sequence(&self, queue: &ReplyQueue, sequence: u32) -> bool {
+        let mut next = queue.head;
+        while let Some(index) = next {
+            let slot = &self.slots[index];
+            let queued = match slot.event.as_ref().expect("queued completion") {
+                TransferEvent::Complete(done) => done.transfer.header().seqnum,
+                TransferEvent::Unlinked { sequence } | TransferEvent::Failed { sequence, .. } => {
+                    *sequence
+                }
+            };
+            if queued == sequence {
+                return true;
+            }
+            next = slot.next;
+        }
+        false
+    }
     pub(crate) fn push(&mut self, queue: &mut ReplyQueue, event: TransferEvent) {
         let index = self.free.expect("submission reserved a completion slot");
         self.free = self.slots[index].next;
@@ -54,6 +77,7 @@ impl ReplyPool {
         }
         queue.tail = Some(index);
         self.used += 1;
+        queue.count += 1;
     }
     pub(crate) fn pop(&mut self, queue: &mut ReplyQueue) -> Option<TransferEvent> {
         let index = queue.head?;
@@ -65,6 +89,7 @@ impl ReplyPool {
         slot.next = self.free;
         self.free = Some(index);
         self.used -= 1;
+        queue.count -= 1;
         slot.event.take()
     }
 }

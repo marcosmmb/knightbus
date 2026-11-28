@@ -117,6 +117,9 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
         return Err(Error::Denied);
     }
     security::parse_fingerprint(expected)?;
+    let source_program = std::env::current_exe().map_err(|_| Error::Unavailable)?;
+    knightbus_sdk::macos::verify_helper(&source_program)?;
+    knightbus_sdk::macos::verify_helper(&source_program.with_file_name("knightbus-launcher"))?;
     // An existing listener must be stopped through authenticated IPC first.
     if Path::new(SYSTEM_ENDPOINT).symlink_metadata().is_ok() {
         return Err(Error::State);
@@ -131,14 +134,13 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
         }
     } else {
         let staging = Path::new(STATE_DIR).join(format!("identity-install-{}", std::process::id()));
-        let result = snapshot(source, uid, &staging, expected);
+        let result = snapshot(source, uid, &staging, expected)
+            .and_then(|()| fs::rename(&staging, identity).map_err(|_| Error::Unavailable));
         if result.is_err() {
             let _ = fs::remove_dir_all(&staging);
         }
         result?;
-        fs::rename(staging, identity).map_err(|_| Error::Unavailable)?;
     }
-    let source_program = std::env::current_exe().map_err(|_| Error::Unavailable)?;
     install_program(&source_program, Path::new(DAEMON_FILE), PROGRAM_MODE)?;
     install_program(
         &source_program.with_file_name("knightbus-launcher"),
@@ -168,12 +170,16 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
     }
     let owner_staging =
         Path::new(STATE_DIR).join(format!("desktop-user-install-{}", std::process::id()));
-    write_new(
+    let result = write_new(
         &owner_staging,
         uid.to_string().as_bytes(),
         PRIVATE_FILE_MODE,
-    )?;
-    fs::rename(owner_staging, OWNER_FILE).map_err(|_| Error::Unavailable)?;
+    )
+    .and_then(|()| fs::rename(&owner_staging, OWNER_FILE).map_err(|_| Error::Unavailable));
+    if result.is_err() {
+        let _ = fs::remove_file(&owner_staging);
+    }
+    result?;
     Ok(())
 }
 
@@ -213,29 +219,27 @@ pub(super) fn restart(uid: u32) -> Result<()> {
 fn install_program(source: &Path, target: &Path, mode: u32) -> Result<()> {
     let name = target.file_name().ok_or(Error::Invalid)?.to_string_lossy();
     let staged = Path::new(PROGRAM_DIR).join(format!("{name}-install-{}", std::process::id()));
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(PROGRAM_MODE)
-        .open(&staged)
-        .map_err(|_| Error::Denied)?;
-    let mut input = File::open(source).map_err(|_| Error::Unavailable)?;
-    std::io::copy(&mut input, &mut output).map_err(|_| Error::Unavailable)?;
-    output.sync_all().map_err(|_| Error::Unavailable)?;
-    drop(output);
-    if !Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict"])
-        .arg(&staged)
-        .status()
-        .map_err(|_| Error::Unavailable)?
-        .success()
-    {
+    // Clean up every unsuccessful staging path, including copy, sync and rename.
+    let result = (|| {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PROGRAM_MODE)
+            .open(&staged)
+            .map_err(|_| Error::Denied)?;
+        let mut input = File::open(source).map_err(|_| Error::Unavailable)?;
+        std::io::copy(&mut input, &mut output).map_err(|_| Error::Unavailable)?;
+        output.sync_all().map_err(|_| Error::Unavailable)?;
+        drop(output);
+        knightbus_sdk::macos::verify_helper(&staged)?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
+            .map_err(|_| Error::Denied)?;
+        fs::rename(&staged, target).map_err(|_| Error::Unavailable)
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&staged);
-        return Err(Error::Denied);
     }
-    // Set the launcher's privilege only after verification, in a root-owned directory.
-    fs::set_permissions(&staged, fs::Permissions::from_mode(mode)).map_err(|_| Error::Denied)?;
-    fs::rename(staged, target).map_err(|_| Error::Unavailable)
+    result
 }
 
 /// Recreate the volatile root-owned endpoint directory after a reboot.

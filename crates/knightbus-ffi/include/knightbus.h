@@ -24,7 +24,8 @@ typedef struct KbHandle KbHandle;
 typedef struct KbBuffer KbBuffer;
 #define KB_ABI_VERSION 1u
 #define KB_CONTROL_VERSION 4u
-#define KB_MAX_FRAME (64u * 1024u)
+#define KB_MAX_FRAME 65536u
+#define KB_MAX_CONFIG_BYTES 16384u
 /* Return codes: 0 success, 1 invalid, 2 state, 3 unsupported, 4 unavailable,
  * 5 denied, 6 not found, 7 version, 8 deadline, 9 cancelled, 10 exhausted,
  * 11 internal/panic, 12 cleanup (native resources still quarantined).
@@ -45,6 +46,7 @@ KB_API uint16_t kb_call(KbHandle *, const uint8_t *frame, size_t len, uint64_t t
 KB_API const uint8_t *kb_buffer_data(const KbBuffer *);
 KB_API size_t kb_buffer_len(const KbBuffer *);
 KB_API void kb_buffer_free(KbBuffer *);
+/* Always consumes the handle, including on a cleanup error. Do not retry. */
 KB_API uint16_t kb_close(KbHandle *);
 #ifdef __cplusplus
 }

@@ -4,8 +4,9 @@
 
 1. Extract the ZIP, then double-click **KnightBus-Setup-x64.exe**.
 2. Approve the administrator prompt using the same Windows account you normally
-   use. This development build is unsigned; Windows may show an unknown-publisher
-   warning. Verify that you are running the file you received from this build.
+   use. For release packages, verify the expected publisher in the prompt and the ZIP
+   checksum against the value published with the release. Unsigned development
+   packages show an unknown-publisher warning.
 3. Open **KnightBus** from Start. The installer starts the background service;
    the app should connect automatically. The background service has no terminal
    window. Do not run the GUI as administrator.
@@ -23,7 +24,7 @@ If setup reports a missing runtime, install it from Microsoft and run setup agai
 The ZIP includes the Microsoft-signed usbip-win2 UDE driver. Setup installs it
 with the app and service; no separate driver download or test mode is needed.
 Restart Windows if setup requests it. The driver license and matching source are
-in `driver/`. The KnightBus installer itself is not yet publisher-signed.
+in `driver/`. Publisher signing of the KnightBus installer is separate from driver signing.
 
 The Windows adapter supports compatible USB 1.x, USB 2 and SuperSpeed devices
 with one configuration. Physical SuperSpeedPlus devices use the driver's virtual
@@ -39,7 +40,7 @@ Both can be found before pairing or sharing a device. Discovery lists nearby com
 **Make computer discoverable on LAN** in Settings must be enabled. The installer
 adds a firewall rule for the KnightBus service's mDNS traffic (UDP 5353), restricted
 to the private local network. Windows must classify your trusted home network as
-Private. It also permits the service’s temporary TCP pairing listener from the
+Private. It also permits the service’s temporary TCP pairing listener on port **3339** from the
 private local subnet. The listener closes after pairing, cancellation or expiry.
 Guest Wi-Fi isolation, VPN routing and separate subnets may prevent mDNS;
 a manual pairing address is available below the PIN. Connection codes remain under Advanced pairing.

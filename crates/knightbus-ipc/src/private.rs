@@ -198,7 +198,7 @@ impl Directory {
                 .map_err(|_| Error::Invalid)?;
             self.name(&name)?;
             // Incomplete writes are never enrollment records, including after a crash.
-            if name.starts_with(PENDING_PREFIX) {
+            if name.starts_with('.') {
                 continue;
             }
             if names.len() >= limit {
@@ -219,6 +219,9 @@ fn file_error(error: std::io::Error) -> Error {
 }
 
 #[cfg(windows)]
+pub use windows::AdmissionMutex;
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) mod windows {
     use super::*;
@@ -232,11 +235,70 @@ pub(crate) mod windows {
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     };
+    /// Owner/SYSTEM-only named mutex. Existing objects must have this account's owner SID.
+    pub struct AdmissionMutex {
+        handle: HANDLE,
+        acquired: bool,
+    }
+    impl AdmissionMutex {
+        /// Open or create an account-owned coordination object and wait within a bound.
+        pub fn acquire(name: &str, timeout_ms: u32) -> Result<Self> {
+            use interprocess::os::windows::security_descriptor::{
+                AsSecurityDescriptor, SecurityDescriptor,
+            };
+            use windows_sys::Win32::{
+                Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+                System::Threading::{CreateMutexW, WaitForSingleObject},
+            };
+            let sid = user()?;
+            let sddl =
+                widestring::U16CString::from_str(format!("O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+                    .map_err(|_| Error::Invalid)?;
+            let descriptor = SecurityDescriptor::deserialize(&sddl).map_err(|_| Error::Denied)?;
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.as_sd().cast_mut(),
+                bInheritHandle: 0,
+            };
+            let name = widestring::U16CString::from_str(name).map_err(|_| Error::Invalid)?;
+            // SAFETY: descriptor and name stay alive for the synchronous creation call.
+            let handle = unsafe { CreateMutexW(&attributes, 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(Error::Denied);
+            }
+            let mut mutex = Self {
+                handle,
+                acquired: false,
+            };
+            verify_pipe_owner(handle)?;
+            // SAFETY: the owned mutex handle remains live throughout the bounded wait.
+            match unsafe { WaitForSingleObject(handle, timeout_ms) } {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                    mutex.acquired = true;
+                    Ok(mutex)
+                }
+                WAIT_TIMEOUT => Err(Error::Deadline),
+                _ => Err(Error::Unavailable),
+            }
+        }
+    }
+    impl Drop for AdmissionMutex {
+        fn drop(&mut self) {
+            // SAFETY: release only our acquired mutex, then close its owned handle once.
+            unsafe {
+                if self.acquired {
+                    windows_sys::Win32::System::Threading::ReleaseMutex(self.handle);
+                }
+                CloseHandle(self.handle);
+            }
+        }
+    }
     const MAX_SECURITY_BYTES: u32 = 64 * 1024;
 
     struct Local(*mut c_void);
     impl Drop for Local {
         fn drop(&mut self) {
+            // SAFETY: Local owns this allocation returned by a LocalAlloc-family security API.
             unsafe {
                 LocalFree(self.0);
             }
@@ -245,6 +307,7 @@ pub(crate) mod windows {
     struct Token(HANDLE);
     impl Drop for Token {
         fn drop(&mut self) {
+            // SAFETY: Token owns this process-token handle and closes it exactly once.
             unsafe {
                 CloseHandle(self.0);
             }
@@ -262,9 +325,11 @@ pub(crate) mod windows {
     unsafe fn string(pointer: *const u16) -> String {
         // Windows returns an owned NUL-terminated string; caller retains LocalFree owner.
         let mut length = 0;
+        // SAFETY: The caller supplies an OS-allocated NUL-terminated UTF-16 string kept alive throughout.
         while unsafe { *pointer.add(length) } != 0 {
             length += 1;
         }
+        // SAFETY: The preceding scan established this initialized UTF-16 range within the live allocation.
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(pointer, length) })
     }
     fn security_buffer(bytes: u32) -> Result<Vec<usize>> {
@@ -277,25 +342,30 @@ pub(crate) mod windows {
     // The caller keeps the OS-owned SID alive throughout conversion.
     unsafe fn sid_string(sid: PSID) -> Result<String> {
         let mut text = ptr::null_mut();
+        // SAFETY: The caller keeps the valid SID alive; the API initializes text with an owned string.
         if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
             return Err(Error::Denied);
         }
         let _owner = Local(text.cast());
+        // SAFETY: The successful conversion returned a NUL-terminated string retained by _owner.
         Ok(unsafe { string(text) })
     }
 
     pub(crate) fn user() -> Result<String> {
         let mut raw = ptr::null_mut();
         // The process token handle is owned here and queried into aligned bounded storage.
+        // SAFETY: The process pseudo-handle is valid and raw is writable output storage.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
             return Err(Error::Denied);
         }
         let token = Token(raw);
         let mut needed = 0;
+        // SAFETY: A null buffer with zero length queries only the required size.
         unsafe {
             GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
         }
         let mut storage = security_buffer(needed)?;
+        // SAFETY: Storage is aligned for TOKEN_USER and sized from the bounded token query.
         if unsafe {
             GetTokenInformation(
                 token.0,
@@ -308,11 +378,14 @@ pub(crate) mod windows {
         {
             return Err(Error::Denied);
         }
+        // SAFETY: The successful query initialized TOKEN_USER in suitably aligned storage.
         let token_user = unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() };
+        // SAFETY: The token-user SID points into storage, which remains live through conversion.
         unsafe { sid_string(token_user.User.Sid) }
     }
     fn dacl_string(sd: PSECURITY_DESCRIPTOR) -> Result<String> {
         let mut text = ptr::null_mut();
+        // SAFETY: The retained descriptor is valid and the API initializes an owned UTF-16 output string.
         if unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 sd,
@@ -326,12 +399,14 @@ pub(crate) mod windows {
             return Err(Error::Denied);
         }
         let _owner = Local(text.cast());
+        // SAFETY: The successful conversion returned a NUL-terminated string retained by _owner.
         Ok(unsafe { string(text) })
     }
     pub(crate) fn verify_file_access(file: &File) -> Result<()> {
         use std::os::windows::io::AsRawHandle;
         let mut sd = ptr::null_mut();
         // Query the open handle, so replacing a pathname cannot change the inspected file.
+        // SAFETY: The open file owns this handle; the API initializes an owned security descriptor.
         if unsafe {
             GetSecurityInfo(
                 file.as_raw_handle(),
@@ -349,12 +424,14 @@ pub(crate) mod windows {
         }
         let _sd = Local(sd);
         // Compare access entries and binary SIDs, not SDDL aliases or entry order.
+        // SAFETY: The descriptor remains retained by _sd while its ACL is examined.
         unsafe { verify_file_acl(sd, &user()?) }
     }
 
     unsafe fn verify_file_acl(sd: PSECURITY_DESCRIPTOR, user: &str) -> Result<()> {
         let text = widestring::U16CString::from_str(user).map_err(|_| Error::Denied)?;
         let mut user_sid = ptr::null_mut();
+        // SAFETY: The NUL-terminated SID string remains live; the API returns an owned SID allocation.
         if unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut user_sid) } == 0 {
             return Err(Error::Denied);
         }
@@ -362,20 +439,25 @@ pub(crate) mod windows {
         let mut present = 0;
         let mut defaulted = 0;
         let mut acl = ptr::null_mut();
+        // SAFETY: The descriptor is retained; output fields are writable and initialized before inspection.
         if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) } == 0
             || present == 0
             || acl.is_null()
+            // SAFETY: Short-circuit checks reject a missing or null ACL before validation.
             || unsafe { IsValidAcl(acl) } == 0
         {
             return Err(Error::Denied);
         }
         let mut owner_allowed = false;
         let mut system_allowed = false;
+        // SAFETY: The ACL was validated and remains retained by the security descriptor.
         for index in 0..unsafe { (*acl).AceCount } {
             let mut raw = ptr::null_mut();
+            // SAFETY: Index is below AceCount; the validated ACL and writable output pointer remain live.
             if unsafe { GetAce(acl, u32::from(index), &mut raw) } == 0 {
                 return Err(Error::Denied);
             }
+            // SAFETY: GetAce succeeded on a validated ACL and returned a readable ACE header.
             let header = unsafe { &*raw.cast::<ACE_HEADER>() };
             if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8
                 || header.AceFlags & !(INHERITED_ACE as u8) != 0
@@ -384,11 +466,15 @@ pub(crate) mod windows {
                 return Err(Error::Denied);
             }
             let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            // SAFETY: The ACE type and size were checked before locating its embedded SID.
             let sid = unsafe { ptr::addr_of_mut!((*ace).SidStart).cast() };
+            // SAFETY: The typed ACE is large enough for its mask and SID and remains in the validated ACL.
             if unsafe { (*ace).Mask } != FILE_ALL_ACCESS || unsafe { IsValidSid(sid) } == 0 {
                 return Err(Error::Denied);
             }
+            // SAFETY: Both SIDs are valid and their backing security allocations remain alive.
             let owner = unsafe { EqualSid(sid, user_sid) } != 0;
+            // SAFETY: The SID was validated and remains inside the retained ACL.
             let system = unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0;
             if !owner && !system {
                 return Err(Error::Denied);
@@ -404,6 +490,7 @@ pub(crate) mod windows {
     pub(crate) fn verify_pipe_owner(handle: HANDLE) -> Result<()> {
         let mut needed = 0;
         // Query the connected object, not a PID that could be reused after exit.
+        // SAFETY: The zero-length query only fills the required descriptor size.
         unsafe {
             GetKernelObjectSecurity(
                 handle,
@@ -414,6 +501,7 @@ pub(crate) mod windows {
             );
         }
         let mut storage = security_buffer(needed)?;
+        // SAFETY: Aligned storage is bounded and sized from the security query; the handle remains open.
         if unsafe {
             GetKernelObjectSecurity(
                 handle,
@@ -428,12 +516,14 @@ pub(crate) mod windows {
         }
         let mut owner = ptr::null_mut();
         let mut defaulted = 0;
+        // SAFETY: Storage contains the successfully queried descriptor and outputs are writable.
         if unsafe {
             GetSecurityDescriptorOwner(storage.as_mut_ptr().cast(), &mut owner, &mut defaulted)
         } == 0
         {
             return Err(Error::Denied);
         }
+        // SAFETY: The owner SID refers into storage, which remains alive through conversion.
         if unsafe { sid_string(owner)? } != user()? {
             return Err(Error::Denied);
         }
@@ -457,7 +547,9 @@ pub(crate) mod windows {
         };
         let path_wide = wide(path)?;
         // Descriptor and path remain alive throughout the synchronous call.
+        // SAFETY: The NUL-terminated path and security descriptor remain live for synchronous creation.
         if unsafe { CreateDirectoryW(path_wide.as_ptr(), &attributes) } == 0
+            // SAFETY: GetLastError reads only this thread's error from the immediately preceding call.
             && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
         {
             return Err(Error::Unavailable);
@@ -468,6 +560,7 @@ pub(crate) mod windows {
         }
         let mut sd = ptr::null_mut();
         let mut owner = ptr::null_mut();
+        // SAFETY: The path remains NUL-terminated; the API returns an owned descriptor and its owner SID.
         if unsafe {
             GetNamedSecurityInfoW(
                 path_wide.as_ptr(),
@@ -487,6 +580,7 @@ pub(crate) mod windows {
         if dacl_string(sd)? != expected {
             return Err(Error::Denied);
         }
+        // SAFETY: The owner SID points into the descriptor retained by _sd.
         if unsafe { sid_string(owner)? } != sid {
             return Err(Error::Denied);
         }
@@ -502,6 +596,7 @@ pub(crate) mod windows {
         fn check(sddl: &str, user: &str) -> Result<()> {
             let text = widestring::U16CString::from_str(sddl).unwrap();
             let descriptor = SecurityDescriptor::deserialize(&text).unwrap();
+            // SAFETY: The parsed descriptor owns the valid ACL and SIDs throughout verification.
             unsafe { verify_file_acl(descriptor.as_sd().cast_mut(), user) }
         }
 

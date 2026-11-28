@@ -12,6 +12,8 @@ use std::{
 pub struct Config {
     /// Shared transfer/scratch/event storage and request budget.
     pub resources: ResourceLimits,
+    /// Per-peer ceiling in addition to aggregate transfer storage and requests.
+    pub peer_resources: ResourceLimits,
     /// Inventory entries, including absent generation tombstones.
     pub devices: usize,
     /// Live and retained terminal sessions.
@@ -41,6 +43,10 @@ impl Default for Config {
                 bytes: 16 * 1024 * 1024,
                 requests: 256,
             },
+            peer_resources: ResourceLimits {
+                bytes: 8 * 1024 * 1024,
+                requests: 128,
+            },
             devices: 256,
             sessions: 64,
             grants: 1024,
@@ -67,6 +73,7 @@ struct Lease {
     attempted: usize,
     claimed: usize,
     last_sequence: u32,
+    waker: Option<std::task::Waker>,
     replies: ReplyQueue,
     _credit: Credit,
 }
@@ -179,9 +186,24 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     pub fn budget(&self) -> Budget {
         self.budget.clone()
     }
+    /// Isolated peer allowance. Reuse this budget across that peer's connections.
+    pub fn peer_budget(&self) -> Budget {
+        self.budget.sub_budget(self.config.peer_resources)
+    }
     /// Bind a host scheduler to native progress.
     pub fn set_waker(&mut self, waker: Option<std::task::Waker>) {
         self.backend.set_waker(waker)
+    }
+    /// Wake only this session when its completions or lifecycle change.
+    pub fn set_session_waker(
+        &mut self,
+        caller: Caller,
+        id: SessionId,
+        waker: Option<std::task::Waker>,
+    ) -> Result<()> {
+        self.owner(caller, id)?;
+        self.sessions.get_mut(&id).ok_or(Error::NotFound)?.waker = waker;
+        Ok(())
     }
     /// Register trusted backend inventory after descriptor validation. Replug
     /// requires a greater generation and clears grants (explicit reauthorization).
@@ -190,7 +212,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     }
     /// Register named inventory and install its backend in one engine mutation.
     /// The installer runs after validation and reservation; errors must leave the
-    /// backend unchanged. Existing sessions and grants are preserved.
+    /// backend unchanged. Re-registering a device clears its old grants.
     pub fn register_backend(
         &mut self,
         device: Device,
@@ -395,6 +417,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                 attempted: 0,
                 claimed: 0,
                 last_sequence: 0,
+                waker: None,
                 replies: ReplyQueue::default(),
                 _credit: credit,
             },
@@ -431,8 +454,17 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         self.drain(id, Error::Unavailable);
         Ok(())
     }
+    fn sequence_in_use(&self, id: SessionId, sequence: u32) -> bool {
+        self.pending
+            .range(Self::transfer_range(id))
+            .any(|(token, pending)| token.sequence == sequence || pending.unlink == Some(sequence))
+            || self
+                .replies
+                .contains_sequence(&self.sessions[&id].replies, sequence)
+    }
     /// Submit concurrently within global credits, preserving backend call order
-    /// per endpoint. Sequence numbers must increase strictly across submit/unlink.
+    /// per endpoint. Sequences advance within the wrapping half-window and cannot
+    /// reuse a live submit, unlink or queued reply.
     pub fn submit(
         &mut self,
         caller: Caller,
@@ -452,14 +484,14 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             return Err(Error::Invalid);
         }
         let sequence = transfer.header().seqnum;
-        if sequence <= l.last_sequence {
+        if !usbip::sequence_after(sequence, l.last_sequence) || self.sequence_in_use(id, sequence) {
             return Err(Error::Invalid);
         }
         let device = l
             .view
             .devices
             .iter()
-            .filter_map(|key| self.inventory.get(&key.id))
+            .filter_map(|key| self.inventory.get(&key.id).filter(|d| d.device.key == *key))
             .find(|d| d.device.wire_id() == transfer.header().device_id)
             .ok_or(Error::Invalid)?;
         if !device.present
@@ -484,6 +516,21 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             session: id,
             sequence,
         };
+        if self.pending.contains_key(&token) {
+            return Err(Error::Invalid);
+        }
+        let peer = l.view.peer;
+        let requests: usize = self
+            .sessions
+            .iter()
+            .filter(|(_, lease)| lease.view.peer == peer)
+            .map(|(session, lease)| {
+                self.pending.range(Self::transfer_range(*session)).count() + lease.replies.len()
+            })
+            .sum();
+        if requests >= self.config.peer_resources.requests {
+            return Err(Error::Exhausted);
+        }
         let credit = self
             .budget
             .reserve(std::mem::size_of::<(TransferId, Pending)>(), 0)?;
@@ -518,11 +565,17 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         target: u32,
     ) -> Result<UnlinkState> {
         self.owner(caller, id)?;
+        if self.sequence_in_use(id, sequence) {
+            return Err(Error::Invalid);
+        }
         let l = self.sessions.get_mut(&id).unwrap();
         if l.view.state != SessionState::Active {
             return Err(Error::State);
         }
-        if sequence <= l.last_sequence || target >= sequence || target == 0 {
+        if !usbip::sequence_after(sequence, l.last_sequence)
+            || !usbip::sequence_after(sequence, target)
+            || target == 0
+        {
             return Err(Error::Invalid);
         }
         l.last_sequence = sequence;
@@ -533,11 +586,16 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         let Some(p) = self.pending.get_mut(&token) else {
             return Ok(UnlinkState::TooLate);
         };
-        if p.cancel.is_some() {
+        if p.unlink.is_some() {
             return Err(Error::State);
         }
-        p.cancel = Some(Error::Cancelled);
         p.unlink = Some(sequence);
+        // A deadline may already be retiring the target. The first honest
+        // UNLINK still receives its reply after native ownership retires.
+        if p.cancel.is_some() {
+            return Ok(UnlinkState::Pending);
+        }
+        p.cancel = Some(Error::Cancelled);
         p.retirement_deadline = Some(self.clock.now().saturating_add(self.config.cleanup_ms));
         self.backend.cancel(token);
         Ok(UnlinkState::Pending)
@@ -641,6 +699,9 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             TransferEvent::Complete(done)
         };
         self.replies.push(&mut lease.replies, event);
+        if let Some(waker) = &lease.waker {
+            waker.wake_by_ref();
+        }
     }
 
     fn advance_sessions(&mut self, now: u64) {
@@ -738,10 +799,18 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         // Notify once, whether timeout or backend release failure caused it.
         self.emit_session(id);
     }
+    /// Whether an enrolled peer has any current device grant.
+    pub fn has_grants(&self, peer: PeerId) -> bool {
+        self.grants.keys().any(|(_, grantee)| *grantee == peer)
+    }
     /// Remove all grants and drain all leases for a revoked authenticated peer.
     /// Only trusted host composition calls this after changing its trust store.
     pub fn revoke_peer(&mut self, peer: PeerId) {
         self.grants.retain(|(_, grantee), _| *grantee != peer);
+        while let Some((&id, sub)) = self.subscribers.iter().find(|(_, s)| s.caller.peer == peer) {
+            let caller = sub.caller;
+            let _ = self.unsubscribe(caller, id);
+        }
         let mut cursor = None;
         while let Some(id) = self.next_session(cursor) {
             cursor = Some(id);
@@ -858,7 +927,11 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         }
     }
     fn emit_session(&mut self, id: SessionId) {
-        let peer = self.sessions[&id].view.peer;
+        let lease = &self.sessions[&id];
+        if let Some(waker) = &lease.waker {
+            waker.wake_by_ref();
+        }
+        let peer = lease.view.peer;
         for sub in self.subscribers.values_mut() {
             if sub.caller.administrator || sub.caller.peer == peer {
                 Self::enqueue_event(sub, self.config.events, EventKind::Session, Some(id));
@@ -878,262 +951,4 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         }
     }
 }
-impl<B: ExporterBackend, C: Clock> Engine<B, C> {
-    fn authorize(
-        &mut self,
-        caller: Caller,
-        device: DeviceKey,
-        peer: PeerId,
-        allow: bool,
-    ) -> Result<Reply> {
-        if !caller.administrator {
-            return Err(Error::Denied);
-        }
-        if !self.allowed(caller, device) {
-            return Err(Error::NotFound);
-        }
-        if allow {
-            if self.stopped {
-                return Err(Error::State);
-            }
-            let existing = self.grants.contains_key(&(device.id, peer));
-            let device_grants = self
-                .grants
-                .keys()
-                .filter(|(id, _)| *id == device.id)
-                .count();
-            if !existing
-                && (self.grants.len() >= self.config.grants || device_grants >= MAX_DEVICE_GRANTS)
-            {
-                return Err(Error::Exhausted);
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                self.grants.entry((device.id, peer))
-            {
-                let credit = self
-                    .budget
-                    .reserve(std::mem::size_of::<((DeviceId, PeerId), Credit)>(), 0)?;
-                entry.insert(credit);
-            }
-        } else {
-            self.grants.remove(&(device.id, peer));
-            let mut cursor = None;
-            while let Some(id) = self.next_session(cursor) {
-                cursor = Some(id);
-                let view = &self.sessions[&id].view;
-                if view.peer == peer && view.devices.contains(&device) {
-                    self.drain(id, Error::Denied);
-                }
-            }
-        }
-        self.emit_inventory(device.id, Some(peer));
-        Ok(Reply::Done)
-    }
-    fn subscribe(&mut self, caller: Caller) -> Result<Reply> {
-        let reserved = caller.administrator
-            && !self.admin_queues.is_empty()
-            && !self
-                .subscribers
-                .values()
-                .any(|s| s.reserved && s.caller.peer == caller.peer);
-        if !reserved
-            && self
-                .subscribers
-                .values()
-                .filter(|s| !s.reserved && s.caller.peer == caller.peer)
-                .count()
-                >= self.config.subscriptions_per_peer
-        {
-            return Err(Error::Exhausted);
-        }
-        if !reserved
-            && self.subscribers.values().filter(|s| !s.reserved).count()
-                >= self.config.subscriptions - self.config.admin_subscriptions
-        {
-            return Err(Error::Exhausted);
-        }
-        let id = self.subscription.checked_add(1).ok_or(Error::Exhausted)?;
-        let (events, credit) = if reserved {
-            self.admin_queues.pop().unwrap()
-        } else {
-            Self::event_queue(&self.budget, self.config.events)?
-        };
-        self.subscription = id;
-        self.subscribers.insert(
-            id,
-            Subscription {
-                caller,
-                events,
-                overflow: false,
-                sequence: 0,
-                reserved,
-                _credit: credit,
-            },
-        );
-        Ok(Reply::Subscription(id))
-    }
-    fn permissions(&self, caller: Caller, key: DeviceKey) -> Result<Reply> {
-        if !caller.administrator {
-            return Err(Error::Denied);
-        }
-        if !self.allowed(caller, key) {
-            return Err(Error::NotFound);
-        }
-        Ok(Reply::Peers(
-            self.grants
-                .keys()
-                .filter(|(id, _)| *id == key.id)
-                .map(|(_, peer)| *peer)
-                .collect(),
-        ))
-    }
-    fn poll_event(&mut self, caller: Caller, id: u64) -> Result<Reply> {
-        let sub = self
-            .subscribers
-            .get_mut(&id)
-            .filter(|s| s.caller == caller)
-            .ok_or(Error::Denied)?;
-        let event = if sub.overflow {
-            sub.overflow = false;
-            Some(Event {
-                sequence: sub.sequence,
-                kind: EventKind::Resync,
-                session: None,
-            })
-        } else {
-            sub.events.pop_front()
-        };
-        Ok(Reply::Event(event))
-    }
-    fn unsubscribe(&mut self, caller: Caller, id: u64) -> Result<Reply> {
-        if !self
-            .subscribers
-            .get(&id)
-            .is_some_and(|s| s.caller == caller)
-        {
-            return Err(Error::Denied);
-        }
-        let mut sub = self.subscribers.remove(&id).unwrap();
-        if sub.reserved {
-            sub.events.clear();
-            self.admin_queues.push((sub.events, sub._credit));
-        }
-        Ok(Reply::Done)
-    }
-}
-
-impl<B: ExporterBackend, C: Clock> ControlTarget for Engine<B, C> {
-    fn now(&self) -> u64 {
-        self.clock.now()
-    }
-    fn execute(&mut self, caller: Caller, command: Command, deadline: u64) -> Result<Reply> {
-        if self.clock.now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        match command {
-            Command::Host(_) => Err(if caller.administrator {
-                Error::Unsupported
-            } else {
-                Error::Denied
-            }),
-            Command::Info => Ok(Reply::Info {
-                version: CONTROL_VERSION,
-                epoch: self.epoch,
-                now: self.clock.now(),
-            }),
-            Command::Inspect(key) => {
-                if !self.allowed(caller, key) {
-                    return Err(Error::Denied);
-                }
-                Ok(Reply::Inspection(Box::new(
-                    self.inventory[&key.id].device.clone(),
-                )))
-            }
-            Command::Sessions => Ok(Reply::Sessions(
-                self.sessions
-                    .values()
-                    .filter(|lease| caller.administrator || lease.view.peer == caller.peer)
-                    .map(|lease| lease.view.id)
-                    .collect(),
-            )),
-            Command::Unshare(key) => {
-                if !caller.administrator {
-                    return Err(Error::Denied);
-                }
-                if !self.allowed(caller, key) {
-                    return Err(Error::NotFound);
-                }
-                // Evaluate visibility before removing the former grantees.
-                self.emit_inventory(key.id, None);
-                self.grants.retain(|(id, _), _| *id != key.id);
-                let mut cursor = None;
-                while let Some(id) = self.next_session(cursor) {
-                    cursor = Some(id);
-                    if self.sessions[&id].view.devices.contains(&key) {
-                        self.drain(id, Error::Denied);
-                    }
-                }
-                Ok(Reply::Done)
-            }
-            Command::List => Ok(Reply::Devices(
-                self.inventory
-                    .values()
-                    .filter(|d| self.allowed(caller, d.device.key))
-                    .map(|d| DeviceInfo {
-                        name: d.name.clone(),
-                        key: d.device.key,
-                        busy: self.busy(d.device.key),
-                        shared: self.grants.keys().any(|(id, _)| *id == d.device.key.id),
-                        vendor: d.device.wire.vendor_id,
-                        product: d.device.wire.product_id,
-                        speed: d.device.wire.speed,
-                        class: d.device.wire.class,
-                    })
-                    .collect(),
-            )),
-            Command::Authorize {
-                device,
-                peer,
-                allow,
-            } => self.authorize(caller, device, peer, allow),
-            Command::Permissions(key) => self.permissions(caller, key),
-            Command::Attach(keys) => self.attach(caller, keys, deadline),
-            Command::Detach(id) => {
-                self.owner(caller, id)?;
-                self.drain(id, Error::Cancelled);
-                Ok(Reply::Done)
-            }
-            Command::Status(id) => {
-                self.owner(caller, id)?;
-                Ok(Reply::Session(self.sessions[&id].view.clone()))
-            }
-            Command::Heartbeat(id) => {
-                self.owner(caller, id)?;
-                let l = self.sessions.get_mut(&id).unwrap();
-                if l.view.state != SessionState::Active || self.clock.now() >= l.expires {
-                    return Err(Error::Deadline);
-                }
-                l.expires = self.clock.now().saturating_add(self.config.lease_ms);
-                Ok(Reply::Done)
-            }
-            Command::Subscribe => self.subscribe(caller),
-            Command::Poll(id) => self.poll_event(caller, id),
-            Command::Unsubscribe(id) => self.unsubscribe(caller, id),
-            Command::Forget(id) => {
-                self.owner(caller, id)?;
-                if self.sessions[&id].view.state != SessionState::Closed {
-                    return Err(Error::State);
-                }
-                self.sessions.remove(&id);
-                Ok(Reply::Done)
-            }
-            Command::Shutdown => {
-                if !caller.administrator {
-                    return Err(Error::Denied);
-                }
-                self.shutdown();
-                Ok(Reply::Done)
-            }
-        }
-    }
-}
+mod policy;

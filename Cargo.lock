@@ -357,6 +357,7 @@ dependencies = [
  "knightbus-ipc",
  "knightbus-usb",
  "knightbus-usbip",
+ "log",
  "serde",
 ]
 
@@ -365,6 +366,7 @@ name = "knightbus-ffi"
 version = "0.1.0"
 dependencies = [
  "knightbus-sdk",
+ "knightbus-transport",
 ]
 
 [[package]]
@@ -430,6 +432,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "spake2",
+ "subtle",
  "zeroize",
 ]
 
@@ -446,7 +449,9 @@ name = "knightbus-windows-importer"
 version = "0.1.0"
 dependencies = [
  "knightbus-core",
+ "knightbus-ipc",
  "knightbus-transport",
+ "socket2",
  "windows-sys 0.61.2",
 ]
 

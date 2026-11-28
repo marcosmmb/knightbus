@@ -48,7 +48,12 @@ def download(url, path, expected):
 
 
 def extract_driver(archive, destination, cache):
-    """Unpack data only; never run the upstream installer or its applications."""
+    """Run the SHA-256-pinned third-party Inno Unpacker to extract driver data.
+
+    The unpacker executes with the build account's rights. Build on a disposable,
+    unprivileged Windows worker; neither the upstream installer nor its bundled
+    applications are executed. Verify each extracted driver file separately.
+    """
     unpacker = cache / "innounp-2.zip"
     download(UNPACKER_URL, unpacker, UNPACKER_SHA256)
     with tempfile.TemporaryDirectory(dir=cache) as temporary:

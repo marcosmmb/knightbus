@@ -1,5 +1,4 @@
 //! Authenticated sessions, peer liveness and shared exporter hosting.
-use crate::operation::Operation;
 use crate::{
     Stream,
     control::{Framed, Message, Rate, TICKET_BYTES, TIMEOUT},
@@ -12,11 +11,12 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Wake, Waker},
     time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
 const MAX_CONNECTIONS: usize = 32;
 // Bound listener work independently from the number of active forwarding workers.
 const ACCEPT_BATCH: usize = 16;
@@ -27,6 +27,8 @@ const LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
 const MAX_AUDIT: usize = 256;
 const MAX_EVENTS: usize = 64;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_UNGRANTED_LINKS: usize = 1;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_INTERVAL: Duration = Duration::from_millis(1);
 const USB_LISTENER: mio::Token = mio::Token(0);
@@ -64,39 +66,22 @@ impl Lease {
     }
 }
 #[derive(Default)]
-pub(crate) struct Wakes(Mutex<Vec<Option<Waker>>>);
+struct Wakes(Mutex<Option<Arc<mio::Waker>>>);
 impl Wakes {
-    pub fn register(&self, waker: Waker) -> Result<usize> {
-        let mut slots = self.0.lock().map_err(|_| Error::Internal)?;
-        if let Some(index) = slots.iter().position(Option::is_none) {
-            slots[index] = Some(waker);
-            return Ok(index);
-        }
-        if slots.len() >= MAX_CONNECTIONS {
-            return Err(Error::Exhausted);
-        }
-        slots.push(Some(waker));
-        Ok(slots.len() - 1)
-    }
-    pub fn unregister(&self, index: usize) {
-        if let Ok(mut slots) = self.0.lock() {
-            slots[index] = None;
-        }
-    }
     fn signal(&self) {
-        if let Ok(slots) = self.0.lock() {
-            for w in slots.iter().flatten() {
-                w.wake_by_ref();
-            }
+        if let Ok(waker) = self.0.lock()
+            && let Some(waker) = waker.as_ref()
+        {
+            let _ = waker.wake();
         }
     }
 }
 impl Wake for Wakes {
     fn wake(self: Arc<Self>) {
-        self.signal()
+        self.signal();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.signal()
+        self.signal();
     }
 }
 struct Link {
@@ -143,7 +128,11 @@ impl State {
             .links
             .values_mut()
             .find(|link| {
-                link.peer == peer && link.ticket.as_ref().is_some_and(|t| t.as_slice() == ticket)
+                link.peer == peer
+                    && link
+                        .ticket
+                        .as_ref()
+                        .is_some_and(|t| bool::from(t.as_slice().ct_eq(ticket)))
             })
             .ok_or(Error::Denied)?;
         link.lease.check()?;
@@ -169,7 +158,7 @@ pub enum AuditKind {
     Permission,
     /// An authenticated data connection passed its one-use ticket check.
     DataConnected,
-    /// Earlier audit records were lost; resnapshot state.
+    /// New records were dropped while the queue was full; resnapshot state.
     Overflow,
 }
 /// Bounded audit record. No certificates, credentials, USB descriptors or payloads.
@@ -183,13 +172,16 @@ pub struct Audit {
     pub error: Option<Error>,
 }
 /// One authoritative engine shared by management and USB connections.
-/// Native callbacks wake all attached streams; engine calls remain serialized.
+/// Native callbacks wake the housekeeping owner, which notifies affected sessions.
 pub struct Host<B, C> {
     engine: Mutex<Engine<B, C>>,
+    peer_budgets: Mutex<BTreeMap<PeerId, Budget>>,
     identity: Identity,
     state: Mutex<State>,
     wakes: Arc<Wakes>,
     audit: Mutex<std::collections::VecDeque<Audit>>,
+    anonymous_failures: AtomicU64,
+    audit_overflow: AtomicBool,
     stop: knightbus_ipc::local::Cancellation,
 }
 impl<B: ExporterBackend, C: Clock> Host<B, C> {
@@ -199,6 +191,7 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         engine.set_waker(Some(Waker::from(wakes.clone())));
         Self {
             engine: Mutex::new(engine),
+            peer_budgets: Mutex::new(BTreeMap::new()),
             identity,
             state: Mutex::new(State {
                 peers,
@@ -207,25 +200,36 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             }),
             wakes,
             audit: Mutex::new(std::collections::VecDeque::new()),
+            anonymous_failures: AtomicU64::new(0),
+            audit_overflow: AtomicBool::new(false),
             stop: Default::default(),
         }
     }
     fn record(&self, kind: AuditKind, peer: Option<PeerId>, error: Option<Error>) {
         if let Ok(mut queue) = self.audit.lock() {
             if queue.len() >= MAX_AUDIT {
-                queue.clear();
-                queue.push_back(Audit {
-                    kind: AuditKind::Overflow,
-                    peer: None,
-                    error: None,
-                });
+                self.audit_overflow.store(true, Ordering::Release);
+                return;
             }
             queue.push_back(Audit { kind, peer, error });
         }
     }
     /// Drain one audit record; the host decides whether to persist it.
     pub fn audit(&self) -> Option<Audit> {
-        self.audit.lock().ok()?.pop_front()
+        let mut queue = self.audit.lock().ok()?;
+        queue.pop_front().or_else(|| {
+            self.audit_overflow
+                .swap(false, Ordering::AcqRel)
+                .then_some(Audit {
+                    kind: AuditKind::Overflow,
+                    peer: None,
+                    error: None,
+                })
+        })
+    }
+    /// Failed anonymous admissions, kept separately from security audit records.
+    pub fn anonymous_failures(&self) -> u64 {
+        self.anonymous_failures.load(Ordering::Relaxed)
     }
     /// Enroll an explicitly confirmed public certificate. Device access stays denied.
     pub fn pair(&self, certificate: Vec<u8>, confirmed: PeerId) -> Result<()> {
@@ -241,6 +245,10 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
     pub fn revoke(&self, peer: PeerId) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Internal)?;
         state.peers.revoke(peer);
+        self.peer_budgets
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .remove(&peer);
         for link in state.links.values().filter(|link| link.peer == peer) {
             link.lease.close();
         }
@@ -270,6 +278,15 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
     /// Execute locally authenticated management. Callers come from OS credentials,
     /// never from a network message. Both hosts retain the same core contract.
     pub fn execute(&self, caller: Caller, command: Command, deadline: u64) -> Result<Reply> {
+        let changed = !matches!(
+            command,
+            Command::Info
+                | Command::List
+                | Command::Sessions
+                | Command::Status(_)
+                | Command::Poll(_)
+                | Command::Permissions(_)
+        );
         let permission = matches!(command, Command::Authorize { .. } | Command::Unshare(_));
         let shutdown = matches!(command, Command::Shutdown);
         let result = self
@@ -287,13 +304,15 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         if shutdown && result.is_ok() {
             self.stop.cancel();
         }
-        self.wakes.signal();
+        if changed {
+            self.wakes.signal();
+        }
         result
     }
     /// Reload protected enrollment records. Removed peers lose grants and live leases.
     /// Replacing the local identity requires a restart, never a silent key switch.
     pub fn refresh(&self, store: &crate::security::Store) -> Result<()> {
-        if store.identity()?.peer() != self.identity.peer() {
+        if crate::security::fingerprint(&store.certificate()?) != self.identity.peer() {
             return Err(Error::Denied);
         }
         let peers = store.peers()?;
@@ -328,25 +347,31 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         }
         self.wakes.signal();
     }
-    fn control(&self, stream: TcpStream) -> Result<()> {
-        let peers = self
-            .state
-            .lock()
-            .map_err(|_| Error::Internal)?
-            .peers
-            .clone();
-        let stream = Stream::accept(stream, &self.identity, &peers, Channel::Control, TIMEOUT)?;
+    fn control(&self, stream: Stream) -> Result<()> {
         let caller = stream.caller().ok_or(Error::Denied)?;
         let mut ticket = [0; TICKET_BYTES];
         ring::rand::SystemRandom::new()
             .fill(&mut ticket)
             .map_err(|_| Error::Internal)?;
         let lease = Arc::new(Lease::new());
-        let id = self.state.lock().map_err(|_| Error::Internal)?.open_link(
-            caller.peer,
-            ticket,
-            lease.clone(),
-        )?;
+        let granted = self
+            .engine
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .has_grants(caller.peer);
+        let mut state = self.state.lock().map_err(|_| Error::Internal)?;
+        if !granted
+            && state
+                .links
+                .values()
+                .filter(|l| l.peer == caller.peer)
+                .count()
+                >= MAX_UNGRANTED_LINKS
+        {
+            return Err(Error::Exhausted);
+        }
+        let id = state.open_link(caller.peer, ticket, lease.clone())?;
+        drop(state);
         self.record(AuditKind::Connected, Some(caller.peer), None);
         let result = self.control_loop(stream, caller, &lease, ticket);
         lease.close();
@@ -394,8 +419,8 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             return Err(Error::Internal);
         };
         wire.send(&Message::Inventory(devices).encode()?)?;
-        let mut sequence = 0u64;
         let mut rate = Rate::new();
+        let mut sequence = 0u64;
         loop {
             lease.check()?;
             if self.stop.is_cancelled() {
@@ -413,21 +438,17 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
                 lease.renew()?;
                 wire.send(&Message::Pong(next).encode()?)?;
             }
-            if let Reply::Event(Some(event)) =
-                self.execute(caller, Command::Poll(subscription), u64::MAX)?
-            {
+            for _ in 0..MAX_EVENTS {
+                let Reply::Event(Some(event)) =
+                    self.execute(caller, Command::Poll(subscription), u64::MAX)?
+                else {
+                    break;
+                };
                 wire.send(&Message::Event(event).encode()?)?;
             }
         }
     }
-    fn usb(&self, stream: TcpStream) -> Result<()> {
-        let peers = self
-            .state
-            .lock()
-            .map_err(|_| Error::Internal)?
-            .peers
-            .clone();
-        let stream = Stream::accept(stream, &self.identity, &peers, Channel::Usb, TIMEOUT)?;
+    fn usb(&self, stream: Stream) -> Result<()> {
         let caller = stream.caller().ok_or(Error::Denied)?;
         let mut wire = Framed::new(stream)?;
         let ticket = wire.receive(TIMEOUT)?.ok_or(Error::Deadline)?;
@@ -437,12 +458,15 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             .map_err(|_| Error::Internal)?
             .consume_ticket(caller.peer, &ticket)?;
         self.record(AuditKind::DataConnected, Some(caller.peer), None);
-        let result = crate::exporter::authenticated(
-            &mut &self.engine,
-            wire.into_stream()?,
-            &lease,
-            &self.wakes,
-        );
+        let budget = {
+            let mut budgets = self.peer_budgets.lock().map_err(|_| Error::Internal)?;
+            budgets
+                .entry(caller.peer)
+                .or_insert_with(|| self.engine.lock().expect("engine lock").peer_budget())
+                .clone()
+        };
+        let result =
+            crate::exporter::authenticated(&mut &self.engine, wire.into_stream()?, &lease, budget);
         self.record(
             AuditKind::Disconnected,
             Some(caller.peer),
@@ -463,6 +487,11 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
         store: Option<&crate::security::Store>,
     ) -> Result<()> {
         let mut listeners = Listeners::new(usb, control)?;
+        const ENGINE_WAKE: mio::Token = mio::Token(3);
+        *self.wakes.0.lock().map_err(|_| Error::Internal)? = Some(Arc::new(
+            mio::Waker::new(listeners.poll.registry(), ENGINE_WAKE)
+                .map_err(|_| Error::Unavailable)?,
+        ));
         let result = std::thread::scope(|scope| -> Result<()> {
             struct StopOnExit<'a, B: ExporterBackend, C: Clock>(&'a Host<B, C>);
             impl<B: ExporterBackend, C: Clock> Drop for StopOnExit<'_, B, C> {
@@ -472,16 +501,24 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
             }
             let _stop = StopOnExit(self);
             let mut workers = Vec::new();
-            let mut rate = Rate::new();
+            let mut handshakes = crate::admission::Handshakes::default();
+            let mut refreshed = None::<Instant>;
             while !self.stop.is_cancelled() {
                 workers
                     .retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
-                if let Some(store) = store {
-                    self.refresh(store)?;
+                if refreshed.is_none_or(|last| last.elapsed() >= HOUSEKEEPING) {
+                    if let Some(store) = store
+                        && let Err(error) = self.refresh(store)
+                    {
+                        knightbus_core::diagnostics::warn!(
+                            "trust reload failed; retaining current peers: {error:?}"
+                        );
+                    }
+                    refreshed = Some(Instant::now());
                 }
                 if let Some(management) = management
                     && workers.len() < MAX_CONNECTIONS
-                    && let Some(connection) = management.accept()?
+                    && let Ok(Some(connection)) = management.try_accept()
                 {
                     workers.push(scope.spawn(move || {
                         let _ = connection.serve(&self.stop, |caller, command, deadline| {
@@ -492,15 +529,31 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                 // Tick leases even when no socket is active.
                 self.engine.lock().map_err(|_| Error::Internal)?.tick();
                 let capacity = (MAX_CONNECTIONS - MANAGEMENT_RESERVE).saturating_sub(workers.len());
-                for (channel, stream) in listeners.accept(capacity, &mut rate)? {
+                let peers = self
+                    .state
+                    .lock()
+                    .map_err(|_| Error::Internal)?
+                    .peers
+                    .clone();
+                handshakes.refresh(&self.identity, &peers)?;
+                for (channel, stream) in listeners.accept(MAX_CONNECTIONS)? {
+                    if handshakes
+                        .insert(channel, stream, listeners.poll.registry())
+                        .is_err()
+                    {
+                        self.anonymous_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let (authenticated, failures) =
+                    handshakes.advance(listeners.poll.registry(), &peers);
+                self.anonymous_failures
+                    .fetch_add(failures, Ordering::Relaxed);
+                for (channel, stream) in authenticated.into_iter().take(capacity) {
                     workers.push(scope.spawn(move || {
-                        let result = match channel {
+                        let _ = match channel {
                             Channel::Usb => self.usb(stream),
                             Channel::Control => self.control(stream),
                         };
-                        if let Err(error) = result {
-                            self.record(AuditKind::Disconnected, None, Some(error));
-                        }
                     }));
                 }
             }
@@ -527,6 +580,23 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
             std::thread::sleep(CLEANUP_INTERVAL);
         }
         Ok(())
+    }
+}
+
+fn retry_listener_error(error: &std::io::Error) -> Result<()> {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::Interrupted
+        | ErrorKind::WouldBlock => Ok(()),
+        ErrorKind::InvalidInput | ErrorKind::NotConnected => Err(Error::Unavailable),
+        _ => {
+            // Includes descriptor exhaustion (EMFILE/ENFILE). Keep live sessions.
+            knightbus_core::diagnostics::warn!("listener temporarily unavailable: {error}");
+            std::thread::sleep(ACCEPT_BACKOFF);
+            Ok(())
+        }
     }
 }
 
@@ -561,20 +631,21 @@ impl Listeners {
         })
     }
 
-    fn accept(&mut self, capacity: usize, rate: &mut Rate) -> Result<Vec<(Channel, TcpStream)>> {
+    fn accept(&mut self, capacity: usize) -> Result<Vec<(Channel, TcpStream)>> {
         let timeout = if self.ready.iter().any(|ready| *ready) {
             Duration::ZERO
         } else {
             HOUSEKEEPING
         };
-        self.poll
-            .poll(&mut self.events, Some(timeout))
-            .map_err(|_| Error::Unavailable)?;
+        if let Err(error) = self.poll.poll(&mut self.events, Some(timeout)) {
+            retry_listener_error(&error)?;
+            return Ok(Vec::new());
+        }
         for event in &self.events {
             match event.token() {
                 USB_LISTENER => self.ready[USB_LISTENER.0] = true,
                 CONTROL_LISTENER => self.ready[CONTROL_LISTENER.0] = true,
-                _ => return Err(Error::Internal),
+                _ => {} // Pre-authentication socket readiness is drained below.
             }
         }
         let mut accepted = Vec::new();
@@ -592,9 +663,12 @@ impl Listeners {
                         self.ready[token.0] = false;
                         break;
                     }
-                    Err(_) => return Err(Error::Unavailable),
+                    Err(error) => {
+                        retry_listener_error(&error)?;
+                        break;
+                    }
                 };
-                if accepted.len() < capacity && rate.admit().is_ok() {
+                if accepted.len() < capacity {
                     accepted.push((channel, stream.into()));
                 }
             }
@@ -603,363 +677,11 @@ impl Listeners {
     }
 }
 
-/// An importer control link. A worker sends heartbeats and receives bounded events;
-/// dropping it closes the link and causes the exporter to drain its device lease.
-pub struct Remote {
-    inventory: Vec<DeviceInfo>,
-    ticket: Option<[u8; TICKET_BYTES]>,
-    alive: Arc<Lease>,
-    events: Arc<Mutex<std::collections::VecDeque<Event>>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    peer: PeerId,
-}
-impl Remote {
-    /// Authenticate and negotiate the versioned control link.
-    pub fn connect(
-        stream: TcpStream,
-        identity: &Identity,
-        peers: &Peers,
-        peer: PeerId,
-    ) -> Result<Self> {
-        Self::connect_until(
-            stream,
-            identity,
-            peers,
-            peer,
-            &Operation::new(Instant::now() + TIMEOUT, &|| false),
-        )
-    }
-    /// Negotiate using the caller's shared deadline and cancellation signal.
-    pub fn connect_until(
-        stream: TcpStream,
-        identity: &Identity,
-        peers: &Peers,
-        peer: PeerId,
-        operation: &Operation<'_>,
-    ) -> Result<Self> {
-        let stream =
-            Stream::connect_until(stream, identity, peers, peer, Channel::Control, operation)?;
-        let mut wire = Framed::new(stream)?;
-        let hello = wire
-            .receive_until(TIMEOUT, operation)?
-            .ok_or(Error::Deadline)?;
-        let Message::Hello(ticket) = Message::decode(&hello)? else {
-            return Err(Error::Version);
-        };
-        let metadata = wire
-            .receive_until(TIMEOUT, operation)?
-            .ok_or(Error::Deadline)?;
-        let Message::Inventory(inventory) = Message::decode(&metadata)? else {
-            return Err(Error::Version);
-        };
-        let alive = Arc::new(Lease::new());
-        let events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-        let worker_alive = alive.clone();
-        let worker_events = events.clone();
-        let worker = std::thread::Builder::new()
-            .name("knightbus-control".into())
-            .spawn(move || {
-                let _ = Self::heartbeat(&mut wire, &worker_alive, &worker_events);
-                worker_alive.close();
-            })
-            .map_err(|_| Error::Unavailable)?;
-        Ok(Self {
-            inventory,
-            ticket: Some(ticket),
-            alive,
-            events,
-            worker: Some(worker),
-            peer,
-        })
-    }
-    fn heartbeat(
-        wire: &mut Framed,
-        alive: &Lease,
-        events: &Mutex<std::collections::VecDeque<Event>>,
-    ) -> Result<()> {
-        let mut sequence = 0u64;
-        let mut acknowledged = 0u64;
-        let mut event_sequence = 0u64;
-        let mut sent = Instant::now() - HEARTBEAT;
-        loop {
-            alive.check()?;
-            if sent.elapsed() >= HEARTBEAT {
-                sequence = sequence.checked_add(1).ok_or(Error::Exhausted)?;
-                wire.send_until(
-                    &Message::Ping(sequence).encode()?,
-                    &Operation::new(Instant::now() + TIMEOUT, &|| alive.check().is_err()),
-                )?;
-                sent = Instant::now();
-            }
-            if let Some(frame) = wire.receive_until(
-                HOUSEKEEPING,
-                &Operation::new(Instant::now() + TIMEOUT, &|| alive.check().is_err()),
-            )? {
-                match Message::decode(&frame)? {
-                    Message::Pong(pong) => {
-                        if pong != acknowledged.checked_add(1).ok_or(Error::Exhausted)?
-                            || pong > sequence
-                        {
-                            return Err(Error::Invalid);
-                        }
-                        acknowledged = pong;
-                        alive.renew()?;
-                    }
-                    Message::Event(event) => {
-                        if event.sequence <= event_sequence {
-                            return Err(Error::Invalid);
-                        }
-                        event_sequence = event.sequence;
-                        Self::push_event(events, event)?;
-                    }
-                    _ => return Err(Error::Invalid),
-                }
-            }
-        }
-    }
-    fn push_event(events: &Mutex<std::collections::VecDeque<Event>>, event: Event) -> Result<()> {
-        let mut queue = events.lock().map_err(|_| Error::Internal)?;
-        if queue.len() >= MAX_EVENTS {
-            queue.clear();
-            queue.push_back(Event {
-                kind: EventKind::Resync,
-                sequence: event.sequence,
-                session: None,
-            });
-        } else {
-            queue.push_back(event);
-        }
-        Ok(())
-    }
-    /// Grant-filtered display metadata captured during this authenticated handshake.
-    pub fn inventory(&self) -> &[DeviceInfo] {
-        &self.inventory
-    }
-    /// Bind one new USB stream to this link using its one-use capability.
-    pub fn usb(&mut self, stream: TcpStream, identity: &Identity, peers: &Peers) -> Result<Stream> {
-        self.usb_until(
-            stream,
-            identity,
-            peers,
-            &Operation::new(Instant::now() + TIMEOUT, &|| false),
-        )
-    }
-    /// Bind USB within the same operation as control negotiation and bootstrap.
-    pub fn usb_until(
-        &mut self,
-        stream: TcpStream,
-        identity: &Identity,
-        peers: &Peers,
-        operation: &Operation<'_>,
-    ) -> Result<Stream> {
-        self.alive.check()?;
-        let ticket = self.ticket.take().ok_or(Error::State)?;
-        let stream =
-            Stream::connect_until(stream, identity, peers, self.peer, Channel::Usb, operation)?;
-        let mut wire = Framed::new(stream)?;
-        wire.send_until(&ticket, operation)?;
-        wire.into_stream()
-    }
-    /// Fail promptly if the authenticated control link has stopped making progress.
-    pub fn check(&self) -> Result<()> {
-        self.alive.check()
-    }
-    /// Take the next exporter-originated notification; overflow requests a resnapshot.
-    pub fn event(&self) -> Option<Event> {
-        self.events.lock().ok()?.pop_front()
-    }
-}
-impl Drop for Remote {
-    fn drop(&mut self) {
-        self.alive.close();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
+mod remote;
+pub use remote::Remote;
 
-/// Shared local management commands for native runners. No USB payload enters IPC.
-pub fn command(args: &[String]) -> Option<std::result::Result<(), Box<dyn std::error::Error>>> {
-    if args.first().is_none_or(|s| s != "manage") {
-        return None;
-    }
-    Some((|| {
-        let [_, path, operation, rest @ ..] = args else {
-            return Err("usage: manage SOCKET list|permissions DEVICE_ID GENERATION|grant DEVICE_ID GENERATION PEER|deny DEVICE_ID GENERATION PEER|shutdown".into());
-        };
-        let key = |id: &str,
-                   generation: &str|
-         -> std::result::Result<DeviceKey, Box<dyn std::error::Error>> {
-            Ok(DeviceKey {
-                id: DeviceId(u64::from_str_radix(id.trim_start_matches("0x"), 16)?),
-                generation: generation.parse()?,
-            })
-        };
-        let command = match (operation.as_str(), rest) {
-            ("list", []) => Command::List,
-            ("shutdown", []) => Command::Shutdown,
-            ("permissions", [id, generation]) => Command::Permissions(key(id, generation)?),
-            ("grant" | "deny", [id, generation, peer]) => Command::Authorize {
-                device: key(id, generation)?,
-                peer: crate::security::parse_fingerprint(peer)?,
-                allow: operation == "grant",
-            },
-            _ => return Err("invalid management command".into()),
-        };
-        let mut client = knightbus_ipc::local::Client::connect(std::path::Path::new(path))?;
-        println!("{:?}", client.call(command, u64::MAX)?);
-        Ok(())
-    })())
-}
+mod cli;
+pub use cli::command;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn queued_connections_survive_an_exhausted_readiness_batch() {
-        let usb = TcpListener::bind("127.0.0.1:0").unwrap();
-        let control = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = usb.local_addr().unwrap();
-        let mut listeners = Listeners::new(usb, control).unwrap();
-        let clients: Vec<_> = (0..ACCEPT_BATCH + 1)
-            .map(|_| TcpStream::connect(address).unwrap())
-            .collect();
-        let mut rate = Rate::new();
-        assert_eq!(
-            listeners.accept(MAX_CONNECTIONS, &mut rate).unwrap().len(),
-            ACCEPT_BATCH
-        );
-        // No new connection arrives to produce another edge.
-        assert_eq!(
-            listeners.accept(MAX_CONNECTIONS, &mut rate).unwrap().len(),
-            1
-        );
-        drop(clients);
-    }
-
-    #[test]
-    fn links_require_pairing_and_respect_the_per_peer_limit() {
-        let identity = Identity::generate().unwrap();
-        let peer = identity.peer();
-        let mut state = State {
-            peers: Peers::default(),
-            links: BTreeMap::new(),
-            next: 0,
-        };
-        let open =
-            |state: &mut State| state.open_link(peer, [42; TICKET_BYTES], Arc::new(Lease::new()));
-        assert_eq!(open(&mut state), Err(Error::Denied));
-        state
-            .peers
-            .pair(identity.certificate().to_vec(), peer)
-            .unwrap();
-        for _ in 0..MAX_LINKS_PER_PEER {
-            open(&mut state).unwrap();
-        }
-        assert_eq!(open(&mut state), Err(Error::Exhausted));
-        state.links.remove(&1);
-        open(&mut state).unwrap();
-    }
-
-    #[test]
-    fn excess_notifications_request_a_resnapshot() {
-        let events = Mutex::new(std::collections::VecDeque::new());
-        for sequence in 1..=MAX_EVENTS as u64 + 1 {
-            Remote::push_event(
-                &events,
-                Event {
-                    kind: EventKind::Inventory,
-                    sequence,
-                    session: None,
-                },
-            )
-            .unwrap();
-        }
-        let queue = events.lock().unwrap();
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].kind, EventKind::Resync);
-        assert_eq!(queue[0].sequence, MAX_EVENTS as u64 + 1);
-    }
-
-    #[test]
-    fn remote_admission_cannot_use_reserved_management_slots() {
-        let usb = TcpListener::bind("127.0.0.1:0").unwrap();
-        let control = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = usb.local_addr().unwrap();
-        let mut listeners = Listeners::new(usb, control).unwrap();
-        let clients: Vec<_> = (0..MAX_CONNECTIONS)
-            .map(|_| TcpStream::connect(address).unwrap())
-            .collect();
-        let capacity = MAX_CONNECTIONS - MANAGEMENT_RESERVE;
-        let mut rate = Rate::new();
-        let mut accepted = listeners.accept(capacity, &mut rate).unwrap();
-        accepted.extend(
-            listeners
-                .accept(capacity - accepted.len(), &mut rate)
-                .unwrap(),
-        );
-        assert_eq!(accepted.len(), capacity);
-        assert!(accepted.iter().all(|(channel, _)| *channel == Channel::Usb));
-        drop(clients);
-    }
-
-    #[test]
-    fn tickets_are_peer_bound_expiring_and_consumed_once() {
-        let first = Identity::generate().unwrap();
-        let second = Identity::generate().unwrap();
-        let mut peers = Peers::default();
-        for identity in [&first, &second] {
-            peers
-                .pair(identity.certificate().to_vec(), identity.peer())
-                .unwrap();
-        }
-        let mut state = State {
-            peers,
-            links: BTreeMap::new(),
-            next: 1,
-        };
-        state.links.insert(
-            1,
-            Link {
-                peer: first.peer(),
-                ticket: Some([42; TICKET_BYTES]),
-                issued: Instant::now(),
-                lease: Arc::new(Lease::new()),
-            },
-        );
-        assert!(matches!(
-            state.consume_ticket(second.peer(), &[42; TICKET_BYTES]),
-            Err(Error::Denied)
-        ));
-        state
-            .consume_ticket(first.peer(), &[42; TICKET_BYTES])
-            .unwrap();
-        assert!(matches!(
-            state.consume_ticket(first.peer(), &[42; TICKET_BYTES]),
-            Err(Error::Denied)
-        ));
-        let link = state.links.get_mut(&1).unwrap();
-        link.ticket = Some([43; TICKET_BYTES]);
-        link.issued = Instant::now() - TIMEOUT;
-        assert!(matches!(
-            state.consume_ticket(first.peer(), &[43; TICKET_BYTES]),
-            Err(Error::Deadline)
-        ));
-        state.peers.revoke(first.peer());
-        assert!(matches!(
-            state.consume_ticket(first.peer(), &[43; TICKET_BYTES]),
-            Err(Error::Denied)
-        ));
-    }
-    #[test]
-    fn an_expired_heartbeat_cannot_resurrect_a_lease() {
-        let lease = Lease::new();
-        *lease.last.lock().unwrap() = Instant::now() - LEASE_TIMEOUT;
-        assert_eq!(lease.renew(), Err(Error::Deadline));
-        assert_eq!(lease.check(), Err(Error::Deadline));
-        let lease = Lease::new();
-        lease.close();
-        lease.close();
-        assert_eq!(lease.renew(), Err(Error::Unavailable));
-    }
-}
+mod tests;

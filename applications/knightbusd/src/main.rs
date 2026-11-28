@@ -24,7 +24,7 @@ fn run() -> Result<(), Error> {
     }
     if args.is_empty() || matches!(args.as_slice(), [help] if help == "--help") {
         println!(
-            "usage: knightbusd CONFIG ENDPOINT | --desktop STATE ENDPOINT\nmacOS root service: --desktop-user STATE ENDPOINT UID\nCreate a private endpoint parent first. Stop with knightbus manage ENDPOINT shutdown."
+            "usage: knightbusd CONFIG ENDPOINT | --desktop STATE ENDPOINT\nmacOS root service: --desktop-user STATE ENDPOINT UID | --desktop-app-user STATE ENDPOINT UID\nCreate a private endpoint parent first. Stop with knightbus manage ENDPOINT shutdown."
         );
         return Ok(());
     }
@@ -83,6 +83,7 @@ fn run() -> Result<(), Error> {
     result
 }
 fn main() {
+    knightbus_sdk::core::diagnostics::stderr();
     if let Err(error) = run() {
         eprintln!(
             "event=host_failed error={error:?}\n{}",

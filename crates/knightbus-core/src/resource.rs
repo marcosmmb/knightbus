@@ -21,6 +21,8 @@ pub struct Usage {
 struct State {
     limits: ResourceLimits,
     usage: Usage,
+    waiters: Vec<std::task::Waker>,
+    parent: Option<Budget>,
 }
 /// Shared admission authority. Cloning shares limits, never creates new credits.
 #[derive(Clone, Debug)]
@@ -37,14 +39,43 @@ impl Budget {
         Self(Arc::new(Mutex::new(State {
             limits,
             usage: Usage::default(),
+            waiters: Vec::new(),
+            parent: None,
+        })))
+    }
+    /// Add an independent admission limit while retaining the aggregate limit.
+    pub fn sub_budget(&self, limits: ResourceLimits) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            limits,
+            usage: Usage::default(),
+            waiters: Vec::new(),
+            parent: Some(self.clone()),
         })))
     }
     /// Inspect charged live storage and native operations.
     pub fn usage(&self) -> Usage {
         self.0.lock().expect("budget lock").usage
     }
+    /// Register a one-shot notification when storage or request credit is returned.
+    /// Duplicate registrations for the same worker are coalesced.
+    pub fn notify_available(&self, waker: std::task::Waker) {
+        let mut state = self.0.lock().expect("budget lock");
+        if let Some(parent) = &state.parent {
+            parent.notify_available(waker.clone());
+        }
+        if !state.waiters.iter().any(|w| w.will_wake(&waker)) {
+            state.waiters.push(waker);
+        }
+    }
     pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+            || self
+                .0
+                .lock()
+                .expect("budget lock")
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.same(other))
     }
     pub(crate) fn reserve(&self, bytes: usize, requests: usize) -> Result<Credit> {
         let mut s = self.0.lock().expect("budget lock");
@@ -56,6 +87,12 @@ impl Budget {
             .ok_or(Error::Exhausted)?;
         if b > s.limits.bytes || r > s.limits.requests {
             return Err(Error::Exhausted);
+        }
+        if let Some(parent) = &s.parent {
+            let mut credit = parent.reserve(bytes, requests)?;
+            // The child now owns this matching parent charge.
+            credit.bytes = 0;
+            credit.requests = 0;
         }
         s.usage = Usage {
             bytes: b,
@@ -108,17 +145,68 @@ impl Credit {
         extra.bytes = 0;
         Ok(())
     }
+    pub(crate) fn keep_bytes(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.bytes {
+            return self.grow(bytes - self.bytes);
+        }
+        let released = self.bytes - bytes;
+        self.bytes = bytes;
+        self.budget.release(released, 0);
+        Ok(())
+    }
+    pub(crate) fn buffer(&mut self, length: usize) -> Result<Buffer> {
+        if length > self.bytes {
+            return Err(Error::Exhausted);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| Error::Exhausted)?;
+        if bytes.capacity() > self.bytes {
+            self.grow(bytes.capacity() - self.bytes)?;
+        }
+        let credit = self.split(bytes.capacity());
+        bytes.resize(length, 0);
+        Ok(Buffer {
+            bytes,
+            _credit: credit,
+        })
+    }
     pub(crate) fn retire(&mut self) {
-        let mut s = self.budget.0.lock().expect("budget lock");
-        s.usage.requests -= self.requests;
-        self.requests = 0;
+        let requests = std::mem::take(&mut self.requests);
+        self.budget.release(0, requests);
     }
 }
 impl Drop for Credit {
     fn drop(&mut self) {
-        let mut s = self.budget.0.lock().expect("budget lock");
-        s.usage.bytes -= self.bytes;
-        s.usage.requests -= self.requests;
+        self.budget.release(self.bytes, self.requests);
+    }
+}
+impl Budget {
+    fn release(&self, bytes: usize, requests: usize) {
+        if bytes == 0 && requests == 0 {
+            return;
+        }
+        let mut state = self.0.lock().expect("budget lock");
+        state.usage.bytes -= bytes;
+        state.usage.requests -= requests;
+        let waiters = std::mem::take(&mut state.waiters);
+        let parent = state.parent.clone();
+        drop(state);
+        if let Some(parent) = parent {
+            parent.release(bytes, requests);
+        }
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+    /// Withdraw an availability notification after successful admission or shutdown.
+    pub fn cancel_notification(&self, waker: &std::task::Waker) {
+        let mut state = self.0.lock().expect("budget lock");
+        state.waiters.retain(|w| !w.will_wake(waker));
+        if let Some(parent) = &state.parent {
+            parent.cancel_notification(waker);
+        }
     }
 }
 /// Owned, non-cloneable buffer with capacity credits. Fields cannot be resized.
@@ -261,5 +349,42 @@ impl DecodedMessage {
         } else {
             crate::Transfer::new(&budget, header, &layout)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn child_limits_and_parent_limits_are_both_enforced_and_refunded() {
+        let root = Budget::new(ResourceLimits {
+            bytes: 100,
+            requests: 4,
+        });
+        let first = root.sub_budget(ResourceLimits {
+            bytes: 60,
+            requests: 2,
+        });
+        let second = root.sub_budget(ResourceLimits {
+            bytes: 60,
+            requests: 2,
+        });
+        let a = first.reserve(60, 2).unwrap();
+        assert!(first.reserve(1, 0).is_err());
+        assert!(first.reserve(0, 1).is_err());
+        let b = second.reserve(40, 2).unwrap();
+        assert!(second.reserve(1, 0).is_err());
+        assert_eq!(
+            root.usage(),
+            Usage {
+                bytes: 100,
+                requests: 4
+            }
+        );
+        drop(a);
+        drop(b);
+        assert_eq!(root.usage(), Usage::default());
+        assert!(first.same(&root));
+        assert!(!first.same(&second));
     }
 }

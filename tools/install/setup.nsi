@@ -2,7 +2,9 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !define PRODUCT "KnightBus"
-!define VERSION "0.1.0"
+!ifndef VERSION
+ !error "Pass /DVERSION from the workspace package version"
+!endif
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KnightBus"
 Name "${PRODUCT}"
 OutFile "${OUTPUT}"

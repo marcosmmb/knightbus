@@ -8,6 +8,7 @@ use std::{
 struct Entry {
     backend: Box<dyn ExporterBackend + Send>,
     wire_id: u32,
+    budget: Budget,
     session: Option<SessionId>,
     _credit: MemoryReservation,
 }
@@ -17,6 +18,8 @@ pub struct Group {
     entries: BTreeMap<DeviceKey, Entry>,
     waker: Option<Waker>,
     completion_cursor: Option<DeviceKey>,
+    routes: BTreeMap<(SessionId, u32), DeviceKey>,
+    pending: BTreeMap<TransferId, (DeviceKey, MemoryReservation)>,
 }
 impl Group {
     /// Install only inside `Engine::register_backend`, whose inventory limit bounds
@@ -36,7 +39,9 @@ impl Group {
         {
             return Err(Error::State);
         }
-        let credit = budget.reserve_memory(size_of::<(DeviceKey, Entry)>())?;
+        let credit = budget.reserve_memory(
+            size_of::<(DeviceKey, Entry)>() + size_of::<((SessionId, u32), DeviceKey)>(),
+        )?;
         backend.set_waker(self.waker.clone());
         self.entries.retain(|key, _| key.id != device.key.id);
         self.entries.insert(
@@ -44,6 +49,7 @@ impl Group {
             Entry {
                 backend,
                 wire_id: device.wire_id(),
+                budget: budget.clone(),
                 session: None,
                 _credit: credit,
             },
@@ -73,6 +79,15 @@ impl ExporterBackend for Group {
         if entry.session.is_some_and(|owner| owner != session) {
             return Poll::Ready(Err(Error::State));
         }
+        let route = (session, entry.wire_id);
+        if self
+            .routes
+            .get(&route)
+            .is_some_and(|key| *key != device.key)
+        {
+            return Poll::Ready(Err(Error::State));
+        }
+        self.routes.insert(route, device.key);
         entry.session = Some(session);
         entry.backend.claim(session, device)
     }
@@ -81,20 +96,31 @@ impl ExporterBackend for Group {
         id: TransferId,
         transfer: Transfer,
     ) -> std::result::Result<(), (Error, Transfer)> {
-        let entry = self
-            .entries
-            .values_mut()
-            .find(|e| e.session == Some(id.session) && e.wire_id == transfer.header().device_id);
-        match entry {
-            Some(e) => e.backend.submit(id, transfer),
-            None => Err((Error::NotFound, transfer)),
+        let Some(key) = self
+            .routes
+            .get(&(id.session, transfer.header().device_id))
+            .copied()
+        else {
+            return Err((Error::NotFound, transfer));
+        };
+        if self.pending.contains_key(&id) {
+            return Err((Error::Invalid, transfer));
         }
+        let entry = self.entries.get_mut(&key).expect("registered route");
+        let credit = match entry
+            .budget
+            .reserve_memory(size_of::<(TransferId, (DeviceKey, MemoryReservation))>())
+        {
+            Ok(credit) => credit,
+            Err(error) => return Err((error, transfer)),
+        };
+        entry.backend.submit(id, transfer)?;
+        self.pending.insert(id, (key, credit));
+        Ok(())
     }
     fn cancel(&mut self, id: TransferId) {
-        for entry in self
-            .entries
-            .values_mut()
-            .filter(|e| e.session == Some(id.session))
+        if let Some((key, _)) = self.pending.get(&id)
+            && let Some(entry) = self.entries.get_mut(key)
         {
             entry.backend.cancel(id);
         }
@@ -118,6 +144,7 @@ impl ExporterBackend for Group {
             });
         found.map(|(key, done)| {
             self.completion_cursor = Some(key);
+            self.pending.remove(&done.0);
             done
         })
     }
@@ -130,6 +157,7 @@ impl ExporterBackend for Group {
         }
         let result = entry.backend.release(session, device);
         if matches!(result, Poll::Ready(Ok(()))) {
+            self.routes.remove(&(session, entry.wire_id));
             entry.session = None;
         }
         result

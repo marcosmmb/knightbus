@@ -27,7 +27,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         [command, ..] if command == "serve" => standalone::run(&args),
-        _ => Err("usage: list | inspect REGISTRY_ID | serve REGISTRY_ID PORT --capture --insecure-loopback [--storage-unmounted]".into()),
+        _ => Err("usage: list | inspect REGISTRY_ID | serve REGISTRY_ID USB_PORT --capture (--insecure-loopback | --state DIR --peer FINGERPRINT --control-port PORT) [--storage-unmounted]".into()),
     }
 }
 
@@ -43,6 +43,7 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    knightbus_core::diagnostics::stderr();
     #[cfg(target_os = "macos")]
     if let Err(error) = run() {
         eprintln!(

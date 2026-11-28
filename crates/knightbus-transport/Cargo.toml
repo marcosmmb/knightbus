@@ -12,11 +12,12 @@ mio = { version = "=1.2.2", default-features = false, features = ["os-poll", "ne
 
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 ring = "=0.17.14"
+subtle = "=2.6.1"
 zeroize = "=1.9.1"
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
 knightbus-ipc = { path = "../knightbus-ipc" }
 spake2 = "=0.4.0"
-serde_json = "1"
+serde_json = "=1.0.154"
 
 [lints]
 workspace = true

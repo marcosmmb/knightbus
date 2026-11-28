@@ -112,6 +112,14 @@ struct Shared<S: Signal> {
     wake: Arc<S>,
     host: crate::WakeSource,
 }
+impl<S: Signal> std::task::Wake for Shared<S> {
+    fn wake(self: Arc<Self>) {
+        self.wake.notify();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake.notify();
+    }
+}
 impl<S: Signal> Shared<S> {
     fn notify_host(&self) {
         self.host.notify();
@@ -337,7 +345,7 @@ fn run<D: Driver>(
     factory: impl FnOnce() -> Result<D>,
     descriptors: Descriptors,
     budget: &Budget,
-    shared: &Shared<D::Signal>,
+    shared: &Arc<Shared<D::Signal>>,
     device_id: u32,
 ) -> Result<()> {
     let _native = budget.reserve_memory(D::NATIVE_BYTES)?;
@@ -381,7 +389,7 @@ struct Pump<'a, D: Driver> {
     driver: &'a mut D,
     descriptors: Descriptors,
     budget: &'a Budget,
-    shared: &'a Shared<D::Signal>,
+    shared: &'a Arc<Shared<D::Signal>>,
     device_id: u32,
     scratch: &'a mut crate::Buffer,
     tokens: [u64; SLOTS],
@@ -390,18 +398,20 @@ struct Pump<'a, D: Driver> {
     alternates: [u8; usb::MAX_SETTINGS],
     configured: bool,
     active_slots: u32,
+    endpoints: [Option<crate::Endpoint>; usb::ENDPOINT_DIRECTION_SLOTS],
 }
 impl<'a, D: Driver> Pump<'a, D> {
     fn new(
         driver: &'a mut D,
         descriptors: Descriptors,
         budget: &'a Budget,
-        shared: &'a Shared<D::Signal>,
+        shared: &'a Arc<Shared<D::Signal>>,
         device_id: u32,
         scratch: &'a mut crate::Buffer,
     ) -> Self {
         let alternates = [0; usb::MAX_SETTINGS];
         let active_slots = descriptors.active_slots(&alternates);
+        let endpoints = Self::endpoints(&descriptors, &alternates);
         Self {
             driver,
             descriptors,
@@ -415,12 +425,30 @@ impl<'a, D: Driver> Pump<'a, D> {
             alternates,
             configured: true,
             active_slots,
+            endpoints,
         }
+    }
+    fn endpoints(
+        descriptors: &Descriptors,
+        alternates: &[u8; usb::MAX_SETTINGS],
+    ) -> [Option<crate::Endpoint>; usb::ENDPOINT_DIRECTION_SLOTS] {
+        std::array::from_fn(|index| {
+            let number = index % (usize::from(usb::ENDPOINT_NUMBER_MASK) + 1);
+            let address = number as u8
+                | if index >= usb::IN_ENDPOINT_BIT_OFFSET as usize {
+                    usb::DIRECTION_IN
+                } else {
+                    0
+                };
+            descriptors.endpoint(address, alternates).ok()
+        })
     }
     fn run(&mut self) -> Result<()> {
         self.driver.notifications(self.shared.wake.clone())?;
         loop {
             if self.shared.mailbox.lock().unwrap().stop {
+                self.budget
+                    .cancel_notification(&Waker::from(self.shared.clone()));
                 return Ok(());
             }
             let mut progressed = self.complete()?;
@@ -453,6 +481,15 @@ impl<'a, D: Driver> Pump<'a, D> {
                     &mut self.active_slots,
                     &done,
                 )?;
+                if done.status == 0
+                    && done.transfer.header().endpoint == 0
+                    && matches!(
+                        done.transfer.header().setup[usb::SETUP_REQUEST],
+                        usb::SET_CONFIGURATION | usb::SET_INTERFACE
+                    )
+                {
+                    self.endpoints = Self::endpoints(&self.descriptors, &self.alternates);
+                }
                 self.driver
                     .complete(*token, &done, self.scratch.as_mut_slice())?;
                 *token = 0;
@@ -570,6 +607,22 @@ impl<'a, D: Driver> Pump<'a, D> {
             {
                 break;
             }
+            // Subscribe before checking credit so a concurrent release cannot
+            // be missed. Native requests remain queued until fully funded.
+            let wake = Waker::from(self.shared.clone());
+            self.budget.notify_available(wake.clone());
+            let reservation = match Transfer::reserve(
+                self.budget,
+                D::CAPABILITIES.transfer_bytes,
+                D::CAPABILITIES.iso_packets,
+            ) {
+                Ok(credit) => {
+                    self.budget.cancel_notification(&wake);
+                    credit
+                }
+                Err(Error::Exhausted) => break,
+                Err(error) => return Err(error),
+            };
             let Some(request) = self.driver.fetch(
                 mask,
                 &self.descriptors.topology,
@@ -606,7 +659,20 @@ impl<'a, D: Driver> Pump<'a, D> {
             }
             mask &= !(1 << index);
             progressed = true;
-            self.sequence = self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
+            // Native slots bound the live sequence window far below half of u32.
+            self.sequence = crate::usbip::next_sequence(self.sequence);
+            while self
+                .shared
+                .mailbox
+                .lock()
+                .unwrap()
+                .expected
+                .iter()
+                .flatten()
+                .any(|h| h.seqnum == self.sequence)
+            {
+                self.sequence = crate::usbip::next_sequence(self.sequence);
+            }
             let direction = if (if request.endpoint == 0 {
                 request.setup[usb::SETUP_TYPE]
             } else {
@@ -627,18 +693,35 @@ impl<'a, D: Driver> Pump<'a, D> {
                 transfer_buffer_length: request.length,
                 start_frame: request.start_frame,
                 number_of_packets: request.packets.len() as i32,
-                interval: self
-                    .descriptors
-                    .interval(request.endpoint, &self.alternates)?,
+                interval: if request.endpoint == 0 {
+                    0
+                } else {
+                    let index = usize::from(request.endpoint & usb::ENDPOINT_NUMBER_MASK)
+                        + if request.endpoint & usb::DIRECTION_IN != 0 {
+                            usb::IN_ENDPOINT_BIT_OFFSET as usize
+                        } else {
+                            0
+                        };
+                    Descriptors::endpoint_interval(
+                        self.endpoints[index].as_ref().ok_or(Error::Invalid)?,
+                        self.descriptors.speed(),
+                    )
+                },
                 setup: request.setup,
             };
-            let mut transfer = Transfer::new(self.budget, header, request.packets)?;
+            let mut transfer = Transfer::reserved(reservation, header, request.packets)?;
             let endpoint = if request.endpoint == 0 {
                 None
             } else {
                 Some(
-                    self.descriptors
-                        .endpoint(request.endpoint, &self.alternates)?,
+                    self.endpoints[usize::from(request.endpoint & usb::ENDPOINT_NUMBER_MASK)
+                        + if request.endpoint & usb::DIRECTION_IN != 0 {
+                            usb::IN_ENDPOINT_BIT_OFFSET as usize
+                        } else {
+                            0
+                        }]
+                    .clone()
+                    .ok_or(Error::Invalid)?,
                 )
             };
             transfer.validate_native(self.device_id, endpoint.as_ref(), D::CAPABILITIES)?;

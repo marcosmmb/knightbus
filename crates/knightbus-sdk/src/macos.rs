@@ -26,3 +26,46 @@ pub const CONTROL_ENDPOINT: &str = "/var/run/knightbus/control";
 pub const LEGACY_LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/io.knightbus.daemon.plist";
 /// System-domain label used to stop the previous launchd service.
 pub const LEGACY_LAUNCHD_LABEL: &str = "system/io.knightbus.daemon";
+
+/// Literal `codesign -R` argument pinned when the applications were built.
+/// Unsigned development builds cannot install or execute privileged helpers.
+#[cfg(target_os = "macos")]
+pub fn helper_requirement() -> crate::core::Result<String> {
+    use crate::core::Error;
+    const TEAM_ID_LENGTH: usize = 10;
+    let team = option_env!("KNIGHTBUS_TEAM_ID").ok_or(Error::Denied)?;
+    if team.len() != TEAM_ID_LENGTH
+        || !team
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(Error::Denied);
+    }
+    // Without the leading '=', codesign treats this argument as a filename.
+    Ok(format!(
+        "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
+    ))
+}
+
+/// Verify a release helper against the Team ID pinned when the applications were built.
+#[cfg(target_os = "macos")]
+pub fn verify_helper(path: &std::path::Path) -> crate::core::Result<()> {
+    use crate::core::Error;
+    let requirement = helper_requirement()?;
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "--strict",
+            "--all-architectures",
+            "-R",
+            &requirement,
+        ])
+        .arg(path)
+        .status()
+        .map_err(|_| Error::Unavailable)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Denied)
+    }
+}

@@ -210,6 +210,7 @@ struct Mailbox {
     slots: [Slot; SLOTS],
     cancelled: [bool; SLOTS],
     order: [u64; SLOTS],
+    indices: [usize; SLOTS],
     next_order: u64,
     _credit: MemoryReservation,
 }
@@ -258,6 +259,7 @@ impl<F> Backend<F> {
                     slots: std::array::from_fn(|_| Slot::Free),
                     cancelled: [false; SLOTS],
                     order: [0; SLOTS],
+                    indices: std::array::from_fn(|i| i),
                     next_order: 0,
                     _credit: credit,
                 }),
@@ -340,6 +342,10 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> ExporterBackend for B
         let Some(next_order) = m.next_order.checked_add(1) else {
             return Err((Error::Exhausted, transfer));
         };
+        // Maintain admission order once, instead of sorting on every wake.
+        let position = m.indices.iter().position(|index| *index == i).unwrap();
+        m.indices.copy_within(position + 1.., position);
+        m.indices[SLOTS - 1] = i;
         m.order[i] = m.next_order;
         m.next_order = next_order;
         m.slots[i] = Slot::Queued(id, transfer);
@@ -352,9 +358,9 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> ExporterBackend for B
         let mut m = self.lock();
         if let Some(i) = m.slots.iter().position(|s| s.id() == Some(id)) {
             m.cancelled[i] = true;
+            drop(m);
+            self.shared.wake.notify();
         }
-        drop(m);
-        self.shared.wake.notify();
     }
     fn poll_completion(&mut self) -> Option<(TransferId, Completion)> {
         let mut m = self.lock();
@@ -499,8 +505,7 @@ impl<D: Driver> Worker<D> {
         // admission order across slot reuse and sequence-number wraparound.
         let pass_end = m.next_order;
         let mut barrier_pending = 0;
-        let mut indices: [usize; SLOTS] = std::array::from_fn(|i| i);
-        indices.sort_unstable_by_key(|i| m.order[*i]);
+        let indices = m.indices;
         for i in indices {
             // New admissions while the lock was dropped belong to the next pass.
             if m.order[i] >= pass_end {

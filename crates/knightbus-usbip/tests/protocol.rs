@@ -924,13 +924,15 @@ fn deterministic_mutation_corpus_never_panics_and_success_reencodes() {
     }
 }
 
-#[path = "fuzz/support.rs"]
+#[path = "../../../tests/fuzz/support.rs"]
 mod fuzz_support;
 
 fn fuzz_seeds() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
     cases().into_iter().map(|(name, context)| {
         let (selector, r) = match context {
-            Context::Management => (0, request(Direction::Out, 64, -1)),
+            Context::Management | Context::ManagementRequests | Context::ManagementReplies => {
+                (0, request(Direction::Out, 64, -1))
+            }
             Context::Requests => (1, request(Direction::Out, 64, -1)),
             Context::Replies(r) => {
                 let r = r.unwrap_or(request(Direction::Out, 64, -1));
@@ -950,7 +952,7 @@ fn fuzz_seeds() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
 #[test]
 #[ignore = "writes local fuzz corpus; run explicitly before cargo fuzz"]
 fn write_fuzz_seeds() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz/corpus");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fuzz/corpus");
     for target in ["decode", "stream"] {
         let directory = root.join(target);
         std::fs::create_dir_all(&directory).unwrap();
@@ -1196,5 +1198,120 @@ fn blocking_reader_admits_storage_and_denial_does_not_read_a_body() {
         reader.position(),
         0,
         "admission precedes input allocation and reading"
+    );
+}
+
+#[test]
+fn management_direction_is_rejected_at_the_header() {
+    for (message, context) in [
+        (Message::DevListRequest, Context::ManagementReplies),
+        (
+            Message::DevListReply {
+                status: 0,
+                devices: vec![],
+            },
+            Context::ManagementRequests,
+        ),
+    ] {
+        let bytes = encode(&message, Limits::default(), &mut |_| Ok(())).unwrap();
+        assert!(
+            decode(&bytes, context, Limits::default(), &mut |_| panic!(
+                "wrong direction must not allocate"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn largest_devlist_has_linear_allocation_admission() {
+    let (message, _) = decode(
+        &fixture("devlist-two"),
+        Context::Management,
+        Limits::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    let Message::DevListReply { mut devices, .. } = message else {
+        panic!()
+    };
+    let mut device = devices.remove(0);
+    device.device.interfaces = u8::MAX;
+    device.interfaces = vec![
+        Interface {
+            class: 0xff,
+            subclass: 0,
+            protocol: 0
+        };
+        usize::from(u8::MAX)
+    ];
+    let limits = Limits::default();
+    let message = Message::DevListReply {
+        status: 0,
+        devices: vec![device; limits.devices],
+    };
+    let bytes = encode(&message, limits, &mut |_| Ok(())).unwrap();
+    let mut decoder = Decoder::new(Context::ManagementReplies, limits);
+    let mut charged = 0;
+    let mut decoded = None;
+    for chunk in bytes.chunks(7) {
+        let (_, next) = decoder
+            .push(chunk, &mut |n| {
+                charged += n;
+                Ok(())
+            })
+            .unwrap();
+        if next.is_some() {
+            decoded = next;
+        }
+    }
+    assert_eq!(decoded, Some(message));
+    // Geometric buffers plus owned decoded metadata stay linear in wire size.
+    assert!(
+        charged < bytes.len() * 8,
+        "charged {charged} for {} bytes",
+        bytes.len()
+    );
+}
+
+#[test]
+fn sparse_iso_output_packs_directly_and_validates_before_allocation() {
+    let bytes = fixture("return-iso-in");
+    let context = request(Direction::In, 8, 2);
+    let (Message::ReturnSubmit(reply), _) = decode(
+        &bytes,
+        Context::Replies(Some(context)),
+        Limits::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap() else {
+        panic!("ISO fixture");
+    };
+    let mut native = vec![0xff; context.transfer_buffer_length as usize];
+    let mut offset = 0;
+    for packet in &reply.iso_packets {
+        let count = packet.actual_length as usize;
+        native[packet.offset as usize..packet.offset as usize + count]
+            .copy_from_slice(&reply.data[offset..offset + count]);
+        offset += count;
+    }
+    let mut allocations = 0;
+    let frame = |data| Frame::ReturnIso {
+        header: (&reply).into(),
+        data,
+        packets: &reply.iso_packets,
+    };
+    let output = encode(frame(&native), Limits::default(), &mut |_| {
+        allocations += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(output, bytes);
+    assert_eq!(allocations, 1);
+    assert!(
+        encode(frame(&native[..1]), Limits::default(), &mut |_| panic!(
+            "invalid input allocated"
+        ))
+        .is_err()
     );
 }

@@ -13,6 +13,21 @@ use std::{
     task::{Wake, Waker},
     time::{Duration, Instant},
 };
+/// USB/IP discovery, import and forwarding.
+pub mod exporter;
+
+/// USB/IP import, descriptor bootstrap and forwarding.
+pub mod importer;
+
+mod admission;
+pub mod control;
+pub mod host;
+
+/// Shared deadline and cancellation for network setup.
+pub mod operation;
+
+mod clock;
+pub use clock::Mono;
 pub mod pairing;
 pub mod security;
 mod stream;
@@ -33,6 +48,7 @@ impl Wake for ReadyWake {
     }
 }
 const INPUT_BYTES: usize = 16 * 1024;
+const POLL_STORAGE_BYTES: usize = 16 * 1024;
 const IO_STEPS: usize = 16;
 const IO_BYTES: usize = INPUT_BYTES * IO_STEPS;
 const USBIP_PREFIX_BYTES: usize = 8;
@@ -72,7 +88,7 @@ impl Connection {
         stream.socket.set_nodelay(true).map_err(net_error)?;
         let tls_storage = budget.reserve_memory(stream.storage_bytes())?;
         let input = budget.buffer(INPUT_BYTES)?;
-        let storage = budget.reserve_memory(16 * 1024)?;
+        let storage = budget.reserve_memory(POLL_STORAGE_BYTES)?;
         let poll = mio::Poll::new().map_err(net_error)?;
         poll.registry()
             .register(&mut stream.socket, mio::Token(0), mio::Interest::READABLE)
@@ -848,18 +864,6 @@ mod tests {
         ));
     }
 }
-
-/// USB/IP discovery, import and forwarding.
-pub mod exporter;
-
-/// USB/IP import, descriptor bootstrap and forwarding.
-pub mod importer;
-
-pub mod control;
-pub mod host;
-
-/// Shared deadline and cancellation for network setup.
-pub mod operation;
 
 #[cfg(test)]
 mod connection_tests {

@@ -30,9 +30,9 @@ rustc-ice-*.txt
 **/evidence/
 **/evidences/
 /evidence-local/
-/crates/knightbus-usbip/tests/fuzz/corpus/
-/crates/knightbus-usbip/tests/fuzz/artifacts/
-/crates/knightbus-usbip/tests/fuzz/coverage/
+/tests/fuzz/corpus/
+/tests/fuzz/artifacts/
+/tests/fuzz/coverage/
 __pycache__/
 .DS_Store
 

@@ -1,0 +1,228 @@
+use super::*;
+
+#[test]
+fn failed_trust_reload_keeps_live_leases_and_a_later_revocation_closes_them() {
+    use crate::security::{Store, display_fingerprint};
+    let root = std::env::temp_dir().join(format!(
+        "kb-host-reload-{}-{}",
+        std::process::id(),
+        crate::security::epoch().unwrap()
+    ));
+    Store::initialize(&root).unwrap();
+    let store = Store::open(&root).unwrap();
+    let peer = Identity::generate().unwrap();
+    store
+        .pair(peer.certificate().to_vec(), peer.peer())
+        .unwrap();
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(knightbus_core::exporter::Group::default())
+    })
+    .unwrap();
+    let host = Host::new(engine, store.identity().unwrap(), store.peers().unwrap());
+    let lease = Arc::new(Lease::new());
+    host.state
+        .lock()
+        .unwrap()
+        .open_link(peer.peer(), [42; TICKET_BYTES], lease.clone())
+        .unwrap();
+    let record = root.join(format!("peer-{}", display_fingerprint(peer.peer())));
+    // Corrupt an existing protected record; refresh must finish reading and
+    // validating the complete snapshot before changing in-memory enrollment.
+    let contents = std::fs::read(&record).unwrap();
+    std::fs::write(&record, b"truncated certificate").unwrap();
+    assert!(host.refresh(&store).is_err());
+    assert!(host.state.lock().unwrap().peers.contains(peer.peer()));
+    assert_eq!(lease.check(), Ok(()));
+    assert!(!host.stop.is_cancelled());
+    std::fs::write(&record, contents).unwrap();
+    store.revoke(peer.peer()).unwrap();
+    host.refresh(&store).unwrap();
+    assert!(!host.state.lock().unwrap().peers.contains(peer.peer()));
+    assert_eq!(lease.check(), Err(Error::Unavailable));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn audit_overflow_preserves_earlier_records_and_ignores_anonymous_failures() {
+    let engine = Engine::new(
+        crate::exporter::Mono::default(),
+        Config::default(),
+        1,
+        |_| Ok(knightbus_core::exporter::Group::default()),
+    )
+    .unwrap();
+    let host = Host::new(engine, Identity::generate().unwrap(), Peers::default());
+    host.record(AuditKind::Paired, None, None);
+    for _ in 1..MAX_AUDIT {
+        host.record(AuditKind::Permission, None, None);
+    }
+    host.record(AuditKind::Revoked, None, None);
+    host.anonymous_failures
+        .fetch_add(MAX_AUDIT as u64, Ordering::Relaxed);
+    assert!(matches!(host.audit().unwrap().kind, AuditKind::Paired));
+    for _ in 1..MAX_AUDIT {
+        assert!(matches!(host.audit().unwrap().kind, AuditKind::Permission));
+    }
+    assert!(matches!(host.audit().unwrap().kind, AuditKind::Overflow));
+    assert!(host.audit().is_none());
+    assert_eq!(host.anonymous_failures(), MAX_AUDIT as u64);
+}
+
+#[test]
+fn transient_listener_errors_keep_the_host_running() {
+    use std::io::{Error as IoError, ErrorKind};
+    for kind in [
+        ErrorKind::ConnectionAborted,
+        ErrorKind::ConnectionReset,
+        ErrorKind::Interrupted,
+        ErrorKind::WouldBlock,
+        ErrorKind::OutOfMemory,
+    ] {
+        assert_eq!(retry_listener_error(&IoError::from(kind)), Ok(()));
+    }
+    for kind in [ErrorKind::InvalidInput, ErrorKind::NotConnected] {
+        assert_eq!(
+            retry_listener_error(&IoError::from(kind)),
+            Err(Error::Unavailable)
+        );
+    }
+}
+
+#[test]
+fn queued_connections_survive_an_exhausted_readiness_batch() {
+    let usb = TcpListener::bind("127.0.0.1:0").unwrap();
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = usb.local_addr().unwrap();
+    let mut listeners = Listeners::new(usb, control).unwrap();
+    let clients: Vec<_> = (0..ACCEPT_BATCH + 1)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+    assert_eq!(
+        listeners.accept(MAX_CONNECTIONS).unwrap().len(),
+        ACCEPT_BATCH
+    );
+    // No new connection arrives to produce another edge.
+    assert_eq!(listeners.accept(MAX_CONNECTIONS).unwrap().len(), 1);
+    drop(clients);
+}
+
+#[test]
+fn links_require_pairing_and_respect_the_per_peer_limit() {
+    let identity = Identity::generate().unwrap();
+    let peer = identity.peer();
+    let mut state = State {
+        peers: Peers::default(),
+        links: BTreeMap::new(),
+        next: 0,
+    };
+    let open =
+        |state: &mut State| state.open_link(peer, [42; TICKET_BYTES], Arc::new(Lease::new()));
+    assert_eq!(open(&mut state), Err(Error::Denied));
+    state
+        .peers
+        .pair(identity.certificate().to_vec(), peer)
+        .unwrap();
+    for _ in 0..MAX_LINKS_PER_PEER {
+        open(&mut state).unwrap();
+    }
+    assert_eq!(open(&mut state), Err(Error::Exhausted));
+    state.links.remove(&1);
+    open(&mut state).unwrap();
+}
+
+#[test]
+fn excess_notifications_request_a_resnapshot() {
+    let events = Mutex::new(std::collections::VecDeque::new());
+    for sequence in 1..=MAX_EVENTS as u64 + 1 {
+        Remote::push_event(
+            &events,
+            Event {
+                kind: EventKind::Inventory,
+                sequence,
+                session: None,
+            },
+        )
+        .unwrap();
+    }
+    let queue = events.lock().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].kind, EventKind::Resync);
+    assert_eq!(queue[0].sequence, MAX_EVENTS as u64 + 1);
+}
+
+#[test]
+fn remote_admission_cannot_use_reserved_management_slots() {
+    let usb = TcpListener::bind("127.0.0.1:0").unwrap();
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = usb.local_addr().unwrap();
+    let mut listeners = Listeners::new(usb, control).unwrap();
+    let clients: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+    let capacity = MAX_CONNECTIONS - MANAGEMENT_RESERVE;
+    let mut accepted = listeners.accept(capacity).unwrap();
+    accepted.extend(listeners.accept(capacity - accepted.len()).unwrap());
+    assert_eq!(accepted.len(), capacity);
+    assert!(accepted.iter().all(|(channel, _)| *channel == Channel::Usb));
+    drop(clients);
+}
+
+#[test]
+fn tickets_are_peer_bound_expiring_and_consumed_once() {
+    let first = Identity::generate().unwrap();
+    let second = Identity::generate().unwrap();
+    let mut peers = Peers::default();
+    for identity in [&first, &second] {
+        peers
+            .pair(identity.certificate().to_vec(), identity.peer())
+            .unwrap();
+    }
+    let mut state = State {
+        peers,
+        links: BTreeMap::new(),
+        next: 1,
+    };
+    state.links.insert(
+        1,
+        Link {
+            peer: first.peer(),
+            ticket: Some([42; TICKET_BYTES]),
+            issued: Instant::now(),
+            lease: Arc::new(Lease::new()),
+        },
+    );
+    assert!(matches!(
+        state.consume_ticket(second.peer(), &[42; TICKET_BYTES]),
+        Err(Error::Denied)
+    ));
+    state
+        .consume_ticket(first.peer(), &[42; TICKET_BYTES])
+        .unwrap();
+    assert!(matches!(
+        state.consume_ticket(first.peer(), &[42; TICKET_BYTES]),
+        Err(Error::Denied)
+    ));
+    let link = state.links.get_mut(&1).unwrap();
+    link.ticket = Some([43; TICKET_BYTES]);
+    link.issued = Instant::now() - TIMEOUT;
+    assert!(matches!(
+        state.consume_ticket(first.peer(), &[43; TICKET_BYTES]),
+        Err(Error::Deadline)
+    ));
+    state.peers.revoke(first.peer());
+    assert!(matches!(
+        state.consume_ticket(first.peer(), &[43; TICKET_BYTES]),
+        Err(Error::Denied)
+    ));
+}
+#[test]
+fn an_expired_heartbeat_cannot_resurrect_a_lease() {
+    let lease = Lease::new();
+    *lease.last.lock().unwrap() = Instant::now() - LEASE_TIMEOUT;
+    assert_eq!(lease.renew(), Err(Error::Deadline));
+    assert_eq!(lease.check(), Err(Error::Deadline));
+    let lease = Lease::new();
+    lease.close();
+    lease.close();
+    assert_eq!(lease.renew(), Err(Error::Unavailable));
+}

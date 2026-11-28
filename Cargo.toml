@@ -13,7 +13,7 @@ members = [
     "crates/importers/knightbus-windows-importer",
     "crates/exporters/knightbus-macos-exporter",
 ]
-exclude = ["applications/knightbus-desktop", "crates/knightbus-usbip/tests/fuzz"]
+exclude = ["applications/knightbus-desktop", "tests/fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -24,8 +24,10 @@ license = "MIT"
 repository = "https://github.com/marcosmmb/knightbus"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+undocumented_unsafe_blocks = "warn"

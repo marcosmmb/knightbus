@@ -18,9 +18,5 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 objc2-io-usb-host = "=0.3.2"
 objc2-io-kit = "=0.3.2"
 
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-missing_docs = "warn"
-
-[lints.clippy]
-all = "warn"
+[lints]
+workspace = true

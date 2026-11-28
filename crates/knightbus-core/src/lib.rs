@@ -5,6 +5,7 @@
 //! drivers supply OS operations. No socket, platform FFI or async runtime lives here.
 mod backend;
 mod control;
+pub mod diagnostics;
 mod engine;
 mod model;
 mod queue;

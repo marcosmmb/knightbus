@@ -1,5 +1,5 @@
 [package]
-name = "knightbus-usbip-fuzz"
+name = "knightbus-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,9 +9,11 @@ license = "MIT"
 cargo-fuzz = true
 
 [dependencies]
+knightbus-usb = { path = "../../crates/knightbus-usb" }
+knightbus-core = { path = "../../crates/knightbus-core" }
 libfuzzer-sys = "=0.4.10"
-knightbus-usbip = { path = "../.." }
-knightbus-ipc = { path = "../../../knightbus-ipc" }
+knightbus-usbip = { path = "../../crates/knightbus-usbip" }
+knightbus-ipc = { path = "../../crates/knightbus-ipc" }
 
 [[bin]]
 name = "decode"
@@ -36,3 +38,10 @@ bench = false
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "descriptors"
+path = "fuzz_targets/descriptors.rs"
+test = false
+doc = false
+bench = false
