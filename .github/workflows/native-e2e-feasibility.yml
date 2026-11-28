@@ -27,12 +27,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      PROBE_DIR: ${{ runner.temp }}/native-e2e
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Set temporary output directory
+        shell: bash
+        run: echo "PROBE_DIR=$RUNNER_TEMP/native-e2e" >> "$GITHUB_ENV"
       - name: Allow bounded network probes on Windows
         if: runner.os == 'Windows'
         shell: powershell
