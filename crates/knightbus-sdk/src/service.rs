@@ -129,6 +129,15 @@ impl Service {
             }
             return result;
         }
+        // Admission and permission changes must finish before a selection can
+        // be cleared or a peer revoked. Keep read-only queries independent.
+        let _change = matches!(command, Command::Authorize { .. } | Command::Attach(_))
+            .then(|| self.selection_changes.lock())
+            .transpose()
+            .map_err(|_| Error::Internal)?;
+        if self.clock.elapsed().as_millis() as u64 >= deadline {
+            return Err(Error::Deadline);
+        }
         if let Command::Authorize {
             peer, allow: true, ..
         } = &command
@@ -636,3 +645,6 @@ fn prerequisites(driver: Option<host::DriverStatus>) -> &'static str {
         "No native exporter or importer is available in this build."
     }
 }
+
+#[cfg(test)]
+mod tests;

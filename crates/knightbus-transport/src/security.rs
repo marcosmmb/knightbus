@@ -6,6 +6,9 @@ use rustls::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+#[cfg_attr(windows, allow(unsafe_code))]
+mod keystore;
+
 /// Maximum certificate or private-key encoding accepted from storage.
 pub const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 /// Maximum explicitly paired peers per host.
@@ -14,7 +17,10 @@ const FINGERPRINT_BYTES: usize = ring::digest::SHA256_OUTPUT_LEN;
 const HEX_DIGITS_PER_BYTE: usize = 2;
 const FINGERPRINT_HEX_LEN: usize = FINGERPRINT_BYTES * HEX_DIGITS_PER_BYTE;
 const CERTIFICATE_LENGTH_BYTES: usize = size_of::<u32>();
-const IDENTITY_RECORDS: usize = 2; // Private identity and public certificate.
+const IDENTITY_RECORDS: usize = 3; // Plain/protected identity and public certificate.
+const PROTECTED_IDENTITY: &str = "identity-protected.bin";
+const KEYSTORE_OVERHEAD_BYTES: usize = 4096;
+const MAX_PROTECTED_IDENTITY_BYTES: usize = MAX_IDENTITY_BYTES + KEYSTORE_OVERHEAD_BYTES;
 const MAX_IDENTITY_BYTES: usize = CERTIFICATE_LENGTH_BYTES + MAX_CREDENTIAL_BYTES * 2;
 const SERVER_NAME: &str = "knightbus.local";
 
@@ -270,8 +276,22 @@ impl Store {
     }
     /// Load the local identity. Never include returned key bytes in logs.
     pub fn identity(&self) -> Result<Identity> {
-        let bytes =
-            zeroize::Zeroizing::new(self.directory.read(Self::IDENTITY, MAX_IDENTITY_BYTES)?);
+        let bytes = match self
+            .directory
+            .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+        {
+            Ok(sealed) => keystore::open(&sealed)?,
+            Err(Error::NotFound) => {
+                zeroize::Zeroizing::new(self.directory.read(Self::IDENTITY, MAX_IDENTITY_BYTES)?)
+            }
+            Err(error) => return Err(error),
+        };
+        Self::decode_identity(&bytes)
+    }
+    fn decode_identity(bytes: &[u8]) -> Result<Identity> {
+        if bytes.len() > MAX_IDENTITY_BYTES {
+            return Err(Error::Invalid);
+        }
         let length = u32::from_be_bytes(
             bytes
                 .get(..CERTIFICATE_LENGTH_BYTES)
@@ -286,6 +306,72 @@ impl Store {
             bytes[CERTIFICATE_LENGTH_BYTES..CERTIFICATE_LENGTH_BYTES + length].to_vec(),
             bytes[CERTIFICATE_LENGTH_BYTES + length..].to_vec(),
         )
+    }
+    /// Move an existing identity into this account's Keychain (macOS) or DPAPI
+    /// protection (Windows), retaining its certificate, fingerprint and pairings.
+    /// Publish and verify protected storage before removing plaintext. A failed
+    /// publication leaves the original usable; a published envelope never falls
+    /// back to plaintext when decryption fails. Rerunning finishes interrupted cleanup.
+    pub fn protect_identity(&self) -> Result<()> {
+        self.protect_with(keystore::seal, keystore::open, keystore::discard)
+    }
+    fn protect_with(
+        &self,
+        seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+        open: impl FnOnce(&[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+        discard: impl FnOnce(&[u8]),
+    ) -> Result<()> {
+        match self
+            .directory
+            .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+        {
+            Ok(sealed) => {
+                let identity = Self::decode_identity(&open(&sealed)?)?;
+                if identity.certificate() != self.certificate()? {
+                    return Err(Error::Denied);
+                }
+            }
+            Err(Error::NotFound) => {
+                let plain = zeroize::Zeroizing::new(
+                    self.directory.read(Self::IDENTITY, MAX_IDENTITY_BYTES)?,
+                );
+                let original = Self::decode_identity(&plain)?;
+                if original.certificate() != self.certificate()? {
+                    return Err(Error::Denied);
+                }
+                let sealed = seal(&plain)?;
+                let result = (|| {
+                    if sealed.len() > MAX_PROTECTED_IDENTITY_BYTES {
+                        return Err(Error::Exhausted);
+                    }
+                    let restored = Self::decode_identity(&open(&sealed)?)?;
+                    if restored.peer() != original.peer() {
+                        return Err(Error::Denied);
+                    }
+                    self.directory.create(PROTECTED_IDENTITY, &sealed)
+                })();
+                if result.is_err()
+                    && self
+                        .directory
+                        .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+                        .as_deref()
+                        != Ok(sealed.as_slice())
+                {
+                    discard(&sealed);
+                }
+                result?;
+            }
+            Err(error) => return Err(error),
+        }
+        match self
+            .directory
+            .read(Self::IDENTITY, MAX_IDENTITY_BYTES)
+            .map(zeroize::Zeroizing::new)
+        {
+            Ok(_) => self.directory.remove(Self::IDENTITY),
+            Err(Error::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
     /// Load only bounded, fingerprint-checked enrollment records.
     pub fn peers(&self) -> Result<Peers> {
@@ -303,7 +389,10 @@ impl Store {
                     Err(error) => return Err(error),
                 };
                 peers.pair(certificate, peer)?;
-            } else if name != Self::IDENTITY && name != "certificate.der" && !name.starts_with('.')
+            } else if name != Self::IDENTITY
+                && name != PROTECTED_IDENTITY
+                && name != "certificate.der"
+                && !name.starts_with('.')
             {
                 return Err(Error::Invalid);
             }
@@ -358,10 +447,12 @@ pub fn parse_fingerprint(text: &str) -> Result<PeerId> {
 }
 /// Shared identity commands for thin OS runners. Returns None for other commands.
 pub fn command(args: &[String]) -> Option<std::result::Result<(), Box<dyn std::error::Error>>> {
-    if !args
-        .first()
-        .is_some_and(|s| matches!(s.as_str(), "identity" | "pair" | "unpair" | "fingerprint"))
-    {
+    if !args.first().is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "identity" | "pair" | "unpair" | "fingerprint" | "protect-identity"
+        )
+    }) {
         return None;
     }
     Some(identity_command(args))
@@ -378,6 +469,9 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
             let identity = Store::open(Path::new(path))?.identity()?;
             println!("{}", display_fingerprint(identity.peer()));
         }
+        [cmd, path] if cmd == "protect-identity" => {
+            Store::open(Path::new(path))?.protect_identity()?;
+        }
         [cmd, path, certificate, confirmed] if cmd == "pair" => {
             let mut bytes = Vec::new();
             std::fs::File::open(certificate)?
@@ -388,7 +482,7 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
         [cmd, path, peer] if cmd == "unpair" => {
             Store::open(Path::new(path))?.revoke(parse_fingerprint(peer)?)?;
         }
-        _ => return Err("usage: identity STATE_DIR | fingerprint STATE_DIR | pair STATE_DIR CERTIFICATE.der CONFIRMED_FINGERPRINT | unpair STATE_DIR FINGERPRINT".into()),
+        _ => return Err("usage: identity STATE_DIR | fingerprint STATE_DIR | protect-identity STATE_DIR | pair STATE_DIR CERTIFICATE.der CONFIRMED_FINGERPRINT | unpair STATE_DIR FINGERPRINT".into()),
     }
     Ok(())
 }

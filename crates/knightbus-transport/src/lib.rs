@@ -305,6 +305,36 @@ impl Connection {
         {
             return Err(Error::Deadline);
         }
+        if self.start == self.end
+            && let Some(decoder) = self.decoder.as_mut()
+            && decoder.has_transfer_body()
+        {
+            // Keep the small prefix buffer for coalesced control traffic, but
+            // stream a validated transfer body directly into its final storage.
+            let result = decoder.read_with(INPUT_BYTES, |bytes| read(&mut self.stream, bytes));
+            return match result {
+                Ok((0, None)) => Err(Error::Unavailable),
+                Ok((_, message)) => {
+                    self.read_blocked = false;
+                    if message.is_some() {
+                        self.decoder = None;
+                        self.prefix_len = 0;
+                        self.frame_started = None;
+                    }
+                    Ok((message, true))
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    self.read_blocked = true;
+                    Ok((None, false))
+                }
+                Err(error) => Err(net_error(error)),
+            };
+        }
         if self.start == self.end {
             match read(&mut self.stream, self.input.as_mut_slice()) {
                 Ok(0) => return Err(Error::Unavailable),

@@ -308,6 +308,8 @@ impl Managed for MacExporter {
             native::request_storage_access(id.registry_id)?;
         }
         // Capture generations advance even when the physical device was not replugged.
+        // Rust 1.88 does not yet support try_update; retain its compatible alias.
+        #[allow(deprecated)]
         let generation = self
             .generation
             .fetch_update(

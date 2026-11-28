@@ -7,7 +7,7 @@ use knightbus_core::{
     Budget, Buffer, Completion, DescriptorSet, Error, ImporterBackend, Result, importer,
     topology::Speed,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, task::Waker};
 
 /// One attachment-owned upstream handle. Methods execute on the USB worker.
 pub trait Driver: Send + 'static {
@@ -92,6 +92,9 @@ struct Channel<D> {
     budget: Option<Budget>,
     topology: Option<knightbus_core::topology::Topology>,
     input: Option<Buffer>,
+    // A complete frame remains in the prepaid input buffer until queue credit
+    // is available. Never read over a frame that has not been admitted.
+    pending: usize,
     waiting: VecDeque<Queued>,
     slots: [Option<Slot>; SLOTS],
     packets: [knightbus_core::usbip::IsoPacket; MAX_PACKETS],
@@ -104,6 +107,7 @@ impl<D> Channel<D> {
             budget: None,
             topology: None,
             input: None,
+            pending: 0,
             waiting: VecDeque::with_capacity(MAX_QUEUED),
             slots: std::array::from_fn(|_| None),
             packets: std::array::from_fn(|_| knightbus_core::usbip::IsoPacket {
@@ -116,6 +120,13 @@ impl<D> Channel<D> {
         }
     }
 }
+impl<D> Drop for Channel<D> {
+    fn drop(&mut self) {
+        if let (Some(budget), Some(wake)) = (&self.budget, &self.wake) {
+            budget.cancel_notification(&Waker::from(wake.clone()));
+        }
+    }
+}
 impl<D: Driver> Channel<D> {
     fn receive(&mut self) -> Result<()> {
         for _ in 0..SLOTS {
@@ -124,7 +135,10 @@ impl<D: Driver> Channel<D> {
                 break;
             }
             let buffer = self.input.as_mut().ok_or(Error::State)?;
-            let count = self.driver.read(buffer.as_mut_slice())?;
+            if self.pending == 0 {
+                self.pending = self.driver.read(buffer.as_mut_slice())?;
+            }
+            let count = self.pending;
             if count == 0 {
                 break;
             }
@@ -145,7 +159,20 @@ impl<D: Driver> Channel<D> {
             }
             match frame {
                 Frame::Submit(header) => {
-                    let mut owned = self.budget.as_ref().unwrap().buffer(count)?;
+                    let budget = self.budget.as_ref().ok_or(Error::State)?;
+                    let wake = self.wake.as_ref().map(|wake| Waker::from(wake.clone()));
+                    // Subscribe before testing credit to avoid missing a release.
+                    if let Some(wake) = &wake {
+                        budget.notify_available(wake.clone());
+                    }
+                    let allocation = budget.buffer(count);
+                    if matches!(allocation, Err(Error::Exhausted)) {
+                        break;
+                    }
+                    if let Some(wake) = &wake {
+                        budget.cancel_notification(wake);
+                    }
+                    let mut owned = allocation?;
                     owned.as_mut_slice().copy_from_slice(bytes);
                     self.waiting.push_back(Queued {
                         header,
@@ -166,6 +193,7 @@ impl<D: Driver> Channel<D> {
                     self.driver.write(&reply)?;
                 }
             }
+            self.pending = 0;
             if let Some(wake) = &self.wake {
                 wake.notify();
             }
@@ -431,9 +459,11 @@ mod tests {
         }
     }
     use crate::DriverWake;
+    const TEST_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+    const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     fn setup() -> (Channel<Mock>, DescriptorSet, Budget) {
         let budget = Budget::new(ResourceLimits {
-            bytes: 96 * 1024 * 1024,
+            bytes: TEST_BUDGET_BYTES,
             requests: 64,
         });
         let descriptors = DescriptorSet::new(&budget, &DEVICE, &CONFIG, &[], Speed::High).unwrap();
@@ -501,6 +531,81 @@ mod tests {
             start_frame: 0,
         }
     }
+    #[test]
+    fn snapshot_preserves_pending_frame_and_wakes_when_byte_credit_returns() {
+        let (mut channel, descriptors, budget) = setup();
+        let wake = Arc::new(Notification::new(&budget).unwrap());
+        channel.notifications(wake.clone()).unwrap();
+        let mut frame = submit(7, 2, 8);
+        frame[HEADER..].copy_from_slice(b"retained");
+        channel.driver.incoming.push_back(frame.clone());
+        channel.driver.incoming.push_back(submit(8, 130, 8));
+        let held = budget
+            .reserve_memory(TEST_BUDGET_BYTES - budget.usage().bytes)
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(channel.snapshot().unwrap().live, 0);
+            assert_eq!(channel.pending, frame.len());
+            assert_eq!(
+                &channel.input.as_ref().unwrap().as_slice()[..frame.len()],
+                &frame
+            );
+            assert_eq!(channel.driver.incoming.len(), 1);
+            assert!(!channel.driver.detached);
+            assert_eq!(budget.usage().bytes, TEST_BUDGET_BYTES);
+        }
+        let (sent, received) = std::sync::mpsc::channel();
+        let signal = wake.clone();
+        let waiter = std::thread::spawn(move || {
+            signal.wait().unwrap();
+            sent.send(()).unwrap();
+        });
+        drop(held);
+        let notified = received.recv_timeout(TEST_TIMEOUT);
+        wake.notify(); // Ensure a failing notification assertion cannot strand the waiter.
+        waiter.join().unwrap();
+        notified.unwrap();
+        let snapshot = channel.snapshot().unwrap();
+        assert_eq!((snapshot.tokens[1], snapshot.tokens[2]), (7, 8));
+        assert_eq!(channel.pending, 0);
+        let mut scratch = vec![0; MAX_MESSAGE];
+        let request = channel
+            .fetch(1 << 1, descriptors.topology(), &mut scratch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.token, 7);
+        assert_eq!(request.payload, b"retained");
+        // Cancellation after admission still targets the original native token.
+        channel.driver.incoming.push_back(unlink(9, 7));
+        assert_eq!(channel.snapshot().unwrap().live, 1 << 2);
+        assert_eq!(word(&channel.driver.outgoing[0], field::SEQUENCE), 9);
+        channel.detach().unwrap();
+        drop(channel);
+        drop(descriptors);
+        drop(wake);
+        assert_eq!(budget.usage().bytes, 0);
+    }
+
+    #[test]
+    fn dropping_credit_blocked_channel_removes_its_notification() {
+        let (mut channel, descriptors, budget) = setup();
+        let wake = Arc::new(Notification::new(&budget).unwrap());
+        let weak = Arc::downgrade(&wake);
+        channel.notifications(wake.clone()).unwrap();
+        drop(wake);
+        channel.driver.incoming.push_back(submit(7, 130, 8));
+        let held = budget
+            .reserve_memory(TEST_BUDGET_BYTES - budget.usage().bytes)
+            .unwrap();
+        assert_eq!(channel.snapshot().unwrap().live, 0);
+        channel.detach().unwrap();
+        drop(channel);
+        assert!(weak.upgrade().is_none());
+        drop(held);
+        drop(descriptors);
+        assert_eq!(budget.usage().bytes, 0);
+    }
+
     #[test]
     fn native_sequences_are_preserved_and_short_reads_are_reported() {
         let (mut channel, descriptors, budget) = setup();

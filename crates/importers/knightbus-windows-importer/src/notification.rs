@@ -6,6 +6,14 @@ pub struct Notification {
     signal: platform::Signal,
     _reservation: knightbus_core::MemoryReservation,
 }
+impl std::task::Wake for Notification {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.notify();
+    }
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.notify();
+    }
+}
 impl Notification {
     pub(crate) fn new(budget: &knightbus_core::Budget) -> Result<Self> {
         let reservation = budget

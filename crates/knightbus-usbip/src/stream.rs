@@ -50,6 +50,42 @@ impl Decoder {
             }
         }
     }
+    /// Read directly into the next validated framing stage, without a scratch
+    /// copy or reading bytes belonging to the next frame. Performs at most one
+    /// read of `maximum` bytes. WouldBlock and Interrupted preserve all progress.
+    /// Returned bytes count only this read, not previously buffered frame bytes.
+    pub fn read_with(
+        &mut self,
+        maximum: usize,
+        admit: &mut dyn FnMut(usize) -> Result<(), Error>,
+        read: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<(usize, Option<Message>)> {
+        let (_, message) = self.push(&[], admit).map_err(io_error)?;
+        if message.is_some() || maximum == 0 {
+            return Ok((0, message));
+        }
+        let filled = self.bytes.len();
+        let end = self.needed.min(filled.saturating_add(maximum));
+        reserve_capacity(&mut self.bytes, self.needed, admit).map_err(io_error)?;
+        self.bytes.resize(end, 0);
+        let result = read(&mut self.bytes[filled..]);
+        let count = match result {
+            Ok(count) if count <= end - filled => count,
+            result => {
+                self.bytes.truncate(filled);
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| io_error(Error::Invalid("read count"))));
+            }
+        };
+        self.bytes.truncate(filled + count);
+        if count == 0 {
+            return Ok((0, None));
+        }
+        self.push(&[], admit)
+            .map(|(_, message)| (count, message))
+            .map_err(io_error)
+    }
     fn push_inner(
         &mut self,
         input: &[u8],
@@ -117,6 +153,10 @@ impl Decoder {
     /// decoder's heap buffer capacity.
     pub fn buffered_len(&self) -> usize {
         self.bytes.len() + self.header_len()
+    }
+    /// Whether a transfer header has been validated and its body is being filled.
+    pub fn has_transfer_body(&self) -> bool {
+        self.transfer_header.is_some()
     }
     /// Current heap buffer capacity in bytes, including unused reserved space.
     /// Excludes the inline decoder/header, allocator overhead, temporary parsing

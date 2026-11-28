@@ -107,11 +107,34 @@ struct Mailbox {
     completing: [bool; SLOTS],
     _reservation: MemoryReservation,
 }
+impl Mailbox {
+    fn next_transfer(&mut self) -> Option<Transfer> {
+        for offset in 0..SLOTS {
+            let index = (self.next_request + offset) % SLOTS;
+            if let Some(t) = &self.requests[index]
+                && !t.layout().is_empty()
+                && self.requests.iter().flatten().any(|earlier| {
+                    earlier.header().endpoint == t.header().endpoint
+                        && earlier.header().direction == t.header().direction
+                        && crate::usbip::sequence_after(t.header().seqnum, earlier.header().seqnum)
+                })
+            {
+                continue;
+            }
+            if let Some(transfer) = self.requests[index].take() {
+                self.next_request = (index + 1) % SLOTS;
+                return Some(transfer);
+            }
+        }
+        None
+    }
+}
 struct Shared<S: Signal> {
     mailbox: Mutex<Mailbox>,
     wake: Arc<S>,
     host: crate::WakeSource,
 }
+
 impl<S: Signal> std::task::Wake for Shared<S> {
     fn wake(self: Arc<Self>) {
         self.wake.notify();
@@ -232,25 +255,9 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> ImporterBackend for B
         if let State::Failed(e) = m.state {
             return Some(Err(e));
         }
-        for offset in 0..SLOTS {
-            let index = (m.next_request + offset) % SLOTS;
-            if let Some(t) = &m.requests[index]
-                && !t.layout().is_empty()
-                && m.requests.iter().flatten().any(|earlier| {
-                    earlier.header().endpoint == t.header().endpoint
-                        && earlier.header().direction == t.header().direction
-                        && earlier.header().seqnum < t.header().seqnum
-                })
-            {
-                continue;
-            }
-            if let Some(transfer) = m.requests[index].take() {
-                m.next_request = (index + 1) % SLOTS;
-                return Some(Ok(transfer));
-            }
-        }
-        None
+        m.next_transfer().map(Ok)
     }
+
     fn next_cancellation(&mut self, session: SessionId) -> Option<u32> {
         if self.session != Some(session) {
             return None;
@@ -736,5 +743,70 @@ impl<'a, D: Driver> Pump<'a, D> {
             m.requests[index] = Some(transfer);
         }
         Ok(progressed)
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+    use crate::{ResourceLimits, usbip::IsoPacket};
+
+    #[test]
+    fn iso_admission_order_survives_sequence_and_slot_wrap() {
+        let budget = Budget::new(ResourceLimits {
+            bytes: 16384,
+            requests: SLOTS,
+        });
+        let mut mailbox = Mailbox {
+            state: State::Active,
+            stop: false,
+            native_retired: true,
+            requests: std::array::from_fn(|_| None),
+            next_request: 0,
+            replies: std::array::from_fn(|_| None),
+            expected: [None; SLOTS],
+            cancellations: [None; SLOTS],
+            completing: [false; SLOTS],
+            _reservation: budget.reserve_memory(size_of::<Mailbox>()).unwrap(),
+        };
+        for direction in [Direction::In, Direction::Out] {
+            for start in 0..SLOTS {
+                for sequences in [[1, 2, 3], [u32::MAX - 1, u32::MAX, 1]] {
+                    mailbox.next_request = start;
+                    for (slot, sequence) in [SLOTS - 1, 1, 0].into_iter().zip(sequences) {
+                        mailbox.requests[slot] = Some(
+                            Transfer::new(
+                                &budget,
+                                SubmitHeader {
+                                    seqnum: sequence,
+                                    device_id: 1,
+                                    direction,
+                                    endpoint: 1,
+                                    transfer_flags: crate::usbip::ISO_ASAP,
+                                    transfer_buffer_length: 1,
+                                    start_frame: 0,
+                                    number_of_packets: 1,
+                                    interval: 1,
+                                    setup: [0; 8],
+                                },
+                                &[IsoPacket {
+                                    offset: 0,
+                                    length: 1,
+                                    actual_length: 0,
+                                    status: 0,
+                                }],
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    for sequence in sequences {
+                        assert_eq!(mailbox.next_transfer().unwrap().header().seqnum, sequence);
+                    }
+                    assert!(mailbox.next_transfer().is_none());
+                }
+            }
+        }
+        drop(mailbox);
+        assert_eq!(budget.usage().bytes, 0);
     }
 }

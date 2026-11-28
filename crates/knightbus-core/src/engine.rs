@@ -188,7 +188,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     }
     /// Isolated peer allowance. Reuse this budget across that peer's connections.
     pub fn peer_budget(&self) -> Budget {
-        self.budget.sub_budget(self.config.peer_resources)
+        self.budget.fair_sub_budget(self.config.peer_resources)
     }
     /// Bind a host scheduler to native progress.
     pub fn set_waker(&mut self, waker: Option<std::task::Waker>) {

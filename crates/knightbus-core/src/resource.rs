@@ -23,7 +23,12 @@ struct State {
     usage: Usage,
     waiters: Vec<std::task::Waker>,
     parent: Option<Budget>,
+    member: Option<usize>,
+    shares: std::collections::BTreeMap<usize, Usage>,
 }
+// Half the aggregate limit is divided equally; the rest can be borrowed by
+// active peers. Existing operations are never revoked when another peer joins.
+const GUARANTEED_SHARE_DIVISOR: usize = 2;
 /// Shared admission authority. Cloning shares limits, never creates new credits.
 #[derive(Clone, Debug)]
 pub struct Budget(Arc<Mutex<State>>);
@@ -41,6 +46,8 @@ impl Budget {
             usage: Usage::default(),
             waiters: Vec::new(),
             parent: None,
+            member: None,
+            shares: Default::default(),
         })))
     }
     /// Add an independent admission limit while retaining the aggregate limit.
@@ -50,7 +57,24 @@ impl Budget {
             usage: Usage::default(),
             waiters: Vec::new(),
             parent: Some(self.clone()),
+            member: None,
+            shares: Default::default(),
         })))
+    }
+    /// Add a per-peer ceiling with an equal reserved share and a shared remainder.
+    /// Admission protects other registered peers' unused shares. A new peer may
+    /// need to wait for existing operations to retire; credits are never revoked.
+    /// Drop the last child owner to return its unused share to the pool.
+    pub fn fair_sub_budget(&self, limits: ResourceLimits) -> Self {
+        let child = self.sub_budget(limits);
+        let member = Arc::as_ptr(&child.0) as usize;
+        self.0
+            .lock()
+            .expect("budget lock")
+            .shares
+            .insert(member, Usage::default());
+        child.0.lock().expect("budget lock").member = Some(member);
+        child
     }
     /// Inspect charged live storage and native operations.
     pub fn usage(&self) -> Usage {
@@ -78,6 +102,9 @@ impl Budget {
                 .is_some_and(|p| p.same(other))
     }
     pub(crate) fn reserve(&self, bytes: usize, requests: usize) -> Result<Credit> {
+        self.reserve_for(bytes, requests, None)
+    }
+    fn reserve_for(&self, bytes: usize, requests: usize, member: Option<usize>) -> Result<Credit> {
         let mut s = self.0.lock().expect("budget lock");
         let b = s.usage.bytes.checked_add(bytes).ok_or(Error::Exhausted)?;
         let r = s
@@ -88,8 +115,28 @@ impl Budget {
         if b > s.limits.bytes || r > s.limits.requests {
             return Err(Error::Exhausted);
         }
+        if let Some(member) = member {
+            let count = s.shares.len();
+            let guaranteed = Usage {
+                bytes: s.limits.bytes / count / GUARANTEED_SHARE_DIVISOR,
+                requests: s.limits.requests / count / GUARANTEED_SHARE_DIVISOR,
+            };
+            let reserved = s.shares.iter().filter(|(id, _)| **id != member).fold(
+                Usage::default(),
+                |mut total, (_, usage)| {
+                    total.bytes += guaranteed.bytes.saturating_sub(usage.bytes);
+                    total.requests += guaranteed.requests.saturating_sub(usage.requests);
+                    total
+                },
+            );
+            if b > s.limits.bytes.saturating_sub(reserved.bytes)
+                || r > s.limits.requests.saturating_sub(reserved.requests)
+            {
+                return Err(Error::Exhausted);
+            }
+        }
         if let Some(parent) = &s.parent {
-            let mut credit = parent.reserve(bytes, requests)?;
+            let mut credit = parent.reserve_for(bytes, requests, s.member)?;
             // The child now owns this matching parent charge.
             credit.bytes = 0;
             credit.requests = 0;
@@ -98,6 +145,11 @@ impl Budget {
             bytes: b,
             requests: r,
         };
+        if let Some(member) = member {
+            let usage = s.shares.get_mut(&member).expect("registered budget");
+            usage.bytes += bytes;
+            usage.requests += requests;
+        }
         Ok(Credit {
             budget: self.clone(),
             bytes,
@@ -184,17 +236,26 @@ impl Drop for Credit {
 }
 impl Budget {
     fn release(&self, bytes: usize, requests: usize) {
+        self.release_for(bytes, requests, None);
+    }
+    fn release_for(&self, bytes: usize, requests: usize, member: Option<usize>) {
         if bytes == 0 && requests == 0 {
             return;
         }
         let mut state = self.0.lock().expect("budget lock");
         state.usage.bytes -= bytes;
         state.usage.requests -= requests;
+        if let Some(member) = member {
+            let usage = state.shares.get_mut(&member).expect("registered budget");
+            usage.bytes -= bytes;
+            usage.requests -= requests;
+        }
         let waiters = std::mem::take(&mut state.waiters);
         let parent = state.parent.clone();
+        let parent_member = state.member;
         drop(state);
         if let Some(parent) = parent {
-            parent.release(bytes, requests);
+            parent.release_for(bytes, requests, parent_member);
         }
         for waker in waiters {
             waker.wake();
@@ -206,6 +267,20 @@ impl Budget {
         state.waiters.retain(|w| !w.will_wake(waker));
         if let Some(parent) = &state.parent {
             parent.cancel_notification(waker);
+        }
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        if let (Some(parent), Some(member)) = (&self.parent, self.member) {
+            let waiters = {
+                let mut state = parent.0.lock().expect("budget lock");
+                state.shares.remove(&member);
+                std::mem::take(&mut state.waiters)
+            };
+            for waker in waiters {
+                waker.wake();
+            }
         }
     }
 }
@@ -289,6 +364,34 @@ pub struct IncomingDecoder {
     credit: Option<Credit>,
 }
 impl IncomingDecoder {
+    /// Whether direct reads can fill a validated transfer body.
+    pub fn has_transfer_body(&self) -> bool {
+        self.decoder.has_transfer_body()
+    }
+    /// Fill the decoder directly from a bounded read without an intermediate
+    /// payload buffer. WouldBlock/Interrupted leave decoder and credits intact.
+    pub fn read_with(
+        &mut self,
+        maximum: usize,
+        read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>,
+    ) -> std::io::Result<(usize, Option<DecodedMessage>)> {
+        let credit = self.credit.as_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                crate::usbip::Error::Poisoned,
+            )
+        })?;
+        let (used, message) = self
+            .decoder
+            .read_with(maximum, &mut |n| admit(credit, n), read)?;
+        Ok((
+            used,
+            message.map(|message| DecodedMessage {
+                message,
+                credit: self.credit.take().unwrap(),
+            }),
+        ))
+    }
     /// Consume one frame prefix with pre-allocation admission. Returns the number
     /// of consumed bytes and an owner carrying the decoded message's byte credits.
     pub fn push(
@@ -355,6 +458,62 @@ impl DecodedMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fair_children_reserve_equal_shares_and_borrow_only_the_remainder() {
+        let limits = ResourceLimits {
+            bytes: 120,
+            requests: 12,
+        };
+        let root = Budget::new(limits);
+        let first = root.fair_sub_budget(limits);
+        let second = root.fair_sub_budget(limits);
+        let third = root.fair_sub_budget(limits);
+        // Each peer owns 20 bytes / 2 requests; 60 bytes / 6 requests are shared.
+        let busy = first.reserve(80, 8).unwrap();
+        assert!(first.reserve(1, 0).is_err());
+        assert!(first.reserve(0, 1).is_err());
+        let b = second.reserve(20, 2).unwrap();
+        let c = third.reserve(20, 2).unwrap();
+        assert_eq!(
+            root.usage(),
+            Usage {
+                bytes: 120,
+                requests: 12
+            }
+        );
+        drop((busy, b, c));
+        assert_eq!(root.usage(), Usage::default());
+        drop((second, third));
+        let full = first.reserve(120, 12).unwrap();
+        drop(full);
+        assert_eq!(root.usage(), Usage::default());
+    }
+
+    #[test]
+    fn late_peer_registration_never_revokes_live_storage() {
+        let limits = ResourceLimits {
+            bytes: 100,
+            requests: 10,
+        };
+        let root = Budget::new(limits);
+        let first = root.fair_sub_budget(limits);
+        let busy = first.reserve(100, 10).unwrap();
+        let second = root.fair_sub_budget(limits);
+        assert!(second.reserve(1, 1).is_err());
+        assert_eq!(
+            root.usage(),
+            Usage {
+                bytes: 100,
+                requests: 10
+            }
+        );
+        drop(busy);
+        let busy = first.reserve(75, 7).unwrap();
+        assert!(first.reserve(1, 0).is_err());
+        let other = second.reserve(25, 3).unwrap();
+        drop((busy, other));
+        assert_eq!(root.usage(), Usage::default());
+    }
     #[test]
     fn child_limits_and_parent_limits_are_both_enforced_and_refunded() {
         let root = Budget::new(ResourceLimits {

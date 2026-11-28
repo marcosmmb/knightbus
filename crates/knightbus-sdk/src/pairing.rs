@@ -128,6 +128,14 @@ impl Job {
                         // proof. Only failed PAKE/key-confirmation consumes a guess.
                         Err(Error::Denied) => {
                             attempt += 1;
+                            if let Ok(mut value) = result.lock() {
+                                *value = PairingProgress::Waiting {
+                                    expires_in: expires
+                                        .saturating_duration_since(Instant::now())
+                                        .as_secs(),
+                                    attempts_left: MAX_ATTEMPTS - attempt,
+                                };
+                            }
                         }
                         Err(_) => continue,
                     }
@@ -292,6 +300,52 @@ mod tests {
                 .identities()
                 .count(),
             1
+        );
+    }
+    #[test]
+    fn wrong_pin_updates_remaining_attempts_without_another_connection() {
+        let server = Fixture::new();
+        let client = Fixture::new();
+        let (host, offer) = Job::start_on(server.0.clone(), server.contact("Server"), 0).unwrap();
+        let wrong = if offer.pin.0 == "000000" {
+            "000001"
+        } else {
+            "000000"
+        };
+        for consumed in 1..=MAX_ATTEMPTS {
+            let join = Job::join(
+                client.0.clone(),
+                client.contact("Client"),
+                offer.address.parse().unwrap(),
+                PairingPin(wrong.into()),
+            )
+            .unwrap();
+            assert!(matches!(wait(&join), PairingProgress::Failed { .. }));
+            if consumed == MAX_ATTEMPTS {
+                assert!(matches!(wait(&host), PairingProgress::Failed { .. }));
+                assert!(TcpStream::connect(&offer.address).is_err());
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if matches!(host.progress().unwrap(), PairingProgress::Waiting {
+                        attempts_left, ..
+                    } if attempts_left == MAX_ATTEMPTS - consumed)
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "attempt count stayed stale");
+                    std::thread::sleep(ACCEPT_POLL);
+                }
+            }
+        }
+        assert_eq!(
+            Store::open(&server.0)
+                .unwrap()
+                .peers()
+                .unwrap()
+                .identities()
+                .count(),
+            0
         );
     }
     #[test]
