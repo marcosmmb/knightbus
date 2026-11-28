@@ -6,6 +6,22 @@ on:
 permissions:
   contents: read
 jobs:
+  windows-image:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare disposable official Windows evaluation guest
+        shell: powershell
+        run: ./tests/ci/prepare-windows-guest.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-evaluation-guest
+          path: ${{ env.WINDOWS_IMAGE_DIR }}/*
+          compression-level: 1
+          retention-days: 1
   mac-exporter:
     runs-on: macos-15-intel
     timeout-minutes: 20
