@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: native-e2e-feasibility-${{ github.ref }}
+  group: native-e2e-feasibility-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   capabilities:
@@ -49,7 +49,7 @@ jobs:
           path: ${{ env.PROBE_DIR }}/endpoint.json
           retention-days: 1
       - name: Check macOS virtual USB controller permissions
-        if: always() && runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         shell: bash
         run: |
           csrutil status | tee "$PROBE_DIR/sip.txt"
@@ -65,7 +65,7 @@ jobs:
           sudo "$PROBE_DIR/controller" > "$PROBE_DIR/controller-entitled-root.json" || true
           cat "$PROBE_DIR"/controller-*.json
       - name: Install the actual pinned Windows driver
-        if: always() && runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -96,8 +96,17 @@ jobs:
           } catch { $result.error = $_.ToString() }
           $result | ConvertTo-Json -Depth 5 | Tee-Object -FilePath (Join-Path $env:PROBE_DIR 'driver-result.json')
           Copy-Item "$env:WINDIR/INF/setupapi.dev.log" (Join-Path $env:PROBE_DIR 'setupapi.dev.log')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: usb-capabilities-${{ matrix.name }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.PROBE_DIR }}/*.json
+            ${{ env.PROBE_DIR }}/*.txt
+            ${{ env.PROBE_DIR }}/*.log
+          retention-days: 7
       - name: Measure direct connectivity
-        if: always()
+        if: ${{ !cancelled() }}
         run: python tests/ci/network_probe.py probe "${{ env.PROBE_DIR }}" "${{ matrix.peer }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
@@ -109,5 +118,5 @@ jobs:
             ${{ env.PROBE_DIR }}/*.log
           retention-days: 7
       - name: Keep listeners available until every peer has measured connectivity
-        if: always()
+        if: ${{ !cancelled() }}
         run: python tests/ci/network_probe.py wait "${{ env.PROBE_DIR }}"
