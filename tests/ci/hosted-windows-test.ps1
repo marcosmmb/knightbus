@@ -14,7 +14,11 @@ try {
     $result.error = $_.ToString()
 } finally {
     $partial = Join-Path $PSScriptRoot 'native-assertions.json'
-    if (Test-Path $partial) { $result.assertions += @(Get-Content $partial -Raw | ConvertFrom-Json) }
+    if (Test-Path $partial) {
+        foreach ($assertion in (Get-Content $partial -Raw | ConvertFrom-Json)) {
+            $result.assertions += [string]$assertion
+        }
+    }
     $result | ConvertTo-Json -Depth $jsonDepth | Set-Content (Join-Path $PSScriptRoot 'windows-result.json') -Encoding utf8
 }
 if (-not $result.passed) { exit 1 }

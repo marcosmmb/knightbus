@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.request
+import urllib.error
 
 from native_host import NativeHost
 
@@ -71,6 +72,9 @@ def host(root):
                         self.reply(native.enroll(incoming))
                     elif self.path == "/result":
                         result = incoming
+                        checks = result.get("assertions")
+                        if not isinstance(checks, list) or not all(isinstance(check, str) for check in checks):
+                            raise ValueError("Assertion report must be an array of strings")
                         missing = REQUIRED.difference(result.get("assertions", []))
                         result["passed"] = result.get("passed") is True and not missing
                         if missing:
@@ -87,6 +91,9 @@ def host(root):
                         self.reply({"error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
                 except Exception as error:
                     self.reply({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    if self.path == "/result":
+                        result = {"passed": False, "error": str(error), "assertions": native.assertions}
+                        completed.set()
 
         server = http.server.ThreadingHTTPServer((address, HTTP_PORT), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -141,8 +148,11 @@ def client(root):
     request = urllib.request.Request(url + "/result", data=json.dumps(result).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=REQUEST_SECONDS) as response:
-        combined = json.load(response)
+    try:
+        with opener.open(request, timeout=REQUEST_SECONDS) as response:
+            combined = json.load(response)
+    except urllib.error.HTTPError as error:
+        combined = {"passed": False, "error": error.read().decode(), "assertions": result.get("assertions", [])}
     (root / "native-result.json").write_text(json.dumps(combined, indent=2))
     return 0 if combined.get("passed") is True else 1
 
