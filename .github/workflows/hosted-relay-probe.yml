@@ -1,0 +1,77 @@
+name: Hosted Linux relay reachability
+on:
+  push:
+    branches: [ci/cross-platform-forwarding-e2e]
+    paths: [.github/workflows/hosted-relay-probe.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reachability:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux
+            peers: mac windows
+          - os: macos-15-intel
+            name: mac
+            peers: linux
+          - os: windows-2022
+            name: windows
+            peers: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set output directory
+        shell: bash
+        run: echo "PROBE_DIR=$RUNNER_TEMP/relay-probe" >> "$GITHUB_ENV"
+      - name: Permit Windows echo probes
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          New-NetFirewallRule -DisplayName KnightBusProbeTCP -Direction Inbound -Action Allow -Protocol TCP -LocalPort 39470
+          New-NetFirewallRule -DisplayName KnightBusProbeUDP -Direction Inbound -Action Allow -Protocol UDP -LocalPort 39470
+      - name: Inspect Linux interfaces and firewall
+        if: runner.os == 'Linux'
+        run: |
+          ip -4 address
+          sudo iptables -S
+      - run: python tests/ci/network_probe.py start "${{ env.PROBE_DIR }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: endpoint-${{ matrix.name }}-${{ github.run_attempt }}
+          path: ${{ env.PROBE_DIR }}/endpoint.json
+          retention-days: 1
+      - name: Measure bidirectional reachability
+        shell: bash
+        run: |
+          for peer in ${{ matrix.peers }}; do
+            python tests/ci/network_probe.py probe "$PROBE_DIR" "$peer"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: relay-probe-${{ matrix.name }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.PROBE_DIR }}/*.json
+            ${{ env.PROBE_DIR }}/*.log
+          retention-days: 1
+      - name: Keep listeners until every peer finishes
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'tests/ci')
+          from network_probe import download_artifact
+          for peer in ['linux', 'mac', 'windows']:
+              download_artifact(Path(os.environ['PROBE_DIR']), peer, 'relay-probe')
+          PY
