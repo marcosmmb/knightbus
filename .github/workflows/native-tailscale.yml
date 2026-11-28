@@ -1,0 +1,154 @@
+name: Native USB over Tailscale
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - .github/workflows/native-tailscale.yml
+      - tests/ci/**
+      - crates/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - tools/windows_driver.py
+      - tools/install/install-driver.ps1
+  pull_request:
+    paths:
+      - .github/workflows/native-tailscale.yml
+      - tests/ci/**
+      - crates/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - tools/windows_driver.py
+      - tools/install/install-driver.ps1
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+concurrency:
+  group: native-usb-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    if: vars.TS_CLIENT_ID != '' && vars.TS_AUDIENCE != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            role: mac
+            package: knightbus-macos-exporter
+            cache: native-usb
+          - os: windows-2022
+            role: windows
+            package: knightbus-windows-importer
+            cache: native-importer
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare test directory
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'native-tailscale'
+          root.mkdir()
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write(f'PROBE_DIR={root}\n')
+          PY
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo build -p ${{ matrix.package }} --locked
+      - name: Build OS-visible Mac USB peripheral
+        if: matrix.role == 'mac'
+        run: clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework IOUSBHost tests/ci/usb-fixture.m -o "$PROBE_DIR/usb-fixture"
+      - name: Prepare real Windows importer and signed driver
+        if: matrix.role == 'windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = Get-ChildItem 'C:/Program Files (x86)/Windows Kits/10/bin/*/x64/signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+          $env:PATH = $tool.DirectoryName + ';' + $env:PATH
+          @'
+          import os, sys, shutil
+          from pathlib import Path
+          sys.path.insert(0, 'tools')
+          import windows_driver
+          root = Path(os.environ['PROBE_DIR'])
+          windows_driver.prepare(root / 'driver', Path(os.environ['RUNNER_TEMP']) / 'driver-cache')
+          for source in ['tools/install/install-driver.ps1', 'tests/ci/native-test.ps1', 'tests/ci/hosted-windows-test.ps1', 'tests/ci/hid-reader.cs', 'target/debug/knightbus-windows-importer.exe']:
+              shutil.copy(source, root)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Native test preparation failed' }
+          & (Join-Path $env:PROBE_DIR 'install-driver.ps1')
+      - name: Preserve hosted Mac DNS configuration
+        if: matrix.role == 'mac'
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, subprocess
+          from pathlib import Path
+          settings = {}
+          for kind in ['dnsservers', 'searchdomains']:
+              value = subprocess.check_output(['networksetup', '-get' + kind, 'Ethernet'], text=True).strip()
+              settings[kind] = [] if value.startswith("There aren't any") else value.splitlines()
+          (Path(os.environ['PROBE_DIR']) / 'original-dns.json').write_text(json.dumps(settings))
+          PYCODE
+      - name: Join the CI tailnet
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:knightbus-ci
+          hostname: kb-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.role }}
+          version: 1.104.4
+          retry: 1
+          args: --accept-dns=false
+      - name: Restore hosted Mac DNS configuration
+        if: matrix.role == 'mac'
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, subprocess
+          from pathlib import Path
+          settings = json.loads((Path(os.environ['PROBE_DIR']) / 'original-dns.json').read_text())
+          for kind, values in settings.items():
+              subprocess.run(['sudo', 'networksetup', '-set' + kind, 'Ethernet', *(values or ['Empty'])], check=True)
+          PYCODE
+      - name: Record overlay address
+        shell: bash
+        run: |
+          echo "TAILSCALE_IP=$(tailscale ip -4)" >> "$GITHUB_ENV"
+          tailscale status
+      - name: Start real macOS exporter
+        if: matrix.role == 'mac'
+        run: python3 tests/ci/hosted_native.py start
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.role == 'mac'
+        with:
+          name: native-endpoint-${{ github.run_attempt }}
+          path: ${{ env.PROBE_DIR }}/endpoint.json
+          retention-days: 1
+      - name: Exercise real Windows importer and HID APIs
+        if: matrix.role == 'windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tests/ci/hosted_native.py client
+      - name: Verify both native hosts completed
+        if: matrix.role == 'mac'
+        run: python3 tests/ci/hosted_native.py wait
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-tailscale-result-${{ matrix.role }}
+          path: |
+            ${{ env.PROBE_DIR }}/*.json
+            ${{ env.PROBE_DIR }}/*.log
+            ${{ env.PROBE_DIR }}/*.txt
+          retention-days: 1

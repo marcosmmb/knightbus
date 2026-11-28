@@ -1,0 +1,69 @@
+name: Native macOS USB
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - .github/workflows/native-usb.yml
+      - tests/ci/**
+      - crates/**
+      - Cargo.*
+      - rust-toolchain.toml
+  pull_request:
+    paths:
+      - .github/workflows/native-usb.yml
+      - tests/ci/**
+      - crates/**
+      - Cargo.*
+      - rust-toolchain.toml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac-exporter:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test native harness failure handling
+        run: python3 -B -m unittest discover -s tests/ci -p 'test_*.py'
+      - name: Prepare evidence directory
+        shell: bash
+        run: |
+          echo "PROBE_DIR=$RUNNER_TEMP/native-usb" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/native-usb"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: rust-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: native-usb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Build actual macOS exporter
+        shell: bash
+        run: |
+          cargo build -p knightbus-macos-exporter --locked
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+      - name: Exercise actual macOS exporter
+        shell: bash
+        run: |
+          clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework IOUSBHost tests/ci/usb-fixture.m -o "$PROBE_DIR/usb-fixture"
+          python tests/ci/mac_exporter_probe.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-mac-exporter
+          path: |
+            ${{ env.PROBE_DIR }}/*.json
+            ${{ env.PROBE_DIR }}/*.log
+            ${{ env.PROBE_DIR }}/*.txt
+          retention-days: 7
