@@ -209,7 +209,7 @@ $owner=Get-KnightBusTaskOwnerSid -TaskName $task.TaskName -TaskPath $task.TaskPa
 if ($owner -ne $identity.User.Value -or @($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ne $expected) { throw 'Repair the installed KnightBus service for this account.' }
 Start-ScheduledTask -TaskName 'KnightBus daemon'
 "#;
-    let output = Command::new("powershell.exe")
+    let output = Command::new(powershell()?)
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!(
             "{}\n{SCRIPT}",
@@ -236,6 +236,16 @@ Start-ScheduledTask -TaskName 'KnightBus daemon'
         }
         std::thread::sleep(CONTROL_POLL_INTERVAL);
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn powershell() -> Result<std::path::PathBuf, String> {
+    let root = std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable.")?;
+    let root = std::path::PathBuf::from(root);
+    if !root.is_absolute() {
+        return Err("Windows system directory must be absolute.".into());
+    }
+    Ok(root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
 }
 
 #[cfg(test)]

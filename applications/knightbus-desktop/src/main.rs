@@ -50,6 +50,21 @@ fn failure(error: core::Error) -> String {
     format!("{error}: {}", knightbus_sdk::guidance(error))
 }
 
+// Hold the client lock across pacing and dispatch. Concurrent invocations must
+// observe the previous completed request before choosing their send time.
+fn with_paced_link<T>(
+    state: &Mutex<Link>,
+    run: impl FnOnce(&mut Link) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut link = state.lock().map_err(|_| failure(core::Error::Internal))?;
+    if let Some(last) = link.last {
+        std::thread::sleep(CONTROL_POLL_INTERVAL.saturating_sub(last.elapsed()));
+    }
+    let result = run(&mut link);
+    link.last = Some(Instant::now());
+    result
+}
+
 #[tauri::command]
 async fn request(
     app: tauri::AppHandle,
@@ -79,22 +94,41 @@ async fn request(
             CONTROL_TIMEOUT_MS
         };
         #[cfg(target_os = "macos")]
-        if endpoint == SYSTEM_ENDPOINT && matches!(command, Command::Host(core::host::Request::Export { .. })) {
-            capture::prepare(app.path().app_data_dir().map_err(|e| e.to_string())?, endpoint.clone())?;
+        if endpoint == SYSTEM_ENDPOINT
+            && matches!(command, Command::Host(core::host::Request::Export { .. }))
+        {
+            capture::prepare(
+                app.path().app_data_dir().map_err(|e| e.to_string())?,
+                endpoint.clone(),
+            )?;
             // Helper migration replaces the socket; discard the previous metadata link.
             state.lock().map_err(|_| failure(core::Error::Internal))?.client = None;
-            let storage = matches!(command, Command::Host(core::host::Request::Export { storage_unmounted: true, .. }));
-            let mut client = knightbus_sdk::Client::connect_system(Path::new(&endpoint)).map_err(failure)?;
+            let storage = matches!(
+                command,
+                Command::Host(core::host::Request::Export { storage_unmounted: true, .. })
+            );
+            let mut client = knightbus_sdk::Client::connect_system(Path::new(&endpoint))
+                .map_err(failure)?;
             return client.request_export(command).map(present).map_err(|error| match error {
                 core::Error::Denied if storage => "macOS blocked removable-drive access; the device was not shared. Check Removable Volumes under System Settings → Privacy & Security → Files & Folders → KnightBus. If it is already allowed, quit KnightBus completely and restart its helper from the app.".into(),
                 core::Error::Deadline => "Sharing timed out. Refresh local devices before trying again.".into(),
                 other => failure(other),
             });
         }
-        let mut link = state.lock().map_err(|_| failure(core::Error::Internal))?;
-        if let Some(last) = link.last {
-            std::thread::sleep(CONTROL_POLL_INTERVAL.saturating_sub(last.elapsed()));
+        if matches!(
+            command,
+            Command::Attach(_)
+                | Command::Host(
+                    core::host::Request::Discover
+                        | core::host::Request::Browse
+                        | core::host::Request::Export { .. }
+                        | core::host::Request::Clear
+                )
+        ) {
+            let mut client = knightbus_sdk::connect_local(Path::new(&endpoint)).map_err(failure)?;
+            return client.request(command, timeout).map(present).map_err(failure);
         }
+        with_paced_link(&state, |link| {
         if link.endpoint != endpoint {
             link.client = None;
             link.endpoint = endpoint.clone();
@@ -108,7 +142,6 @@ async fn request(
             .as_mut()
             .ok_or_else(|| failure(core::Error::Unavailable))?
             .request(command, timeout);
-        link.last = Some(Instant::now());
         match result {
             Ok(reply) => Ok(present(reply)),
             Err(error) => {
@@ -116,6 +149,7 @@ async fn request(
                 Err(failure(error))
             }
         }
+        })
     })
     .await
     .map_err(|_| failure(core::Error::Internal))?
@@ -128,9 +162,20 @@ fn session(id: core::SessionId) -> Value {
 }
 fn present(reply: Reply) -> Value {
     match reply {
+        Reply::Version(version) => json!({"buildVersion":version}),
         Reply::Host(value) => json!({"host":value}),
         Reply::Devices(devices) => {
-            json!({"devices":devices.iter().map(|d| json!({"key":key(d.key),"name":d.name,"busy":d.busy,"shared":d.shared,"vendor":d.vendor,"product":d.product,"speed":d.speed,"class":d.class})).collect::<Vec<_>>()})
+            let devices: Vec<_> = devices
+                .iter()
+                .map(|d| {
+                    json!({
+                        "key": key(d.key), "name": d.name, "busy": d.busy,
+                        "shared": d.shared, "vendor": d.vendor, "product": d.product,
+                        "speed": d.speed, "class": d.class,
+                    })
+                })
+                .collect();
+            json!({"devices": devices})
         }
         Reply::Inspection(device) => json!({
             "text":knightbus_sdk::cli::format_reply(&Reply::Inspection(device.clone())),
@@ -141,13 +186,21 @@ fn present(reply: Reply) -> Value {
             json!({"sessions":ids.into_iter().map(session).collect::<Vec<_>>()})
         }
         Reply::Session(s) => {
-            json!({"session":{"id":session(s.id),"peer":fingerprint(s.peer),"state":format!("{:?}",s.state),"error":s.error.map(failure),"devices":s.devices.into_iter().map(key).collect::<Vec<_>>()}})
+            json!({"session": {
+                "id": session(s.id), "peer": fingerprint(s.peer),
+                "state": format!("{:?}", s.state), "error": s.error.map(failure),
+                "devices": s.devices.into_iter().map(key).collect::<Vec<_>>(),
+            }})
         }
         Reply::Peers(peers) => {
             json!({"peers":peers.into_iter().map(fingerprint).collect::<Vec<_>>()})
         }
         Reply::Info { version, epoch, .. } => {
-            json!({"version":version,"epoch":epoch.to_string(),"build":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH})
+            json!({
+                "version": version, "epoch": epoch.to_string(),
+                "build": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            })
         }
         other => json!({"text":knightbus_sdk::cli::format_reply(&other)}),
     }
@@ -165,10 +218,15 @@ async fn defaults(app: tauri::AppHandle) -> Result<Value, String> {
     let endpoint = "/run/knightbus/control";
     let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        json!({"endpoint":endpoint,"localEndpoint":companion::endpoint(&directory),"name":computer::name(),"address":computer::address()})
+        json!({"version":core::VERSION,"endpoint":endpoint,"localEndpoint":companion::endpoint(&directory),"name":computer::name(),"address":computer::address()})
     }).await.map_err(|e| e.to_string())
 }
 fn main() {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("KnightBus {}", core::VERSION);
+        return;
+    }
+    knightbus_sdk::core::diagnostics::stderr();
     tauri::Builder::default()
         .manage(State::default())
         .manage(companion::Launcher::default())
@@ -226,4 +284,41 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("Could not start KnightBus desktop");
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+    #[test]
+    fn concurrent_metadata_requests_keep_the_dispatch_interval() {
+        const CLIENTS: usize = 4;
+        let state = Arc::new(Mutex::new(Link::default()));
+        let barrier = Arc::new(std::sync::Barrier::new(CLIENTS));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let workers: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                let sends = sends.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    with_paced_link(&state, |_| {
+                        sends.lock().unwrap().push(Instant::now());
+                        Ok(())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let sends = sends.lock().unwrap();
+        assert_eq!(sends.len(), CLIENTS);
+        assert!(
+            sends
+                .windows(2)
+                .all(|pair| pair[1].duration_since(pair[0]) >= CONTROL_POLL_INTERVAL)
+        );
+    }
 }

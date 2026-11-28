@@ -8,6 +8,10 @@ use std::{
 
 /// Maximum UTF-8 configuration size, shared with C ABI validation.
 pub const MAX_CONFIG_BYTES: usize = 16 * 1024;
+#[cfg(unix)]
+const NON_OWNER_WRITE: u32 = 0o022;
+#[cfg(unix)]
+const ROOT_UID: u32 = 0;
 const MAX_STARTUP_GRANTS: usize = 64;
 const MAX_MDNS_NAME_BYTES: usize = 48;
 
@@ -48,12 +52,42 @@ pub enum Role {
 impl Configuration {
     /// Read a bounded UTF-8 configuration. It contains paths and public identities,
     /// never private keys. Key material is opened through the protected Store.
+    /// On Unix, require a regular file owned by this effective user or root,
+    /// without group/other write access. Symlinks and special files are rejected.
     pub fn read(path: &Path) -> Result<Self> {
         use std::io::Read;
         let mut text = String::new();
-        std::fs::File::open(path)
-            .map_err(|_| Error::NotFound)?
-            .take((MAX_CONFIG_BYTES + 1) as u64)
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags};
+            // Validate the opened object, not a path that could change before
+            // open. NONBLOCK prevents a FIFO from hanging before the type check.
+            std::fs::File::from(
+                rustix::fs::open(
+                    path,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|error| {
+                    knightbus_core::diagnostics::io_error("read_configuration", &error.into())
+                })?,
+            )
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::File::open(path)
+            .map_err(|error| knightbus_core::diagnostics::io_error("read_configuration", &error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata().map_err(|_| Error::Unavailable)?;
+            if !metadata.is_file()
+                || !trusted_owner(metadata.uid(), rustix::process::geteuid().as_raw())
+                || metadata.mode() & NON_OWNER_WRITE != 0
+            {
+                return Err(Error::Denied);
+            }
+        }
+        file.take((MAX_CONFIG_BYTES + 1) as u64)
             .read_to_string(&mut text)
             .map_err(|_| Error::Invalid)?;
         Self::parse(&text)
@@ -135,6 +169,23 @@ impl Configuration {
         })
     }
 }
+#[cfg(unix)]
+fn trusted_owner(owner: u32, user: u32) -> bool {
+    owner == user || owner == ROOT_UID
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_owner_must_be_root_or_the_effective_user() {
+        assert!(trusted_owner(501, 501));
+        assert!(trusted_owner(ROOT_UID, 501));
+        assert!(!trusted_owner(502, 501));
+        assert!(!trusted_owner(501, ROOT_UID));
+    }
+}
 fn boolean(value: &str) -> Result<bool> {
     match value {
         "true" => Ok(true),
@@ -144,6 +195,9 @@ fn boolean(value: &str) -> Result<bool> {
 }
 /// Parse a decimal number or an explicitly `0x` prefixed hexadecimal number.
 pub fn number(value: &str) -> Result<u64> {
+    if value.is_empty() || value.starts_with('+') || value.starts_with("0x+") {
+        return Err(Error::Invalid);
+    }
     if let Some(hex) = value.strip_prefix("0x") {
         u64::from_str_radix(hex, 16)
     } else {

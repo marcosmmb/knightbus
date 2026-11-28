@@ -6,6 +6,10 @@ use std::path::Path;
 mod install;
 fn run() -> Result<(), Error> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("KnightBus daemon {}", knightbus_sdk::core::VERSION);
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if let [mode, uid, source, fingerprint] = args.as_slice()
         && mode == "--install-desktop-service"
@@ -24,7 +28,7 @@ fn run() -> Result<(), Error> {
     }
     if args.is_empty() || matches!(args.as_slice(), [help] if help == "--help") {
         println!(
-            "usage: knightbusd CONFIG ENDPOINT | --desktop STATE ENDPOINT\nmacOS root service: --desktop-user STATE ENDPOINT UID\nCreate a private endpoint parent first. Stop with knightbus manage ENDPOINT shutdown."
+            "usage: knightbusd CONFIG ENDPOINT | --desktop STATE ENDPOINT\nmacOS root service: --desktop-user STATE ENDPOINT UID | --desktop-app-user STATE ENDPOINT UID\nCreate a private endpoint parent first. Stop with knightbus manage ENDPOINT shutdown."
         );
         return Ok(());
     }
@@ -83,6 +87,7 @@ fn run() -> Result<(), Error> {
     result
 }
 fn main() {
+    knightbus_sdk::core::diagnostics::stderr();
     if let Err(error) = run() {
         eprintln!(
             "event=host_failed error={error:?}\n{}",

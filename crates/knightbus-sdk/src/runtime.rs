@@ -29,6 +29,9 @@ pub(crate) const ADMIN: Caller = Caller {
 pub(crate) trait Managed: Send + Sync {
     fn execute(&self, caller: Caller, command: Command, deadline: u64) -> Result<Reply>;
     fn shutdown(&self);
+    fn revoke(&self, _peer: PeerId) -> Result<()> {
+        Err(Error::Unsupported)
+    }
     fn add_exporter(&self, _config: &Configuration) -> Result<()> {
         Err(Error::Unsupported)
     }
@@ -42,6 +45,9 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Managed for Host<B, C> {
     }
     fn shutdown(&self) {
         self.shutdown();
+    }
+    fn revoke(&self, peer: PeerId) -> Result<()> {
+        self.revoke(peer)
     }
     fn audit(&self) -> Option<Audit> {
         self.audit()
@@ -145,6 +151,9 @@ impl Runtime {
         let runner = host.clone();
         Self::spawn(host, move || runner.run(usb, control, None, store.as_ref()))
     }
+    pub(crate) fn revoke(&self, peer: PeerId) -> Result<()> {
+        self.0.host.revoke(peer)
+    }
     pub(crate) fn add_exporter(&self, config: &Configuration) -> Result<()> {
         self.0.host.add_exporter(config)
     }
@@ -191,11 +200,17 @@ impl Runtime {
                         && let Some(announcement) = &*announcement
                         && let Err(error) = announcement.check()
                     {
-                        eprintln!("event=discovery_failed error={error:?}");
+                        knightbus_core::diagnostics::warn!(
+                            "event=discovery_failed error={error:?}"
+                        );
                     }
                     workers.retain(|w: &std::thread::ScopedJoinHandle<'_, ()>| !w.is_finished());
                     while let Some(audit) = self.audit() {
-                        eprintln!("event=audit kind={:?} error={:?}", audit.kind, audit.error);
+                        knightbus_core::diagnostics::info!(
+                            "event=audit kind={:?} error={:?}",
+                            audit.kind,
+                            audit.error
+                        );
                     }
                     if workers.len() >= MAX_CONTROL_CONNECTIONS {
                         std::thread::sleep(CONNECTION_CAPACITY_POLL);
@@ -210,7 +225,9 @@ impl Runtime {
                                         endpoint.execute(caller, command, deadline)
                                     });
                                 if let Err(error) = result {
-                                    eprintln!("event=control_disconnect error={error:?}");
+                                    knightbus_core::diagnostics::warn!(
+                                        "event=control_disconnect error={error:?}"
+                                    );
                                 }
                             }));
                         }
@@ -259,6 +276,9 @@ impl Managed for MacExporter {
     fn shutdown(&self) {
         self.host.shutdown();
     }
+    fn revoke(&self, peer: PeerId) -> Result<()> {
+        self.host.revoke(peer)
+    }
     fn audit(&self) -> Option<Audit> {
         self.host.audit()
     }
@@ -288,20 +308,16 @@ impl Managed for MacExporter {
             native::request_storage_access(id.registry_id)?;
         }
         // Capture generations advance even when the physical device was not replugged.
-        // compare_exchange works on both the minimum Rust version and current stable.
-        let mut generation = self.generation.load(std::sync::atomic::Ordering::Relaxed);
-        loop {
-            let next = generation.checked_add(1).ok_or(Error::Exhausted)?;
-            match self.generation.compare_exchange_weak(
-                generation,
-                next,
+        // Rust 1.88 does not yet support try_update; retain its compatible alias.
+        #[allow(deprecated)]
+        let generation = self
+            .generation
+            .fetch_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(current) => generation = current,
-            }
-        }
+                |current| current.checked_add(1),
+            )
+            .map_err(|_| Error::Exhausted)?;
         let snapshot = native::inspect(
             id,
             DeviceKey {

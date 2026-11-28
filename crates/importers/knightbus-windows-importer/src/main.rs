@@ -4,6 +4,7 @@ mod options;
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    knightbus_core::diagnostics::stderr();
     use knightbus_core::{Budget, ResourceLimits, SessionId};
     use knightbus_windows_importer::{backend, native::Controller};
     use std::{
@@ -16,6 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("KnightBus {}", knightbus_core::VERSION);
+        return Ok(());
+    }
     if let Some(result) = knightbus_transport::host::command(&args) {
         return result;
     }
@@ -64,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 #[cfg(not(windows))]
 fn main() {
+    knightbus_core::diagnostics::stderr();
     eprintln!(
         "Native Windows runner is available only on Windows; portable tests run on all hosts."
     );

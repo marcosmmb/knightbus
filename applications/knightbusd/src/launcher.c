@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,6 +27,8 @@
 #define NON_OWNER_WRITE 0022
 #define LOG_MODE 0600
 #define ROOT_UID 0
+/* Bound regular-file output; daemon state records are much smaller than this. */
+#define MAX_LOG_BYTES (8 * 1024 * 1024)
 #define DECIMAL_BASE 10
 
 static bool trusted_file(int fd, mode_t forbidden) {
@@ -90,12 +94,21 @@ int main(int argc, char **argv) {
     if (!trusted) return EX_CONFIG;
     if (check) return EX_OK;
 
+    /* Fill descriptors 0-2 before opening the log, even if the caller closed them. */
+    int input = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (input < 0) return EX_OSERR;
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
+        if (dup2(input, fd) < 0 || fcntl(fd, F_SETFD, 0) < 0) return EX_OSERR;
+    }
+    if (input > STDERR_FILENO) close(input);
     int log = open(LOG_PATH, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, LOG_MODE);
     if (!trusted_file(log, NON_OWNER_WRITE) || fchmod(log, LOG_MODE)) return EX_CANTCREAT;
-    int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (input < 0 || dup2(input, STDIN_FILENO) < 0 || dup2(log, STDOUT_FILENO) < 0
-        || dup2(log, STDERR_FILENO) < 0) return EX_OSERR;
-    if (input > STDERR_FILENO) close(input);
+    struct stat info;
+    if (fstat(log, &info) || (info.st_size >= MAX_LOG_BYTES && ftruncate(log, 0))) return EX_CANTCREAT;
+    struct rlimit limit = {MAX_LOG_BYTES, MAX_LOG_BYTES};
+    /* Ignored across exec: reaching the cap must not terminate USB sessions. */
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) return EX_OSERR;
+    if (dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) return EX_OSERR;
     if (log > STDERR_FILENO) close(log);
     if (!close_inherited_files()) return EX_OSERR;
     umask(NON_OWNER_ACCESS);

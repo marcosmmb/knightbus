@@ -9,7 +9,7 @@
 </head>
 <body>
 <header class="app-header">
-  <div class="brand"><img src="icon.svg" width="40" height="40" alt=""><div><h1>KnightBus</h1><p class="app-subtitle">Share USB devices between your computers.</p></div></div>
+  <div class="brand"><img src="icon.svg" width="40" height="40" alt=""><div><h1>KnightBus <small id="app-version"></small></h1><p class="app-subtitle">Share USB devices between your computers.</p></div></div>
   <button id="quit-app" class="secondary" data-tooltip="Disconnect devices, stop the background service and quit the app.">Quit KnightBus</button>
 </header>
 <main>
@@ -60,6 +60,7 @@
   </div>
   <div id="settings-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
     <div class="page-heading"><h2>Settings</h2></div>
+    <p>Service version: <span id="service-version">Not connected</span></p>
     <section class="panel"><div class="panel-heading"><h3>This computer</h3></div><div class="columns"><label>Name<input id="computer-name" maxlength="64"  data-tooltip="Leave empty to use this computer’s name. Names do not prove identity."></label><label>IP address<input id="local-address" placeholder="192.168.1.10" spellcheck="false" data-tooltip="Leave empty to use the detected network address. With a VPN or multiple adapters, enter the address reachable from your other computer."></label></div></section>
     <details class="panel" id="advanced"><summary>Advanced settings</summary>
       <form id="connect"><label>Local service endpoint<input id="endpoint" required spellcheck="false" data-tooltip="The local socket or named pipe used to contact knightbusd. This is separate from the network ports below."></label><button class="secondary">Reconnect service</button></form>

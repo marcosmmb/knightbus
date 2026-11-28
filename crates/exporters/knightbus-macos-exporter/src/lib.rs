@@ -3,8 +3,10 @@
 pub mod constants;
 pub mod descriptors;
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub mod native;
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub mod storage_access;
 
 /// Maximum simultaneous requests, including queued and completed owners.

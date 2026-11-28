@@ -26,3 +26,95 @@ pub const CONTROL_ENDPOINT: &str = "/var/run/knightbus/control";
 pub const LEGACY_LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/io.knightbus.daemon.plist";
 /// System-domain label used to stop the previous launchd service.
 pub const LEGACY_LAUNCHD_LABEL: &str = "system/io.knightbus.daemon";
+
+/// Short-lived owner-only credentials for the root installer's validated copy.
+/// Resolve the user's Keychain in the GUI login session, never in the root helper.
+#[cfg(target_os = "macos")]
+pub struct IdentityTransfer {
+    path: std::path::PathBuf,
+}
+#[cfg(target_os = "macos")]
+impl IdentityTransfer {
+    /// Check login-session access before stopping the old service. The final
+    /// snapshot is taken after shutdown so it includes the last accepted pairing.
+    pub fn check_access(source: &std::path::Path, expected: &str) -> crate::core::Result<()> {
+        use knightbus_transport::security::{self, Store};
+        let expected = security::parse_fingerprint(expected)?;
+        if Store::open(source)?.identity()?.peer() != expected {
+            return Err(crate::core::Error::Denied);
+        }
+        Ok(())
+    }
+    /// Prepare a canonical snapshot without changing the source's protection.
+    pub fn prepare(source: &std::path::Path, expected: &str) -> crate::core::Result<Self> {
+        use crate::core::Error;
+        use knightbus_transport::security::{self, Store};
+        use std::os::unix::fs::DirBuilderExt;
+        let expected = security::parse_fingerprint(expected)?;
+        let store = Store::open(source)?;
+        let path =
+            std::env::temp_dir().join(format!("knightbus-identity-{:x}", security::epoch()?));
+        // Exclusive creation prevents cleanup or writes through an existing path.
+        const TRANSFER_DIRECTORY_MODE: u32 = 0o700;
+        std::fs::DirBuilder::new()
+            .mode(TRANSFER_DIRECTORY_MODE)
+            .create(&path)
+            .map_err(|_| Error::Denied)?;
+        let transfer = Self { path };
+        store.snapshot_for_install(transfer.path(), expected)?;
+        Ok(transfer)
+    }
+    /// Path only; private key material is never passed in command arguments.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for IdentityTransfer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Literal `codesign -R` argument pinned when the applications were built.
+/// Unsigned development builds cannot install or execute privileged helpers.
+#[cfg(target_os = "macos")]
+pub fn helper_requirement() -> crate::core::Result<String> {
+    use crate::core::Error;
+    const TEAM_ID_LENGTH: usize = 10;
+    let team = option_env!("KNIGHTBUS_TEAM_ID").ok_or(Error::Denied)?;
+    if team.len() != TEAM_ID_LENGTH
+        || !team
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(Error::Denied);
+    }
+    // Without the leading '=', codesign treats this argument as a filename.
+    Ok(format!(
+        "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
+    ))
+}
+
+/// Verify a release helper against the Team ID pinned when the applications were built.
+#[cfg(target_os = "macos")]
+pub fn verify_helper(path: &std::path::Path) -> crate::core::Result<()> {
+    use crate::core::Error;
+    let requirement = helper_requirement()?;
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "--strict",
+            "--all-architectures",
+            "-R",
+            &requirement,
+        ])
+        .arg(path)
+        .status()
+        .map_err(|_| Error::Unavailable)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Denied)
+    }
+}

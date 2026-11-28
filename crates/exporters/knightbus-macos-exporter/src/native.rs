@@ -74,6 +74,8 @@ unsafe extern "C" {
     fn CFRelease(value: *const c_void);
     fn CFGetTypeID(value: *const c_void) -> usize;
     fn CFNumberGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(value: *const c_void) -> bool;
     fn CFStringGetTypeID() -> usize;
     fn CFStringGetCString(
         value: *const c_void,
@@ -87,6 +89,7 @@ struct Service(u32);
 impl Drop for Service {
     fn drop(&mut self) {
         if self.0 != 0 {
+            // SAFETY: Service owns this nonzero IOKit reference and releases it exactly once.
             unsafe {
                 IOObjectRelease(self.0);
             }
@@ -130,6 +133,7 @@ pub struct Identity {
 }
 /// Enumerate without opening or capturing devices. No serials or payloads read.
 pub fn enumerate() -> Result<Vec<Identity>> {
+    // SAFETY: Matching consumes its dictionary; iterator and each returned service are retained RAII owners.
     unsafe {
         let mut iterator = 0;
         if IOServiceGetMatchingServices(
@@ -159,6 +163,7 @@ pub fn enumerate() -> Result<Vec<Identity>> {
 }
 fn identity(entry: &Service) -> Option<Identity> {
     let mut registry_id = 0;
+    // SAFETY: The retained registry entry is live and registry_id is writable u64 storage.
     if unsafe { IORegistryEntryGetRegistryEntryID(entry.0, &mut registry_id) } != 0 {
         return None;
     }
@@ -180,6 +185,7 @@ fn identity(entry: &Service) -> Option<Identity> {
     })
 }
 fn find(id: Identity) -> Result<Service> {
+    // SAFETY: The matching dictionary is consumed and the returned service is owned by Service.
     let service = Service(unsafe {
         IOServiceGetMatchingService(0, IORegistryEntryIDMatching(id.registry_id))
     });
@@ -237,99 +243,10 @@ fn string_property(entry: u32, name: &std::ffi::CStr) -> Option<String> {
     }
 }
 
-/// Ask macOS for removable-volume access without reading, writing or claiming a drive.
-/// The helper must inherit the app's user-session identity at startup.
-pub fn request_storage_access(registry: u64) -> Result<()> {
-    storage_access(registry, false)
-}
-/// Trigger removable-volume consent in the foreground app before asking its helper.
-/// The ordinary account may still lack BSD access to the raw device after consent.
-pub fn request_storage_consent(registry: u64) -> Result<()> {
-    storage_access(registry, true)
-}
-fn storage_access(registry: u64, allow_bsd_denial: bool) -> Result<()> {
-    const MAX_REGISTRY_ATTEMPTS: usize = 3;
-    // Darwin sys/errno.h: BSD file permissions, distinct from TCC's EPERM denial.
-    const BSD_ACCESS_DENIED: i32 = 13;
-    let id = enumerate()?
-        .into_iter()
-        .find(|id| id.registry_id == registry)
-        .ok_or(Error::NotFound)?;
-    if !share_candidate(id) {
-        return Err(Error::Unsupported);
-    }
-    let mut names = Err(Error::Unavailable);
-    for _ in 0..MAX_REGISTRY_ATTEMPTS {
-        names = storage_media(id);
-        if names != Err(Error::Unavailable) {
-            break;
-        }
-    }
-    // Do not hold a live registry iterator across the interactive permission dialog.
-    for name in names? {
-        find(id)?;
-        match std::fs::File::open(format!("/dev/r{name}")) {
-            Ok(file) => drop(file),
-            Err(error) if allow_bsd_denial && error.raw_os_error() == Some(BSD_ACCESS_DENIED) => {}
-            Err(error) => {
-                return Err(match error.kind() {
-                    std::io::ErrorKind::PermissionDenied => Error::Denied,
-                    std::io::ErrorKind::NotFound => Error::NotFound,
-                    _ => Error::Unavailable,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-fn storage_media(id: Identity) -> Result<Vec<String>> {
-    const MAX_MEDIA_ENTRIES: usize = 1024;
-    let entry = find(id)?;
-    let mut iterator = 0;
-    // SAFETY: the retained USB entry anchors a recursive iterator to this device only.
-    if unsafe {
-        IORegistryEntryCreateIterator(
-            entry.0,
-            c"IOService".as_ptr(),
-            objc2_io_kit::kIORegistryIterateRecursively,
-            &mut iterator,
-        )
-    } != 0
-    {
-        return Err(Error::Unavailable);
-    }
-    let iterator = Service(iterator);
-    let mut names = Vec::new();
-    for _ in 0..MAX_MEDIA_ENTRIES {
-        let media = Service(unsafe { IOIteratorNext(iterator.0) });
-        if media.0 == 0 {
-            if unsafe { IOIteratorIsValid(iterator.0) } == 0 {
-                return Err(Error::Unavailable);
-            }
-            return if names.is_empty() {
-                Err(Error::NotFound)
-            } else {
-                Ok(names)
-            };
-        }
-        if unsafe { IOObjectConformsTo(media.0, c"IOMedia".as_ptr()) } == 0 {
-            continue;
-        }
-        let Some(name) = string_property(media.0, c"BSD Name") else {
-            continue;
-        };
-        if !whole_disk_name(&name) {
-            continue;
-        }
-        // The kernel supplies the name. Never accept a path from an IPC caller.
-        names.push(name);
-    }
-    Err(Error::Exhausted)
-}
-fn whole_disk_name(name: &str) -> bool {
-    name.strip_prefix("disk")
-        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-}
+mod storage;
+use storage::media_names;
+pub use storage::{request_storage_access, request_storage_consent};
+
 /// Physical descriptors and validated inventory, without any native handles.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -348,6 +265,7 @@ pub fn inspect(id: Identity, key: DeviceKey) -> Result<Snapshot> {
     let gone = Arc::new(AtomicBool::new(false));
     let device = open_device(id, false, gone, Arc::default())?;
     let result = cached_snapshot(&device, id, key);
+    // SAFETY: No asynchronous operations were submitted during inspection; this owner closes the device.
     unsafe {
         device.destroy();
     }
@@ -369,6 +287,7 @@ fn open_device(
             }
         },
     );
+    // SAFETY: The service is retained during initialization and the callback owns its captured state.
     unsafe {
         IOUSBHostDevice::initWithIOService_options_queue_error_interestHandler(
             IOUSBHostDevice::alloc(),
@@ -516,6 +435,7 @@ fn control(device: &IOUSBHostDevice, s: [u8; usb::SETUP_SIZE]) -> Result<Vec<u8>
     ])))
     .ok_or(Error::Exhausted)?;
     let mut count = 0;
+    // SAFETY: The synchronous request keeps its initialized data and output count alive through completion.
     unsafe {
         let outcome = device.sendDeviceRequest_data_bytesTransferred_completionTimeout_error(
             setup(s),
@@ -565,15 +485,17 @@ pub struct NativeInterface {
 }
 impl NativeInterface {
     fn rebuild(&mut self, setting: &knightbus_core::Interface) -> Result<()> {
-        self.pipes.clear();
+        let mut pipes = BTreeMap::new();
         for endpoint in &setting.endpoints {
+            // SAFETY: The interface stays retained and the address comes from the validated alternate descriptor.
             let pipe = unsafe {
                 self.handle
                     .copyPipeWithAddress_error(endpoint.address.into())
             }
             .map_err(|e| native_error(Some(&e)))?;
-            self.pipes.insert(endpoint.address, pipe);
+            pipes.insert(endpoint.address, pipe);
         }
+        self.pipes = pipes;
         self.alternate = setting.alternate;
         Ok(())
     }
@@ -583,6 +505,7 @@ impl knightbus_core::exporter::InterfaceDriver for NativeInterface {
         &mut self,
         setting: &knightbus_core::Interface,
     ) -> std::result::Result<(), ControlError> {
+        // SAFETY: The worker has drained affected pipes before changing to a validated alternate.
         unsafe {
             self.handle
                 .selectAlternateSetting_error(setting.alternate.into())
@@ -592,6 +515,7 @@ impl knightbus_core::exporter::InterfaceDriver for NativeInterface {
     }
     fn clear_halt(&mut self, address: u8) -> std::result::Result<(), ControlError> {
         let pipe = self.pipes.get(&address).ok_or(Error::Invalid)?;
+        // SAFETY: The selected pipe is retained and topology changes are serialized by this worker.
         unsafe { pipe.clearStallWithError() }
             .map_err(|e| ControlError::from(usb_status(e.code() as u32)))
     }
@@ -599,6 +523,7 @@ impl knightbus_core::exporter::InterfaceDriver for NativeInterface {
 impl Drop for NativeInterface {
     fn drop(&mut self) {
         self.pipes.clear();
+        // SAFETY: The interface is destroyed only after its operations have retired or been retained on failed cleanup.
         unsafe { self.handle.destroy() };
     }
 }
@@ -642,6 +567,12 @@ impl Native {
     /// `capture` explicitly opts into displacing the OS owner. The hosting engine
     /// must authorize this exact generation first; this function never elevates.
     pub fn open(snapshot: Snapshot, capture: bool, budget: Budget) -> Result<Self> {
+        if capture {
+            match media_names(snapshot.identity, true) {
+                Ok(_) | Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let bytes = limits::NATIVE_METADATA_MULTIPLIER
             * (snapshot.descriptor.capacity()
                 + snapshot.configurations.capacity() * std::mem::size_of::<Vec<u8>>()
@@ -706,6 +637,7 @@ impl Native {
                 return Err(Error::Unavailable);
             }
             let mut iterator = 0;
+            // SAFETY: Registry outputs are initialized and each returned service/interface is retained while used.
             unsafe {
                 if IORegistryEntryGetChildIterator(
                     self.device.ioService(),
@@ -806,6 +738,7 @@ impl Native {
             return Err(Error::State);
         }
         self.close_interfaces();
+        // SAFETY: The worker serializes reset after retirement of outstanding operations.
         let result = unsafe { self.device.resetWithError() }.map_err(|e| native_error(Some(&e)));
         self.gone.store(true, Ordering::Release);
         result
@@ -843,7 +776,7 @@ impl Native {
     }
 }
 impl Native {
-    fn enqueue(&self, op: &mut Operation) -> (bool, Option<Retained<NSError>>) {
+    fn enqueue(&self, op: &mut Operation) -> Result<(bool, Option<Retained<NSError>>)> {
         let address = op.address;
         let s = op.transfer.header().setup;
         let signal = op.signal.clone();
@@ -855,6 +788,7 @@ impl Native {
             wake.notify();
         });
         let mut error = None;
+        // SAFETY: Operation owns data, ISO descriptors and callback state until the terminal callback and queue drain.
         let accepted = unsafe {
             if address == 0 {
                 self.device
@@ -867,7 +801,7 @@ impl Native {
                     )
             } else if op.transfer.layout().is_empty() {
                 pipe(&self.interfaces, &self.routes, address)
-                    .unwrap()
+                    .ok_or(Error::Unavailable)?
                     .enqueueIORequestWithData_completionTimeout_error_completionHandler(
                         Some(&op.data),
                         limits::PIPE_TIMEOUT_SECONDS,
@@ -897,10 +831,10 @@ impl Native {
                         wake.notify();
                     },
                 );
-                pipe(&self.interfaces, &self.routes, address).unwrap().enqueueIORequestWithData_transactionList_transactionListCount_firstFrameNumber_options_error_completionHandler(&op.data,NonNull::new(op.iso.as_mut_ptr()).unwrap(),op.iso.len(),0,IOUSBHostIsochronousTransferOptions::None,Some(&mut error),RcBlock::as_ptr(&iso_callback))
+                pipe(&self.interfaces, &self.routes, address).ok_or(Error::Unavailable)?.enqueueIORequestWithData_transactionList_transactionListCount_firstFrameNumber_options_error_completionHandler(&op.data,NonNull::new(op.iso.as_mut_ptr()).unwrap(),op.iso.len(),0,IOUSBHostIsochronousTransferOptions::None,Some(&mut error),RcBlock::as_ptr(&iso_callback))
             }
         };
-        (accepted, error)
+        Ok((accepted, error))
     }
 }
 
@@ -918,6 +852,7 @@ impl Driver for Native {
     ) -> std::result::Result<(), ControlError> {
         let value = configuration.map_or(0, |c| c.value);
         self.close_interfaces();
+        // SAFETY: The worker serializes configuration changes and has retired the old interfaces first.
         unsafe {
             self.device
                 .configureWithValue_matchInterfaces_error(value.into(), false)
@@ -930,13 +865,13 @@ impl Driver for Native {
         Native::endpoint(self, address).cloned()
     }
     const CAPABILITIES: knightbus_core::Capabilities = knightbus_core::Capabilities {
-        transfer_bytes: 1024 * 1024,
+        transfer_bytes: crate::MAX_TRANSFER,
         requests: SLOTS,
-        iso_packets: 1024,
+        iso_packets: crate::MAX_ISO,
         speeds: usb::Speed::ALL_MASK,
-        descriptor_bytes: 65535,
-        configurations: 16,
-        remote_wakeup: true,
+        descriptor_bytes: usb::MAX_CONFIGURATION,
+        configurations: limits::MAX_CONFIGURATIONS,
+        remote_wakeup: false,
     };
     fn set_waker(&mut self, waker: Waker) {
         *self.wake.0.lock().unwrap() = Some(waker);
@@ -984,7 +919,14 @@ impl Driver for Native {
             Ok(c) => c,
             Err(e) => return Err((SubmitError::Failed(e), transfer)),
         };
-        let data = NSMutableData::with_bytes(transfer.buffer());
+        let data = if transfer.header().direction == Direction::In {
+            match NSMutableData::dataWithLength(transfer.buffer().len()) {
+                Some(data) => data,
+                None => return Err((SubmitError::Failed(Error::Exhausted), transfer)),
+            }
+        } else {
+            NSMutableData::with_bytes(transfer.buffer())
+        };
         let mut op = Operation {
             id,
             transfer,
@@ -999,7 +941,10 @@ impl Driver for Native {
             cancelled: false,
             _credit: credit,
         };
-        let (accepted, error) = self.enqueue(&mut op);
+        let (accepted, error) = match self.enqueue(&mut op) {
+            Ok(result) => result,
+            Err(error) => return Err((SubmitError::Failed(error), op.transfer)),
+        };
         if !accepted {
             // A rejected enqueue schedules no callback. Preserve its exact USB
             // error as a retired completion, rather than flattening stalls into
@@ -1020,13 +965,14 @@ impl Driver for Native {
         if op.cancelled || op.signal.done.load(Ordering::Acquire) {
             return Ok(());
         }
+        // SAFETY: The operation retains all native storage; an abort request alone never authorizes freeing it.
         let result = unsafe {
             if op.address == 0 {
                 self.device
                     .abortDeviceRequestsWithOption_error(IOUSBHostAbortOption::Asynchronous)
             } else {
                 pipe(&self.interfaces, &self.routes, op.address)
-                    .unwrap()
+                    .ok_or(Error::Unavailable)?
                     .abortWithOption_error(IOUSBHostAbortOption::Asynchronous)
             }
         };
@@ -1054,8 +1000,10 @@ impl Driver for Native {
                 .is_some_and(|o| o.signal.done.load(Ordering::Acquire))
         })?;
         // Drain the serial callback queue before releasing any native storage.
+        // SAFETY: The retained device queue is synchronized before callback-owned data is released.
         unsafe { self.device.queue() }.exec_sync(|| {});
         for interface in self.interfaces.values() {
+            // SAFETY: Each retained interface queue is synchronized before callback-owned data is released.
             unsafe { interface.handle.queue() }.exec_sync(|| {});
         }
         let mut op = self.operations[i].take().unwrap();
@@ -1083,10 +1031,19 @@ impl Driver for Native {
         // SAFETY: terminal callback release/acquire retires native access. The
         // retained NSMutableData is never mutated from Rust while I/O is active.
         if op.transfer.header().direction == Direction::In {
+            // SAFETY: Terminal callback and queue synchronization retired writes; only validated completed ranges are read.
             unsafe {
-                op.transfer
-                    .buffer_mut()
-                    .copy_from_slice(op.data.as_bytes_unchecked());
+                let bytes = op.data.as_bytes_unchecked();
+                if op.iso.is_empty() {
+                    op.transfer.buffer_mut()[..count].copy_from_slice(&bytes[..count]);
+                } else {
+                    for index in 0..op.transfer.packets().len() {
+                        let packet = &op.transfer.packets()[index];
+                        let range = packet.offset as usize
+                            ..packet.offset as usize + packet.actual_length as usize;
+                        op.transfer.buffer_mut()[range.clone()].copy_from_slice(&bytes[range]);
+                    }
+                }
             }
         }
         if status == status::NO_DEVICE {
@@ -1111,6 +1068,7 @@ impl Driver for Native {
         }
         if !self.released {
             self.close_interfaces();
+            // SAFETY: All operations are retired before destroying this uniquely owned device.
             unsafe {
                 self.device.destroy();
             }
@@ -1215,22 +1173,6 @@ impl Identity {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn only_kernel_whole_disk_names_can_form_permission_paths() {
-        assert!(super::whole_disk_name("disk4"));
-        assert!(super::whole_disk_name("disk123"));
-        for name in [
-            "disk",
-            "disk4s3",
-            "disk-1",
-            "../disk4",
-            "disk4/../../etc/passwd",
-            "/dev/disk4",
-            "disk４",
-        ] {
-            assert!(!super::whole_disk_name(name), "{name}");
-        }
-    }
     #[test]
     fn disconnected_user_client_port_retires_the_device_generation() {
         // Rejected enqueue observed after physical unplug in

@@ -196,7 +196,7 @@ The Windows importer accepts:
 
 Local management uses `manage SOCKET list`, `permissions DEVICE_ID GENERATION`,
 `grant DEVICE_ID GENERATION PEER`, `deny DEVICE_ID GENERATION PEER`, or `shutdown`
-after the `manage SOCKET` prefix. Device IDs are hexadecimal. Local management is
+after the `manage SOCKET` prefix. Device IDs accept decimal or `0x`-prefixed hexadecimal values. Local management is
 restricted to the host account. `unpair STATE_DIR FINGERPRINT` removes trust;
 running exporters reload it and drain affected devices. Rotating an identity
 requires new state and explicit re-pairing. Disconnections never silently reattach.

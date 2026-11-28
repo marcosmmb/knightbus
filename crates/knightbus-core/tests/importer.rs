@@ -623,3 +623,38 @@ fn iso_spare_slots_do_not_admit_inactive_bulk_endpoints() {
     alternates[1] = 1;
     assert_eq!(d.active_slots(&alternates), (1u32 << 31) - 1);
 }
+
+#[test]
+fn budget_shortage_keeps_native_request_queued_until_credit_returns() {
+    let budget = budget();
+    let lab = Arc::new(Mutex::new(Lab::default()));
+    let state = lab.clone();
+    let descriptors = DescriptorSet::new(&budget, &DEVICE, &CONFIG, &[], Speed::Full).unwrap();
+    let mut backend =
+        importer::Backend::new(move || Ok(Native(state)), descriptors, budget.clone()).unwrap();
+    wait(|| matches!(backend.attach(SESSION, &device()), Poll::Ready(Ok(()))));
+    wait(|| lab.lock().unwrap().wake.is_some());
+    let held = budget
+        .reserve_memory(1024 * 1024 - budget.usage().bytes)
+        .unwrap();
+    {
+        let mut state = lab.lock().unwrap();
+        state.token = 1;
+        state.wake.as_ref().unwrap().notify();
+    }
+    wait(|| lab.lock().unwrap().snapshots >= 2);
+    assert!(!lab.lock().unwrap().fetched);
+    assert!(!lab.lock().unwrap().detached);
+    drop(held);
+    wait(|| lab.lock().unwrap().fetched);
+    let mut request = None;
+    wait(|| {
+        request = backend.next_transfer(SESSION, &budget);
+        request.is_some()
+    });
+    let request = request.unwrap().unwrap();
+    drop(request);
+    drop(backend);
+    wait(|| lab.lock().unwrap().detached);
+    wait(|| budget.usage().bytes == 0);
+}

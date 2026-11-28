@@ -16,8 +16,10 @@ knightbus-core = { path = "../knightbus-core" }
 knightbus-ipc = { path = "../knightbus-ipc" }
 knightbus-transport = { path = "../knightbus-transport" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
-rustix = { version = "=1.1.6", features = ["process"] }
 knightbus-macos-exporter = { path = "../exporters/knightbus-macos-exporter" }
 
 [target.'cfg(windows)'.dependencies]

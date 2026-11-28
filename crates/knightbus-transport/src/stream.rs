@@ -111,6 +111,31 @@ impl Stream {
             ),
         )
     }
+    pub(crate) fn start_accept(
+        stream: TcpStream,
+        config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> Result<Self> {
+        stream
+            .set_nonblocking(true)
+            .map_err(|_| Error::Unavailable)?;
+        stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
+        let mut tls = rustls::ServerConnection::new(config).map_err(|_| Error::Invalid)?;
+        tls.set_buffer_limit(Some(TLS_BUFFER_BYTES));
+        Ok(Self {
+            socket: mio::net::TcpStream::from_std(stream),
+            tls: Some(Box::new(tls.into())),
+            caller: None,
+        })
+    }
+    pub(crate) fn authenticate(&mut self, peers: &Peers, channel: Channel) -> Result<bool> {
+        self.pump().map_err(handshake_error)?;
+        let tls = self.tls.as_ref().ok_or(Error::Internal)?;
+        if tls.is_handshaking() || self.pending_write() {
+            return Ok(false);
+        }
+        self.caller = Some(peers.verify(tls, channel)?);
+        Ok(true)
+    }
     fn handshake(
         stream: TcpStream,
         mut tls: rustls::Connection,
@@ -140,7 +165,7 @@ impl Stream {
             .map_err(|_| Error::Unavailable)?;
         loop {
             operation.check()?;
-            stream.pump().map_err(|_| Error::Denied)?;
+            stream.pump().map_err(handshake_error)?;
             if !stream.tls.as_ref().unwrap().is_handshaking() && !stream.pending_write() {
                 break;
             }
@@ -263,5 +288,15 @@ impl Write for Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn handshake_error(error: io::Error) -> Error {
+    // Anonymous failures are counted by the host; debug logging avoids flooding
+    // the security audit or normal logs during an unauthenticated scan.
+    knightbus_core::diagnostics::debug!("operation=tls_handshake kind={:?}", error.kind());
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => Error::Denied,
+        _ => Error::Unavailable,
     }
 }

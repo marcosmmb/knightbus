@@ -13,6 +13,21 @@ use std::{
     task::{Wake, Waker},
     time::{Duration, Instant},
 };
+/// USB/IP discovery, import and forwarding.
+pub mod exporter;
+
+/// USB/IP import, descriptor bootstrap and forwarding.
+pub mod importer;
+
+mod admission;
+pub mod control;
+pub mod host;
+
+/// Shared deadline and cancellation for network setup.
+pub mod operation;
+
+mod clock;
+pub use clock::Mono;
 pub mod pairing;
 pub mod security;
 mod stream;
@@ -33,6 +48,7 @@ impl Wake for ReadyWake {
     }
 }
 const INPUT_BYTES: usize = 16 * 1024;
+const POLL_STORAGE_BYTES: usize = 16 * 1024;
 const IO_STEPS: usize = 16;
 const IO_BYTES: usize = INPUT_BYTES * IO_STEPS;
 const USBIP_PREFIX_BYTES: usize = 8;
@@ -72,7 +88,7 @@ impl Connection {
         stream.socket.set_nodelay(true).map_err(net_error)?;
         let tls_storage = budget.reserve_memory(stream.storage_bytes())?;
         let input = budget.buffer(INPUT_BYTES)?;
-        let storage = budget.reserve_memory(16 * 1024)?;
+        let storage = budget.reserve_memory(POLL_STORAGE_BYTES)?;
         let poll = mio::Poll::new().map_err(net_error)?;
         poll.registry()
             .register(&mut stream.socket, mio::Token(0), mio::Interest::READABLE)
@@ -288,6 +304,36 @@ impl Connection {
             .is_some_and(|t| t.elapsed() >= self.timeout)
         {
             return Err(Error::Deadline);
+        }
+        if self.start == self.end
+            && let Some(decoder) = self.decoder.as_mut()
+            && decoder.has_transfer_body()
+        {
+            // Keep the small prefix buffer for coalesced control traffic, but
+            // stream a validated transfer body directly into its final storage.
+            let result = decoder.read_with(INPUT_BYTES, |bytes| read(&mut self.stream, bytes));
+            return match result {
+                Ok((0, None)) => Err(Error::Unavailable),
+                Ok((_, message)) => {
+                    self.read_blocked = false;
+                    if message.is_some() {
+                        self.decoder = None;
+                        self.prefix_len = 0;
+                        self.frame_started = None;
+                    }
+                    Ok((message, true))
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    self.read_blocked = true;
+                    Ok((None, false))
+                }
+                Err(error) => Err(net_error(error)),
+            };
         }
         if self.start == self.end {
             match read(&mut self.stream, self.input.as_mut_slice()) {
@@ -848,18 +894,6 @@ mod tests {
         ));
     }
 }
-
-/// USB/IP discovery, import and forwarding.
-pub mod exporter;
-
-/// USB/IP import, descriptor bootstrap and forwarding.
-pub mod importer;
-
-pub mod control;
-pub mod host;
-
-/// Shared deadline and cancellation for network setup.
-pub mod operation;
 
 #[cfg(test)]
 mod connection_tests {

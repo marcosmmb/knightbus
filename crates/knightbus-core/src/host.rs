@@ -1,5 +1,7 @@
 //! Versioned host administration. Identifiers use decimal strings across JSON so
 //! web clients cannot round 64-bit physical generations or session identifiers.
+/// TCP port opened only during an explicit PIN pairing window.
+pub const PAIRING_PORT: u16 = 3339;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of local physical devices in a host inventory.
@@ -199,6 +201,17 @@ pub enum DriverStatus {
     /// The OS could not inspect its driver store.
     Unavailable,
 }
+/// Active service role; wire names are stable across Rust refactoring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// No runtime selected.
+    Idle,
+    /// Shares local physical devices.
+    Exporter,
+    /// Attaches remote devices.
+    Importer,
+}
 /// Host metadata. Capability strings describe the installed build, not a USB claim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,7 +245,7 @@ pub struct Status {
     #[serde(default)]
     pub driver: Option<DriverStatus>,
     /// Selected role, or idle.
-    pub role: String,
+    pub role: Role,
     /// Selected endpoint/device description.
     pub selection: String,
     /// Explicit native prerequisites and limitations.
@@ -259,4 +272,16 @@ pub enum Reply {
     PairingOffer(PairingOffer),
     /// Pairing job status; contains no PIN.
     PairingProgress(PairingProgress),
+}
+
+/// Control and Unicode formatting characters unsuitable for displayed peer names.
+pub fn hidden_character(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{08e2}' |
+        '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+        '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' |
+        '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}' |
+        '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' |
+        '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }

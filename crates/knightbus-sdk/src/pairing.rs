@@ -64,13 +64,16 @@ impl Job {
         }
     }
     pub fn start(state: PathBuf, local: NearbyComputer) -> Result<(Self, PairingOffer)> {
+        Self::start_on(state, local, knightbus_core::host::PAIRING_PORT)
+    }
+    fn start_on(state: PathBuf, local: NearbyComputer, port: u16) -> Result<(Self, PairingOffer)> {
         pairing::validate_contact(&local)?;
         let ip = local
             .control
             .parse::<SocketAddr>()
             .map_err(|_| Error::Invalid)?
             .ip();
-        let listener = TcpListener::bind((ip, 0)).map_err(|_| Error::Unavailable)?;
+        let listener = TcpListener::bind((ip, port)).map_err(|_| Error::Unavailable)?;
         listener
             .set_nonblocking(true)
             .map_err(|_| Error::Unavailable)?;
@@ -93,7 +96,8 @@ impl Job {
             let stopped = || signal.load(Ordering::Acquire);
             let window = Operation::new(expires, &stopped);
             let run = || -> Result<NearbyComputer> {
-                for attempt in 0..MAX_ATTEMPTS {
+                let mut attempt = 0;
+                while attempt < MAX_ATTEMPTS {
                     let stream = loop {
                         window.check()?;
                         match listener.accept() {
@@ -108,7 +112,7 @@ impl Job {
                     if let Ok(mut value) = result.lock() {
                         *value = PairingProgress::Waiting {
                             expires_in: expires.saturating_duration_since(Instant::now()).as_secs(),
-                            attempts_left: MAX_ATTEMPTS - attempt - 1,
+                            attempts_left: MAX_ATTEMPTS - attempt,
                         };
                     }
                     let op =
@@ -120,7 +124,19 @@ impl Job {
                         Err(error) if authenticated => return Err(error),
                         Err(error @ (Error::Exhausted | Error::Internal)) => return Err(error),
                         Err(Error::Cancelled) => return Err(Error::Cancelled),
-                        // Every accepted connection consumes an attempt, including malformed traffic.
+                        // A bare connect or truncated exchange supplies no PIN
+                        // proof. Only failed PAKE/key-confirmation consumes a guess.
+                        Err(Error::Denied) => {
+                            attempt += 1;
+                            if let Ok(mut value) = result.lock() {
+                                *value = PairingProgress::Waiting {
+                                    expires_in: expires
+                                        .saturating_duration_since(Instant::now())
+                                        .as_secs(),
+                                    attempts_left: MAX_ATTEMPTS - attempt,
+                                };
+                            }
+                        }
                         Err(_) => continue,
                     }
                 }
@@ -256,7 +272,7 @@ mod tests {
     fn successful_job_closes_the_single_use_listener_and_pairs_both_sides() {
         let server = Fixture::new();
         let client = Fixture::new();
-        let (host, offer) = Job::start(server.0.clone(), server.contact("Server")).unwrap();
+        let (host, offer) = Job::start_on(server.0.clone(), server.contact("Server"), 0).unwrap();
         let join = Job::join(
             client.0.clone(),
             client.contact("Client"),
@@ -287,19 +303,41 @@ mod tests {
         );
     }
     #[test]
-    fn malformed_attempts_exhaust_one_global_limit_and_close_the_listener() {
+    fn wrong_pin_updates_remaining_attempts_without_another_connection() {
         let server = Fixture::new();
-        let (job, offer) = Job::start(server.0.clone(), server.contact("Server")).unwrap();
-        for _ in 0..MAX_ATTEMPTS {
-            drop(TcpStream::connect(&offer.address).unwrap());
-        }
-        assert_eq!(
-            wait(&job),
-            PairingProgress::Failed {
-                error: "Denied".into()
+        let client = Fixture::new();
+        let (host, offer) = Job::start_on(server.0.clone(), server.contact("Server"), 0).unwrap();
+        let wrong = if offer.pin.0 == "000000" {
+            "000001"
+        } else {
+            "000000"
+        };
+        for consumed in 1..=MAX_ATTEMPTS {
+            let join = Job::join(
+                client.0.clone(),
+                client.contact("Client"),
+                offer.address.parse().unwrap(),
+                PairingPin(wrong.into()),
+            )
+            .unwrap();
+            assert!(matches!(wait(&join), PairingProgress::Failed { .. }));
+            if consumed == MAX_ATTEMPTS {
+                assert!(matches!(wait(&host), PairingProgress::Failed { .. }));
+                assert!(TcpStream::connect(&offer.address).is_err());
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if matches!(host.progress().unwrap(), PairingProgress::Waiting {
+                        attempts_left, ..
+                    } if attempts_left == MAX_ATTEMPTS - consumed)
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "attempt count stayed stale");
+                    std::thread::sleep(ACCEPT_POLL);
+                }
             }
-        );
-        assert!(TcpStream::connect(&offer.address).is_err());
+        }
         assert_eq!(
             Store::open(&server.0)
                 .unwrap()
@@ -311,9 +349,27 @@ mod tests {
         );
     }
     #[test]
+    fn bare_connections_do_not_consume_pin_attempts() {
+        let server = Fixture::new();
+        let client = Fixture::new();
+        let (job, offer) = Job::start_on(server.0.clone(), server.contact("Server"), 0).unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            drop(TcpStream::connect(&offer.address).unwrap());
+        }
+        let join = Job::join(
+            client.0.clone(),
+            client.contact("Client"),
+            offer.address.parse().unwrap(),
+            offer.pin,
+        )
+        .unwrap();
+        assert!(matches!(wait(&join), PairingProgress::Paired { .. }));
+        assert!(matches!(wait(&job), PairingProgress::Paired { .. }));
+    }
+    #[test]
     fn cancel_closes_a_window_promptly_even_with_a_slow_connection() {
         let server = Fixture::new();
-        let (job, offer) = Job::start(server.0.clone(), server.contact("Server")).unwrap();
+        let (job, offer) = Job::start_on(server.0.clone(), server.contact("Server"), 0).unwrap();
         let _slow = TcpStream::connect(&offer.address).unwrap();
         std::thread::sleep(ACCEPT_POLL);
         let started = Instant::now();

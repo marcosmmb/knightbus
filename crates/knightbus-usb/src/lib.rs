@@ -16,61 +16,110 @@ pub const fn shareable_class(class: u8) -> bool {
 }
 /// Length of the type/length prefix common to USB descriptors.
 pub const DESCRIPTOR_HEADER_BYTES: usize = 2;
+/// Descriptor type.
 pub const DESCRIPTOR_TYPE: usize = 1;
+/// Direction in.
 pub const DIRECTION_IN: u8 = 0x80;
+/// Endpoint number mask.
 pub const ENDPOINT_NUMBER_MASK: u8 = 0x0f;
+/// In endpoint bit offset.
 pub const IN_ENDPOINT_BIT_OFFSET: u8 = 16;
+/// Transfer bulk.
 pub const TRANSFER_BULK: u8 = 2;
+/// Transfer interrupt.
 pub const TRANSFER_INTERRUPT: u8 = 3;
 
+/// Device descriptor fields.
 pub mod device {
+    /// Descriptor type tag.
     pub const TYPE: u8 = 1;
+    /// Fixed descriptor length in bytes.
     pub const BYTES: usize = 18;
+    /// Usb revision byte offset.
     pub const USB_REVISION: usize = 2;
+    /// Ep0 packet byte offset.
     pub const EP0_PACKET: usize = 7;
+    /// Class byte offset.
     pub const CLASS: usize = 4;
+    /// Subclass byte offset.
     pub const SUBCLASS: usize = 5;
+    /// Protocol byte offset.
     pub const PROTOCOL: usize = 6;
+    /// Bcd byte offset.
     pub const BCD: usize = 12;
+    /// Vendor byte offset.
     pub const VENDOR: usize = 8;
+    /// Product byte offset.
     pub const PRODUCT: usize = 10;
+    /// Configurations byte offset.
     pub const CONFIGURATIONS: usize = 17;
 }
+/// Configuration descriptor fields.
 pub mod configuration {
+    /// Descriptor type tag.
     pub const TYPE: u8 = 2;
+    /// Fixed descriptor length in bytes.
     pub const BYTES: usize = 9;
+    /// Total length byte offset.
     pub const TOTAL_LENGTH: usize = 2;
+    /// Interfaces byte offset.
     pub const INTERFACES: usize = 4;
+    /// Value byte offset.
     pub const VALUE: usize = 5;
+    /// Attributes byte offset.
     pub const ATTRIBUTES: usize = 7;
 }
+/// Interface descriptor fields.
 pub mod interface {
+    /// Descriptor type tag.
     pub const TYPE: u8 = 4;
+    /// Fixed descriptor length in bytes.
     pub const BYTES: usize = 9;
+    /// Number byte offset.
     pub const NUMBER: usize = 2;
+    /// Alternate byte offset.
     pub const ALTERNATE: usize = 3;
+    /// Endpoints byte offset.
     pub const ENDPOINTS: usize = 4;
+    /// Class byte offset.
     pub const CLASS: usize = 5;
+    /// Subclass byte offset.
     pub const SUBCLASS: usize = 6;
+    /// Protocol byte offset.
     pub const PROTOCOL: usize = 7;
 }
+/// Endpoint descriptor fields.
 pub mod endpoint {
+    /// Descriptor type tag.
     pub const TYPE: u8 = 5;
+    /// Minimum descriptor length in bytes.
     pub const MIN_BYTES: usize = 7;
+    /// Address byte offset.
     pub const ADDRESS: usize = 2;
+    /// Attributes byte offset.
     pub const ATTRIBUTES: usize = 3;
+    /// Max packet byte offset.
     pub const MAX_PACKET: usize = 4;
+    /// Interval byte offset.
     pub const INTERVAL: usize = 6;
 }
 /// SuperSpeed endpoint companion descriptor.
 pub mod companion {
+    /// Descriptor type tag.
     pub const TYPE: u8 = 0x30;
+    /// Fixed descriptor length in bytes.
     pub const BYTES: usize = 6;
+    /// Max burst byte offset.
     pub const MAX_BURST: usize = 2;
+    /// Attributes byte offset.
     pub const ATTRIBUTES: usize = 3;
+    /// Bytes per interval byte offset.
     pub const BYTES_PER_INTERVAL: usize = 4;
+    /// Largest encoded burst count (one less than the number of packets).
     pub const MAX_BURST_VALUE: u8 = 15;
+    /// Largest supported streams exponent.
     pub const MAX_STREAMS_EXPONENT: u8 = 16;
+    /// Largest encoded service interval multiplier.
     pub const MAX_MULT: u8 = 2;
 }
 const ASSOCIATION_TYPE: u8 = 11;
@@ -203,6 +252,16 @@ pub const BOS_TYPE: u8 = 15;
 pub const BOS_HEADER: usize = 5;
 /// Offset of wTotalLength in the BOS header.
 pub const BOS_TOTAL_LENGTH: usize = 2;
+const BOS_CAPABILITIES: usize = 4;
+const CAPABILITY_HEADER_BYTES: usize = 3;
+const CAPABILITY_DESCRIPTOR_TYPE: u8 = 16;
+const CAPABILITY_KIND: usize = 2;
+const SUPERSPEED_CAPABILITY: u8 = 3;
+const SUPERSPEED_CAPABILITY_BYTES: usize = 10;
+const SUPERSPEED_SUPPORTED_SPEEDS: usize = 4;
+const SUPERSPEED_SUPPORTED_BIT: u16 = 1 << 3;
+const SUPERSPEED_FUNCTIONALITY: usize = 6;
+const SUPERSPEED_SPEED_CODE: u8 = 3;
 /// All nondefault USB endpoint addresses (15 in each direction).
 pub const MAX_ENDPOINTS: usize = 30;
 /// Maximum interface/alternate pairs in a configuration.
@@ -414,7 +473,7 @@ impl ConfigurationParser {
             || length < endpoint::MIN_BYTES
             || d[endpoint::ADDRESS] & ENDPOINT_RESERVED_MASK != 0
             || d[endpoint::ADDRESS] & ENDPOINT_NUMBER_MASK == 0
-            || !valid_attributes(d[endpoint::ATTRIBUTES])
+            || !valid_endpoint_attributes(d[endpoint::ATTRIBUTES])
             || self.seen >= self.expected
         {
             return Err("invalid endpoint or unsupported transfer type");
@@ -553,8 +612,8 @@ pub fn validate_bos(bytes: &[u8], speed: Speed) -> Result<(), &'static str> {
         return Ok(());
     }
     if !(BOS_HEADER..=MAX_BOS).contains(&bytes.len())
-        || bytes[..2] != [BOS_HEADER as u8, BOS_TYPE]
-        || usize::from(u16_at(bytes, 2)) != bytes.len()
+        || bytes[..DESCRIPTOR_HEADER_BYTES] != [BOS_HEADER as u8, BOS_TYPE]
+        || usize::from(u16_at(bytes, BOS_TOTAL_LENGTH)) != bytes.len()
     {
         return Err("invalid BOS header");
     }
@@ -562,16 +621,23 @@ pub fn validate_bos(bytes: &[u8], speed: Speed) -> Result<(), &'static str> {
     let mut count = 0;
     let mut super_capability = false;
     while offset < bytes.len() {
-        if bytes.len() - offset < 3 {
+        if bytes.len() - offset < CAPABILITY_HEADER_BYTES {
             return Err("truncated capability");
         }
         let length = usize::from(bytes[offset]);
-        if length < 3 || length > bytes.len() - offset || bytes[offset + 1] != 16 {
+        if length < CAPABILITY_HEADER_BYTES
+            || length > bytes.len() - offset
+            || bytes[offset + DESCRIPTOR_TYPE] != CAPABILITY_DESCRIPTOR_TYPE
+        {
             return Err("invalid capability");
         }
         let d = &bytes[offset..offset + length];
-        if d[2] == 3 {
-            if length != 10 || super_capability || u16_at(d, 4) & 8 == 0 || d[6] > 3 {
+        if d[CAPABILITY_KIND] == SUPERSPEED_CAPABILITY {
+            if length != SUPERSPEED_CAPABILITY_BYTES
+                || super_capability
+                || u16_at(d, SUPERSPEED_SUPPORTED_SPEEDS) & SUPERSPEED_SUPPORTED_BIT == 0
+                || d[SUPERSPEED_FUNCTIONALITY] > SUPERSPEED_SPEED_CODE
+            {
                 return Err("invalid SuperSpeed capability");
             }
             super_capability = true;
@@ -579,13 +645,14 @@ pub fn validate_bos(bytes: &[u8], speed: Speed) -> Result<(), &'static str> {
         count += 1;
         offset += length;
     }
-    if count != usize::from(bytes[4]) || (speed.superspeed() && !super_capability) {
+    if count != usize::from(bytes[BOS_CAPABILITIES]) || (speed.superspeed() && !super_capability) {
         return Err("missing BOS capability");
     }
     Ok(())
 }
 
-fn valid_attributes(attributes: u8) -> bool {
+/// Check transfer type and reserved endpoint attribute bits, independent of speed.
+pub fn valid_endpoint_attributes(attributes: u8) -> bool {
     match attributes & TRANSFER_TYPE_MASK {
         TRANSFER_ISOCHRONOUS => {
             attributes & ISO_RESERVED_ATTRIBUTES == 0
@@ -628,6 +695,25 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec;
+
+    #[test]
+    fn bos_requires_complete_unique_superspeed_capability() {
+        let valid = [5, 15, 15, 0, 1, 10, 16, 3, 0, 8, 0, 3, 0, 0, 0];
+        assert!(validate_bos(&valid, Speed::Super).is_ok());
+        for end in 1..valid.len() {
+            assert!(validate_bos(&valid[..end], Speed::Super).is_err());
+        }
+        for (offset, value) in [(BOS_CAPABILITIES, 2), (9, 0), (11, 4)] {
+            let mut bad = valid;
+            bad[offset] = value;
+            assert!(validate_bos(&bad, Speed::Super).is_err());
+        }
+        let mut duplicate = valid.to_vec();
+        duplicate.extend_from_slice(&valid[BOS_HEADER..]);
+        duplicate[BOS_TOTAL_LENGTH] = duplicate.len() as u8;
+        duplicate[BOS_CAPABILITIES] = 2;
+        assert!(validate_bos(&duplicate, Speed::Super).is_err());
+    }
 
     #[test]
     fn setup_packets_preserve_little_endian_fields() {

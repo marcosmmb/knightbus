@@ -153,16 +153,19 @@ impl DescriptorSet {
             return Ok(0);
         }
         let e = self.endpoint(address, alternates)?;
-        Ok(if e.kind == crate::TransferKind::Bulk {
+        Ok(Self::endpoint_interval(&e, self.speed))
+    }
+    pub(crate) fn endpoint_interval(e: &crate::Endpoint, speed: Speed) -> i32 {
+        if e.kind == crate::TransferKind::Bulk {
             0
-        } else if self.speed == Speed::High
-            || self.speed.superspeed()
+        } else if speed == Speed::High
+            || speed.superspeed()
             || e.kind == crate::TransferKind::Isochronous
         {
             1 << (e.interval - 1)
         } else {
             i32::from(e.interval)
-        })
+        }
     }
 }
 

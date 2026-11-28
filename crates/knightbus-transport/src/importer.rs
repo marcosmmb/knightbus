@@ -156,7 +156,11 @@ impl Wire {
         if self.imported {
             return Err(Error::State);
         }
-        let reply = self.exchange(&Message::DevListRequest, Context::Management, operation)?;
+        let reply = self.exchange(
+            &Message::DevListRequest,
+            Context::ManagementReplies,
+            operation,
+        )?;
         match reply.message() {
             Message::DevListReply { status: 0, devices } => Ok(devices.clone()),
             _ => Err(Error::Denied),
@@ -220,7 +224,7 @@ impl Wire {
     ) -> Result<(ImportedDevice, Descriptors)> {
         let reply = self.exchange(
             &Message::ImportRequest(bus_id.clone()),
-            Context::Management,
+            Context::ManagementReplies,
             operation,
         )?;
         let metadata = match reply.message() {
@@ -472,7 +476,7 @@ struct Pending {
 /// One active importer data plane, driven with bounded work per tick. Both host
 /// modes use this type and the same native backend. Nothing passes through GUI IPC.
 pub struct Forwarder<B: ImporterBackend> {
-    backend: knightbus_core::Importer<B, crate::exporter::Mono>,
+    backend: knightbus_core::Importer<B, crate::Mono>,
     wire: Wire,
     device_id: u32,
     pending: [Option<Pending>; SLOTS],
@@ -503,7 +507,7 @@ impl<B: ImporterBackend> Forwarder<B> {
             };
         let mut backend = knightbus_core::Importer::new(
             backend,
-            crate::exporter::Mono::default(),
+            crate::Mono::default(),
             timeout.as_millis() as u64,
             budget.clone(),
         )?;
@@ -575,8 +579,17 @@ impl<B: ImporterBackend> Forwarder<B> {
         Poll::Pending
     }
     fn next_sequence(&mut self) -> Result<u32> {
-        self.sequence = self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
-        Ok(self.sequence)
+        loop {
+            self.sequence = usbip::next_sequence(self.sequence);
+            if !self
+                .pending
+                .iter()
+                .flatten()
+                .any(|p| p.context.seqnum == self.sequence || p.unlink == Some(self.sequence))
+            {
+                return Ok(self.sequence);
+            }
+        }
     }
     fn advance(&mut self) -> Result<()> {
         self.wire.connection.flush()?;
@@ -622,11 +635,22 @@ impl<B: ImporterBackend> Forwarder<B> {
     }
 
     fn send_next_transfer(&mut self) -> Result<()> {
-        // At most one new native request per tick; the socket admits one frame.
-        if self.wire.connection.writable()
-            && let Some(slot) = self.pending.iter().position(Option::is_none)
-            && let Some(transfer) = self.backend.next_transfer()
-        {
+        // Refresh native state between frames so new cancellation wins the next slot.
+        for _ in 0..SLOTS {
+            self.backend.tick();
+            if self.backend.state() != knightbus_core::ImporterState::Active {
+                break;
+            }
+            self.send_cancellations()?;
+            if !self.wire.connection.writable() {
+                break;
+            }
+            let Some(slot) = self.pending.iter().position(Option::is_none) else {
+                break;
+            };
+            let Some(transfer) = self.backend.next_transfer() else {
+                break;
+            };
             let transfer = transfer?;
             let mut header = *transfer.header();
             header.seqnum = self.next_sequence()?;
@@ -648,6 +672,7 @@ impl<B: ImporterBackend> Forwarder<B> {
                 started: Instant::now(),
                 cancel_started: None,
             });
+            self.wire.connection.flush()?;
         }
         Ok(())
     }
@@ -769,809 +794,7 @@ fn configurations(bytes: &[u8]) -> Result<Vec<knightbus_core::Configuration>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Read;
-    use std::net::TcpListener;
-    use std::net::TcpStream;
-    const CAPS: knightbus_core::Capabilities = knightbus_core::Capabilities {
-        transfer_bytes: 1024 * 1024,
-        requests: 31,
-        iso_packets: 0,
-        speeds: 0b1101110,
-        descriptor_bytes: 65535,
-        configurations: 1,
-        remote_wakeup: false,
-    };
-
-    fn test_device(budget: &Budget) -> ImportedDevice {
-        let key = DeviceKey {
-            id: DeviceId(1),
-            generation: 1,
-        };
-        ImportedDevice {
-            device: Device {
-                key,
-                wire: usbip::Device {
-                    path: usbip::WireString::new(b"original-test").unwrap(),
-                    bus_id: key.id.bus_id(),
-                    bus_number: 1,
-                    device_number: 1,
-                    speed: 2,
-                    vendor_id: 0x1209,
-                    product_id: 1,
-                    device_bcd: 0x100,
-                    class: 0,
-                    subclass: 0,
-                    protocol: 0,
-                    configuration: 1,
-                    configurations: 1,
-                    interfaces: 1,
-                },
-                configurations: vec![knightbus_core::Configuration {
-                    value: 1,
-                    interfaces: vec![knightbus_core::Interface {
-                        number: 0,
-                        alternate: 0,
-                        class: usbip::Interface {
-                            class: 0xff,
-                            subclass: 0,
-                            protocol: 0,
-                        },
-                        endpoints: vec![
-                            knightbus_core::Endpoint {
-                                address: 0x81,
-                                kind: knightbus_core::TransferKind::Interrupt,
-                                max_packet_size: 64,
-                                service_bytes: 64,
-                                interval: 8,
-                                allowed_flags: 0,
-                            },
-                            knightbus_core::Endpoint {
-                                address: 1,
-                                kind: knightbus_core::TransferKind::Bulk,
-                                max_packet_size: 64,
-                                service_bytes: 64,
-                                interval: 0,
-                                allowed_flags: 0,
-                            },
-                        ],
-                    }],
-                }],
-            },
-            _storage: budget.reserve_memory(0).unwrap(),
-        }
-    }
-    fn test_header(seqnum: u32, direction: Direction, length: u32) -> SubmitHeader {
-        SubmitHeader {
-            seqnum,
-            device_id: 0x10001,
-            direction,
-            endpoint: 1,
-            transfer_flags: 0,
-            transfer_buffer_length: length,
-            start_frame: 0,
-            number_of_packets: 0,
-            interval: 0,
-            setup: [0; 8],
-        }
-    }
-
-    #[test]
-    fn cancellation_precedes_continuously_ready_submissions() {
-        struct Native {
-            delivered: std::sync::Arc<std::sync::atomic::AtomicU32>,
-            canceled: bool,
-        }
-        impl ImporterBackend for Native {
-            fn set_waker(&mut self, waker: Option<std::task::Waker>) {
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }
-            fn attach(&mut self, _: SessionId, _: &Device) -> Poll<Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn next_transfer(&mut self, _: SessionId, budget: &Budget) -> Option<Result<Transfer>> {
-                let sequence = self
-                    .delivered
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    + 1;
-                Some(Transfer::new(
-                    budget,
-                    test_header(sequence, Direction::Out, 0),
-                    &[],
-                ))
-            }
-            fn next_cancellation(&mut self, _: SessionId) -> Option<u32> {
-                if self.delivered.load(std::sync::atomic::Ordering::SeqCst) == 0 || self.canceled {
-                    return None;
-                }
-                self.canceled = true;
-                Some(1)
-            }
-            fn complete(
-                &mut self,
-                _: SessionId,
-                _: Completion,
-            ) -> std::result::Result<(), Completion> {
-                Ok(())
-            }
-            fn detach(&mut self, _: SessionId) -> Poll<Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut peer, _) = listener.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let budget = Budget::new(knightbus_core::ResourceLimits {
-            bytes: 1024 * 1024,
-            requests: 32,
-        });
-        let wire = Wire::new(
-            crate::Stream::insecure_loopback(stream).unwrap(),
-            budget.clone(),
-            Duration::from_secs(2),
-            CAPS,
-        )
-        .unwrap();
-        let delivered = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let mut f = Forwarder::new(
-            Native {
-                delivered: delivered.clone(),
-                canceled: false,
-            },
-            wire,
-            test_device(&budget),
-            SessionId {
-                epoch: 1,
-                serial: 1,
-            },
-        )
-        .unwrap();
-        assert!(f.tick().is_pending());
-        assert!(!f.idle, "submitting work must not add a timer delay");
-        let Some(Message::Submit(first)) =
-            usbip::read_message(&mut peer, Context::Requests, LIMITS, &mut |_| Ok(())).unwrap()
-        else {
-            panic!("first SUBMIT")
-        };
-        assert!(f.tick().is_pending());
-        assert!(!f.idle, "cancellation is active work");
-        let Some(Message::Unlink { target_seqnum, .. }) =
-            usbip::read_message(&mut peer, Context::Requests, LIMITS, &mut |_| Ok(())).unwrap()
-        else {
-            panic!("cancellation was starved by a new SUBMIT")
-        };
-        assert_eq!(target_seqnum, first.seqnum);
-        assert_eq!(
-            delivered.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "new work must wait behind cancellation"
-        );
-        f.disconnect();
-        assert_eq!(f.tick(), Poll::Ready(Ok(())));
-        drop(f);
-        assert_eq!(budget.usage().bytes, 0);
-        assert_eq!(budget.usage().requests, 0);
-    }
-
-    #[test]
-    fn cancellation_races_keep_original_owner_until_remote_retirement() {
-        use std::sync::{Arc, Mutex};
-        struct Native {
-            delivered: bool,
-            canceled: Arc<std::sync::atomic::AtomicBool>,
-            results: Arc<Mutex<Vec<(i32, u32)>>>,
-        }
-        impl ImporterBackend for Native {
-            fn set_waker(&mut self, waker: Option<std::task::Waker>) {
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }
-            fn attach(&mut self, _: SessionId, _: &Device) -> Poll<Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn next_transfer(&mut self, _: SessionId, budget: &Budget) -> Option<Result<Transfer>> {
-                if self.delivered {
-                    return None;
-                }
-                self.delivered = true;
-                Some(Transfer::new(
-                    budget,
-                    SubmitHeader {
-                        seqnum: 71,
-                        device_id: 0x10001,
-                        direction: Direction::In,
-                        endpoint: 1,
-                        transfer_flags: 0,
-                        transfer_buffer_length: 8,
-                        start_frame: 0,
-                        number_of_packets: 0,
-                        interval: 8,
-                        setup: [0; 8],
-                    },
-                    &[],
-                ))
-            }
-            fn next_cancellation(&mut self, _: SessionId) -> Option<u32> {
-                if !self.delivered || self.canceled.load(std::sync::atomic::Ordering::SeqCst) {
-                    return None;
-                }
-                self.canceled
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                Some(71)
-            }
-            fn complete(
-                &mut self,
-                _: SessionId,
-                completion: Completion,
-            ) -> std::result::Result<(), Completion> {
-                assert_eq!(completion.transfer.header().seqnum, 71);
-                if completion.status == 0 {
-                    assert_eq!(&completion.transfer.buffer()[..4], &[6; 4]);
-                }
-                self.results
-                    .lock()
-                    .unwrap()
-                    .push((completion.status, completion.actual_length));
-                Ok(())
-            }
-            fn detach(&mut self, _: SessionId) -> Poll<Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        for order in 0..5 {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (mut peer, _) = listener.accept().unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let server = std::thread::spawn(move || {
-                let Some(Message::Submit(request)) =
-                    usbip::read_message(&mut peer, Context::Requests, LIMITS, &mut |_| Ok(()))
-                        .unwrap()
-                else {
-                    panic!("submit")
-                };
-                let Some(Message::Unlink {
-                    seqnum,
-                    target_seqnum,
-                    ..
-                }) = usbip::read_message(&mut peer, Context::Requests, LIMITS, &mut |_| Ok(()))
-                    .unwrap()
-                else {
-                    panic!("unlink")
-                };
-                assert_eq!(request.seqnum, 6);
-                assert_eq!(target_seqnum, request.seqnum);
-                if order == 4 {
-                    // Peer ignores cancellation; the client must close.
-                    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-                    return;
-                }
-                let reply = Message::ReturnSubmit(usbip::ReturnSubmit {
-                    request: (&request).into(),
-                    status: 0,
-                    actual_length: 4,
-                    start_frame: 0,
-                    number_of_packets: 0,
-                    error_count: 0,
-                    data: vec![6; 4],
-                    iso_packets: vec![],
-                });
-                let unlink = Message::ReturnUnlink {
-                    seqnum,
-                    status: if order == 0 { -104 } else { 0 },
-                };
-                if order == 1 {
-                    usbip::write_message(&mut peer, &reply, LIMITS, &mut |_| Ok(())).unwrap();
-                }
-                usbip::write_message(&mut peer, &unlink, LIMITS, &mut |_| Ok(())).unwrap();
-                if order >= 2 {
-                    usbip::write_message(&mut peer, &reply, LIMITS, &mut |_| Ok(())).unwrap();
-                }
-                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-            });
-            let budget = Budget::new(knightbus_core::ResourceLimits {
-                bytes: 1024 * 1024,
-                requests: 4,
-            });
-            let device = test_device(&budget);
-            let results = Arc::new(Mutex::new(vec![]));
-            let canceled = Arc::new(std::sync::atomic::AtomicBool::new(order >= 3));
-            let native = Native {
-                delivered: false,
-                canceled: canceled.clone(),
-                results: results.clone(),
-            };
-            let timeout = Duration::from_secs(2);
-            let wire = Wire::new(
-                crate::Stream::insecure_loopback(stream).unwrap(),
-                budget.clone(),
-                timeout,
-                CAPS,
-            )
-            .unwrap();
-            let mut forwarder = Forwarder::new(
-                native,
-                wire,
-                device,
-                SessionId {
-                    epoch: 1,
-                    serial: 1,
-                },
-            )
-            .unwrap();
-            if order >= 3 {
-                assert!(forwarder.tick().is_pending());
-                forwarder.pending[0].as_mut().unwrap().started =
-                    Instant::now() - Duration::from_secs(20);
-                assert!(
-                    forwarder.tick().is_pending(),
-                    "an idle native read is not a slow frame"
-                );
-                assert!(forwarder.idle, "idle requests must not busy-spin");
-                canceled.store(false, std::sync::atomic::Ordering::SeqCst);
-                if order == 4 {
-                    assert!(forwarder.tick().is_pending());
-                    let pending = forwarder.pending[0].as_mut().unwrap();
-                    assert!(pending.cancel_started.unwrap().elapsed() < timeout);
-                    pending.cancel_started = Some(Instant::now() - Duration::from_secs(20));
-                    assert!(matches!(
-                        forwarder.tick(),
-                        Poll::Ready(Err(Error::Deadline))
-                    ));
-                    drop(forwarder);
-                    server.join().unwrap();
-                    assert_eq!(budget.usage().bytes, 0);
-                    assert_eq!(budget.usage().requests, 0);
-                    continue;
-                }
-            }
-            let deadline = Instant::now() + timeout;
-            loop {
-                assert!(Instant::now() < deadline);
-                assert!(forwarder.tick().is_pending());
-                if !results.lock().unwrap().is_empty()
-                    && forwarder.pending.iter().all(Option::is_none)
-                {
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            assert_eq!(
-                *results.lock().unwrap(),
-                vec![if order == 0 { (-104, 0) } else { (0, 4) }]
-            );
-            forwarder.disconnect();
-            assert!(matches!(forwarder.tick(), Poll::Ready(Ok(()))));
-            drop(forwarder);
-            server.join().unwrap();
-            assert_eq!(budget.usage().bytes, 0);
-            assert_eq!(budget.usage().requests, 0);
-        }
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod bootstrap_tests {
-    //! Remote descriptor discovery and configuration selection.
-    use crate::importer::Wire;
-    use knightbus_core::{
-        Budget, Error, ResourceLimits,
-        usbip::{self, Context, Limits, Message},
-    };
-    use std::{
-        net::{TcpListener, TcpStream},
-        time::Duration,
-    };
-    fn pair(timeout: Duration) -> (Wire, TcpStream, Budget) {
-        pair_with_transfer_limit(timeout, 1024 * 1024)
-    }
-    fn pair_with_transfer_limit(
-        timeout: Duration,
-        transfer_bytes: usize,
-    ) -> (Wire, TcpStream, Budget) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (receiver, _) = listener.accept().unwrap();
-        let b = Budget::new(ResourceLimits {
-            // Include the decoder's conservative charges for reallocations.
-            bytes: 8 * 1024 * 1024,
-            requests: 32,
-        });
-        (
-            Wire::new(
-                crate::Stream::insecure_loopback(receiver).unwrap(),
-                b.clone(),
-                timeout,
-                knightbus_core::Capabilities {
-                    transfer_bytes,
-                    requests: 31,
-                    iso_packets: 0,
-                    speeds: 0b1101110,
-                    descriptor_bytes: 4096,
-                    configurations: 1,
-                    remote_wakeup: false,
-                },
-            )
-            .unwrap(),
-            sender,
-            b,
-        )
-    }
-    #[test]
-    fn unconfigured_linux_gadget_requires_verified_configuration_and_charged_topology() {
-        check_configuration(0);
-        check_configuration(1);
-    }
-    fn check_configuration(reported_configuration: u8) {
-        use usbip::WireString;
-        let (mut wire, peer, budget) = pair(Duration::from_secs(2));
-        let server = std::thread::spawn(move || {
-            serve_gadget(peer, reported_configuration, |_| {});
-        });
-        let result = wire.import(WireString::new(b"usbip-vudc.0").unwrap());
-        if reported_configuration == 0 {
-            assert!(matches!(result, Err(Error::Unavailable)));
-
-            server.join().unwrap();
-            drop(wire);
-            assert_eq!(budget.usage().bytes, 0);
-            return;
-        }
-        let (device, descriptors) = result.unwrap();
-        assert_eq!(device.device().wire.configuration, 1);
-        assert_eq!(
-            device.device().configurations[0].interfaces[0].endpoints[0].address,
-            0x81
-        );
-        assert_eq!(descriptors.topology().interfaces, 1);
-        server.join().unwrap();
-        drop(wire);
-        drop(descriptors);
-        assert!(
-            budget.usage().bytes > 0,
-            "inventory must retain its storage charge"
-        );
-        drop(device);
-        assert_eq!(budget.usage().bytes, 0);
-    }
-
-    fn serve_gadget(
-        mut peer: TcpStream,
-        reported_configuration: u8,
-        mut before_reply: impl FnMut(usize),
-    ) {
-        use usbip::{ReturnSubmit, WireString};
-        let Ok(Some(Message::ImportRequest(bus_id))) = usbip::read_message(
-            &mut peer,
-            Context::Management,
-            Limits::default(),
-            &mut |_| Ok(()),
-        ) else {
-            return;
-        };
-        before_reply(0);
-        usbip::write_message(
-            &mut peer,
-            &Message::ImportReply {
-                status: 0,
-                device: Some(Box::new(usbip::Device {
-                    path: WireString::new(b"original-test-gadget").unwrap(),
-                    bus_id,
-                    bus_number: 0,
-                    device_number: 0,
-                    speed: 2,
-                    vendor_id: 0x1209,
-                    product_id: 1,
-                    device_bcd: 0x100,
-                    class: 0,
-                    subclass: 0,
-                    protocol: 0,
-                    // Stock usbip-vudc advertises current, unconfigured state.
-                    configuration: 0,
-                    configurations: 1,
-                    interfaces: 0,
-                })),
-            },
-            Limits::default(),
-            &mut |_| Ok(()),
-        )
-        .ok();
-        let device = [18, 1, 0, 2, 0, 0, 0, 64, 9, 0x12, 1, 0, 0, 1, 0, 0, 0, 1];
-        let config = [
-            9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 0xff, 0, 0, 0, 7, 5, 0x81, 3, 8, 0, 10,
-        ];
-        for (index, payload) in [
-            &device[..],
-            &config[..9],
-            &config[..],
-            &[][..],
-            &[reported_configuration][..],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let Ok(Some(Message::Submit(request))) =
-                usbip::read_message(&mut peer, Context::Requests, Limits::default(), &mut |_| {
-                    Ok(())
-                })
-            else {
-                return;
-            };
-            assert_eq!(request.transfer_buffer_length as usize, payload.len());
-            if index == 3 {
-                assert_eq!(request.setup, [0, 9, 1, 0, 0, 0, 0, 0]);
-            }
-            if index == 4 {
-                assert_eq!(request.setup, [0x80, 8, 0, 0, 0, 0, 1, 0]);
-            }
-            before_reply(index + 1);
-            usbip::write_message(
-                &mut peer,
-                &Message::ReturnSubmit(ReturnSubmit {
-                    request: (&request).into(),
-                    status: 0,
-                    actual_length: payload.len() as u32,
-                    start_frame: 0,
-                    number_of_packets: 0,
-                    error_count: 0,
-                    data: payload.to_vec(),
-                    iso_packets: vec![],
-                }),
-                Limits::default(),
-                &mut |_| Ok(()),
-            )
-            .ok();
-        }
-    }
-
-    #[test]
-    fn bootstrap_uses_one_deadline_across_all_exchanges() {
-        let (mut wire, peer, budget) = pair(Duration::from_millis(200));
-        let server = std::thread::spawn(move || {
-            serve_gadget(peer, 1, |_| {
-                std::thread::sleep(Duration::from_millis(60));
-            })
-        });
-        let started = std::time::Instant::now();
-        assert!(matches!(
-            wire.import(usbip::WireString::new(b"gadget").unwrap()),
-            Err(Error::Deadline)
-        ));
-        assert!(started.elapsed() < Duration::from_millis(350));
-        drop(wire);
-        server.join().unwrap();
-        assert_eq!(budget.usage().bytes, 0);
-    }
-
-    #[test]
-    fn cancellation_interrupts_every_bootstrap_exchange() {
-        use crate::operation::Operation;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        for stage in 0..6 {
-            let (mut wire, peer, budget) = pair(Duration::from_secs(5));
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let signal = cancelled.clone();
-            let server = std::thread::spawn(move || {
-                serve_gadget(peer, 1, |index| {
-                    if index == stage {
-                        signal.store(true, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(300));
-                    }
-                })
-            });
-            let started = std::time::Instant::now();
-            let check = || cancelled.load(Ordering::SeqCst);
-            let operation = Operation::new(started + Duration::from_secs(5), &check);
-            assert!(
-                matches!(
-                    wire.import_until(usbip::WireString::new(b"gadget").unwrap(), &operation),
-                    Err(Error::Cancelled)
-                ),
-                "stage {stage}"
-            );
-            assert!(
-                started.elapsed() < Duration::from_millis(250),
-                "stage {stage}"
-            );
-            drop(wire);
-            server.join().unwrap();
-            assert_eq!(budget.usage().bytes, 0);
-        }
-    }
-
-    #[test]
-    fn discovery_frame_capacity_is_independent_of_transfer_size() {
-        for count in [4, 128, 129] {
-            let (mut wire, mut peer, budget) =
-                pair_with_transfer_limit(Duration::from_secs(2), 1024);
-            let server = std::thread::spawn(move || {
-                assert!(matches!(
-                    usbip::read_message(
-                        &mut peer,
-                        Context::Management,
-                        Limits::default(),
-                        &mut |_| Ok(())
-                    )
-                    .unwrap(),
-                    Some(Message::DevListRequest)
-                ));
-                let devices = (0..count)
-                    .map(|id| usbip::ListedDevice {
-                        device: usbip::Device {
-                            path: usbip::WireString::new(b"fixture").unwrap(),
-                            bus_id: usbip::WireString::new(format!("kb-{id:x}").as_bytes())
-                                .unwrap(),
-                            bus_number: 1,
-                            device_number: id,
-                            speed: 2,
-                            vendor_id: 1,
-                            product_id: 1,
-                            device_bcd: 0x100,
-                            class: 0,
-                            subclass: 0,
-                            protocol: 0,
-                            configuration: 1,
-                            configurations: 1,
-                            interfaces: 1,
-                        },
-                        interfaces: vec![usbip::Interface {
-                            class: 3,
-                            subclass: 0,
-                            protocol: 0,
-                        }],
-                    })
-                    .collect();
-                usbip::write_message(
-                    &mut peer,
-                    &Message::DevListReply { status: 0, devices },
-                    Limits {
-                        devices: 129,
-                        ..Limits::default()
-                    },
-                    &mut |_| Ok(()),
-                )
-                .ok();
-            });
-            let result = wire.list();
-            if count <= 128 {
-                assert_eq!(
-                    result
-                        .unwrap_or_else(|error| panic!("count={count}: {error:?}"))
-                        .len(),
-                    count as usize
-                );
-            } else {
-                assert!(result.is_err());
-            }
-            drop(wire);
-            server.join().unwrap();
-            assert_eq!(budget.usage().bytes, 0);
-        }
-    }
-
-    #[test]
-    fn superspeed_bootstrap_validates_bos_headers_and_preserves_physical_descriptors() {
-        use knightbus_core::topology as usb;
-        const DEVICE: [u8; 18] = [18, 1, 0x20, 3, 0, 0, 0, 9, 9, 18, 1, 0, 0, 1, 0, 0, 0, 1];
-        const CONFIG: [u8; 31] = [
-            9, 2, 31, 0, 1, 1, 0, 128, 50, 9, 4, 0, 0, 1, 255, 0, 0, 0, 7, 5, 130, 2, 0, 4, 0, 6,
-            48, 0, 0, 0, 0,
-        ];
-        const BOS: [u8; 22] = [
-            5, 15, 22, 0, 2, 7, 16, 2, 0, 0, 0, 0, 10, 16, 3, 0, 14, 0, 1, 0, 0, 0,
-        ];
-        const TIMEOUT: Duration = Duration::from_secs(2);
-        let mut headers: Vec<Vec<u8>> = (0..=usb::BOS_HEADER).map(|n| BOS[..n].to_vec()).collect();
-        headers.extend([
-            vec![4, usb::BOS_TYPE, 22, 0, 2],
-            vec![5, usb::configuration::TYPE, 22, 0, 2],
-            vec![5, usb::BOS_TYPE, 4, 0, 2],
-            vec![5, usb::BOS_TYPE, 0xff, 0xff, 2],
-        ]);
-        for speed in [usb::Speed::Super, usb::Speed::SuperPlus] {
-            for header in &headers {
-                let valid = header == &BOS[..usb::BOS_HEADER];
-                let expected_error = if header.len() < usb::BOS_HEADER {
-                    Error::Unavailable
-                } else {
-                    Error::Invalid
-                };
-                let header = header.clone();
-                let (mut wire, mut peer, budget) = pair(TIMEOUT);
-                let server = std::thread::spawn(move || {
-                    let Some(Message::ImportRequest(bus_id)) = usbip::read_message(
-                        &mut peer,
-                        Context::Management,
-                        Limits::default(),
-                        &mut |_| Ok(()),
-                    )
-                    .unwrap() else {
-                        panic!("expected import");
-                    };
-                    usbip::write_message(
-                        &mut peer,
-                        &Message::ImportReply {
-                            status: 0,
-                            device: Some(Box::new(usbip::Device {
-                                path: usbip::WireString::new(b"superspeed-fixture").unwrap(),
-                                bus_id,
-                                bus_number: 1,
-                                device_number: 1,
-                                speed: speed as u32,
-                                vendor_id: 0x1209,
-                                product_id: 1,
-                                device_bcd: 0x100,
-                                class: 0,
-                                subclass: 0,
-                                protocol: 0,
-                                configuration: 1,
-                                configurations: 1,
-                                interfaces: 1,
-                            })),
-                        },
-                        Limits::default(),
-                        &mut |_| Ok(()),
-                    )
-                    .unwrap();
-                    let mut replies = vec![
-                        &DEVICE[..],
-                        &CONFIG[..usb::configuration::BYTES],
-                        &CONFIG[..],
-                        header.as_slice(),
-                    ];
-                    if valid {
-                        replies.extend([&BOS[..], &[][..], &[1][..]]);
-                    }
-                    for payload in replies {
-                        let Some(Message::Submit(request)) = usbip::read_message(
-                            &mut peer,
-                            Context::Requests,
-                            Limits::default(),
-                            &mut |_| Ok(()),
-                        )
-                        .unwrap() else {
-                            panic!("expected descriptor/configuration request");
-                        };
-                        usbip::write_message(
-                            &mut peer,
-                            &Message::ReturnSubmit(usbip::ReturnSubmit {
-                                request: (&request).into(),
-                                status: 0,
-                                actual_length: payload.len() as u32,
-                                start_frame: 0,
-                                number_of_packets: 0,
-                                error_count: 0,
-                                data: payload.to_vec(),
-                                iso_packets: vec![],
-                            }),
-                            Limits::default(),
-                            &mut |_| Ok(()),
-                        )
-                        .unwrap();
-                    }
-                });
-                let result = wire.import(usbip::WireString::new(b"ssd").unwrap());
-                if valid {
-                    let (device, descriptors) = result.unwrap();
-                    assert_eq!(device.device().wire.speed, speed as u32);
-                    assert_eq!(descriptors.device(), &DEVICE);
-                    assert_eq!(descriptors.configuration(), &CONFIG);
-                    assert_eq!(descriptors.bos(), &BOS);
-                } else {
-                    assert_eq!(result.err(), Some(expected_error));
-                }
-                drop(wire);
-                server.join().unwrap();
-                assert_eq!(budget.usage().bytes, 0);
-            }
-        }
-    }
-}
+mod bootstrap_tests;

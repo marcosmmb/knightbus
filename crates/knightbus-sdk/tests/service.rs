@@ -57,7 +57,7 @@ fn setup_is_local_only_pairing_is_explicit_and_deadlines_precede_mutation() {
         panic!()
     };
     assert_eq!(s.peers.len(), 1);
-    assert_eq!(s.role, "idle");
+    assert_eq!(s.role, host::Role::Idle);
     assert_eq!(s.discovery, cfg!(feature = "mdns"));
     assert_eq!(
         service.execute(ADMIN, Command::List, u64::MAX),
@@ -108,7 +108,7 @@ fn identity_and_pairing_survive_ui_and_service_restart_without_auto_attach() {
             } else {
                 fingerprint = Some(s.fingerprint);
             }
-            assert_eq!(s.role, "idle");
+            assert_eq!(s.role, host::Role::Idle);
             assert_eq!(s.discovery, cfg!(feature = "mdns"));
             assert_eq!(
                 client.request(Command::Sessions, TIMEOUT_MS),
@@ -212,7 +212,7 @@ fn host_frames_fit_the_existing_credential_and_pairing_limits() {
             capture_ready: false,
             storage_consent_ready: false,
             driver: None,
-            role: "idle".into(),
+            role: host::Role::Idle,
             selection: String::new(),
             guidance: String::new(),
         }))),
@@ -285,7 +285,7 @@ fn discovery_administration_never_pairs_or_selects_a_backend() {
         panic!()
     };
     assert!(status.peers.is_empty());
-    assert_eq!(status.role, "idle");
+    assert_eq!(status.role, host::Role::Idle);
 }
 #[test]
 fn nearby_computers_fit_the_control_frame_at_capacity() {
@@ -344,6 +344,6 @@ fn pin_pairing_is_local_only_cancelable_and_never_selects_a_usb_role() {
         panic!()
     };
     assert!(status.peers.is_empty());
-    assert_eq!(status.role, "idle");
+    assert_eq!(status.role, host::Role::Idle);
     assert!(status.pin_pairing);
 }

@@ -6,6 +6,10 @@ mod standalone;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use knightbus_macos_exporter::native;
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("KnightBus {}", knightbus_core::VERSION);
+        return Ok(());
+    }
     if let Some(result) = knightbus_transport::host::command(&args) {
         return result;
     }
@@ -27,7 +31,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         [command, ..] if command == "serve" => standalone::run(&args),
-        _ => Err("usage: list | inspect REGISTRY_ID | serve REGISTRY_ID PORT --capture --insecure-loopback [--storage-unmounted]".into()),
+        _ => Err("usage: list | inspect REGISTRY_ID | serve REGISTRY_ID USB_PORT --capture (--insecure-loopback | --state DIR --peer FINGERPRINT --control-port PORT) [--storage-unmounted]".into()),
     }
 }
 
@@ -43,6 +47,7 @@ fn list() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    knightbus_core::diagnostics::stderr();
     #[cfg(target_os = "macos")]
     if let Err(error) = run() {
         eprintln!(

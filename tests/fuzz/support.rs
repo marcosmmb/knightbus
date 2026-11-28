@@ -1,8 +1,11 @@
 //! Shared fuzz assertions, also compiled and exercised by normal offline tests.
 use knightbus_usbip::*;
 
+const FULL_LIMITS_FLAG: u8 = 0x80;
+const PREFIX_BYTES: usize = 13;
+
 fn inputs(data: &[u8]) -> Option<(&[u8], Context, Limits)> {
-    if data.len() < 13 {
+    if data.len() < PREFIX_BYTES {
         return None;
     }
     let word = |p| u32::from_be_bytes(data[p..p + 4].try_into().unwrap());
@@ -21,13 +24,17 @@ fn inputs(data: &[u8]) -> Option<(&[u8], Context, Limits)> {
         })),
     };
     Some((
-        &data[13..],
+        &data[PREFIX_BYTES..],
         context,
-        Limits {
-            frame_bytes: 8192,
-            transfer_bytes: 4096,
-            devices: 8,
-            iso_packets: 32,
+        if data[0] & FULL_LIMITS_FLAG != 0 {
+            Limits::default()
+        } else {
+            Limits {
+                frame_bytes: 8192,
+                transfer_bytes: 4096,
+                devices: 8,
+                iso_packets: 32,
+            }
         },
     ))
 }

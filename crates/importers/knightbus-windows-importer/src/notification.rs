@@ -6,6 +6,14 @@ pub struct Notification {
     signal: platform::Signal,
     _reservation: knightbus_core::MemoryReservation,
 }
+impl std::task::Wake for Notification {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.notify();
+    }
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.notify();
+    }
+}
 impl Notification {
     pub(crate) fn new(budget: &knightbus_core::Budget) -> Result<Self> {
         let reservation = budget
@@ -73,7 +81,9 @@ mod platform {
     struct Handle(HANDLE);
     // These owned kernel handles support cross-thread signaling/waiting. Drop
     // runs only after their owner is gone; no wait retains a raw handle afterward.
+    // SAFETY: Owned event handles support cross-thread signaling and waiting; their Arc owner outlives users.
     unsafe impl Send for Handle {}
+    // SAFETY: Windows synchronizes event operations; shared access does not mutate Rust-owned storage.
     unsafe impl Sync for Handle {}
     impl Handle {
         fn new(handle: HANDLE) -> Result<Self> {
@@ -86,6 +96,7 @@ mod platform {
     }
     impl Drop for Handle {
         fn drop(&mut self) {
+            // SAFETY: The last owner closes this valid event only after every waiter has released its Arc.
             unsafe {
                 CloseHandle(self.0);
             }
@@ -102,7 +113,9 @@ mod platform {
             // Unnamed, non-inherited, auto-reset event. Signals survive until
             // the single worker consumes them, including signals before wait.
             Ok(Self {
+                // SAFETY: Null attributes/name create an unnamed event, whose checked handle is owned by Handle.
                 wake: Handle::new(unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) })?,
+                // SAFETY: Null attributes/name create an unnamed event, whose checked handle is owned by Handle.
                 native: Handle::new(unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) })?,
             })
         }
@@ -111,6 +124,7 @@ mod platform {
         }
         pub(crate) fn wait(&self) -> Result<()> {
             let handles = [self.wake.0, self.native.0];
+            // SAFETY: Both retained events outlive the wait and the array contains exactly handles.len() valid handles.
             match unsafe {
                 WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
             } {
@@ -120,6 +134,7 @@ mod platform {
         }
         pub fn notify(&self) {
             // Shared ownership keeps this event valid through worker shutdown.
+            // SAFETY: The event is retained for the duration of this thread-safe signal call.
             unsafe {
                 SetEvent(self.wake.0);
             }

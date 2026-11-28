@@ -11,6 +11,14 @@ pub const DEVICE_BUS_SHIFT: u32 = 16;
 pub const VERSION: u16 = 0x0111;
 /// Fixed transfer header size, including command-specific padding.
 pub const TRANSFER_HEADER_LEN: usize = 48;
+/// Native setup request width carried in a SUBMIT header.
+pub const SETUP_BYTES: usize = 8;
+/// Four network-order words: offset, length, actual length and status.
+pub const ISO_PACKET_BYTES: usize = 4 * size_of::<u32>();
+/// Maximum endpoint number in either direction.
+pub const MAX_ENDPOINT: u32 = 15;
+/// Fixed-width exported device path.
+pub const DEVICE_PATH_BYTES: usize = 256;
 
 /// Common management header: version, operation and status.
 pub const MANAGEMENT_HEADER_BYTES: usize = size_of::<u16>() + size_of::<u16>() + size_of::<u32>();
@@ -112,7 +120,7 @@ impl<const N: usize> WireString<N> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     /// Exporter path.
-    pub path: WireString<256>,
+    pub path: WireString<DEVICE_PATH_BYTES>,
     /// Exporter bus ID.
     pub bus_id: WireString<BUS_ID_BYTES>,
     /// USB bus number.
@@ -406,10 +414,37 @@ pub enum Message {
 pub enum Context {
     /// Device-list/import exchange, before transfer mode.
     Management,
+    /// Only device-list/import requests, accepted by an exporter.
+    ManagementRequests,
+    /// Only device-list/import replies, accepted by an importer.
+    ManagementReplies,
     /// Importer-to-exporter submit/unlink stream.
     Requests,
     /// Exporter-to-importer completions; context needed for RET_SUBMIT only.
     Replies(Option<ReplyContext>),
+}
+
+impl Context {
+    pub(crate) fn management(self) -> bool {
+        matches!(
+            self,
+            Self::Management | Self::ManagementRequests | Self::ManagementReplies
+        )
+    }
+}
+
+/// Compare nonzero serials within the forward half of the wrapping sequence space.
+/// Outstanding request limits must stay below half the sequence space.
+pub fn sequence_after(next: u32, previous: u32) -> bool {
+    const HALF_SEQUENCE_SPACE: u32 = 1 << (u32::BITS - 1);
+    next != 0
+        && (previous == 0
+            || (next != previous && next.wrapping_sub(previous) < HALF_SEQUENCE_SPACE))
+}
+
+/// Advance a USB/IP sequence, skipping the reserved zero value.
+pub fn next_sequence(sequence: u32) -> u32 {
+    sequence.wrapping_add(1).max(1)
 }
 
 /// Borrowed encoding input. Native transfers can supply their existing buffers.
@@ -432,6 +467,15 @@ pub enum Frame<'a> {
         /// IN bytes in wire order; empty for OUT completions.
         data: &'a [u8],
         /// Completed ISO packet descriptors.
+        packets: &'a [IsoPacket],
+    },
+    /// An ISO IN completion packed directly from native packet ranges.
+    ReturnIso {
+        /// Completion fields and original request bounds.
+        header: ReturnHeader,
+        /// Native buffer, including unused gaps between packets.
+        data: &'a [u8],
+        /// Completed packet ranges; only actual bytes are encoded.
         packets: &'a [IsoPacket],
     },
 }

@@ -1,6 +1,7 @@
 use crate::*;
 
 // Management opcodes: requests set the high bit; replies clear it.
+const OP_REQUEST_BIT: u16 = 0x8000;
 const OP_REQ_IMPORT: u16 = 0x8003;
 const OP_REP_IMPORT: u16 = 0x0003;
 const OP_REQ_DEVLIST: u16 = 0x8005;
@@ -11,6 +12,35 @@ const USBIP_CMD_SUBMIT: u32 = 1;
 const USBIP_CMD_UNLINK: u32 = 2;
 const USBIP_RET_SUBMIT: u32 = 3;
 const USBIP_RET_UNLINK: u32 = 4;
+
+// USB/IP transfer-header word offsets. Command-specific fields share positions.
+mod transfer_field {
+    pub const SEQUENCE: usize = 4;
+    pub const DEVICE: usize = 8;
+    pub const DIRECTION: usize = 12;
+    pub const ENDPOINT: usize = 16;
+    pub const ARGUMENT: usize = 20; // flags, status or UNLINK target
+    pub const LENGTH: usize = 24;
+    pub const START_FRAME: usize = 28;
+    pub const PACKETS: usize = 32;
+    pub const INTERVAL: usize = 36; // error count in completions
+    pub const SETUP: usize = 40;
+}
+mod device_field {
+    use crate::{BUS_ID_BYTES, DEVICE_PATH_BYTES};
+    pub const BUS: usize = DEVICE_PATH_BYTES + BUS_ID_BYTES;
+    pub const NUMBER: usize = BUS + size_of::<u32>();
+    pub const SPEED: usize = NUMBER + size_of::<u32>();
+    pub const VENDOR: usize = SPEED + size_of::<u32>();
+    pub const PRODUCT: usize = VENDOR + size_of::<u16>();
+    pub const REVISION: usize = PRODUCT + size_of::<u16>();
+    pub const CLASS: usize = REVISION + size_of::<u16>();
+    pub const SUBCLASS: usize = CLASS + 1;
+    pub const PROTOCOL: usize = SUBCLASS + 1;
+    pub const CONFIGURATION: usize = PROTOCOL + 1;
+    pub const CONFIGURATIONS: usize = CONFIGURATION + 1;
+    pub const INTERFACES: usize = CONFIGURATIONS + 1;
+}
 
 fn add(a: usize, b: usize) -> Result<usize, Error> {
     a.checked_add(b).ok_or(Error::Limit("size overflow"))
@@ -80,6 +110,9 @@ pub(crate) fn reserve_capacity<T>(
     admit: &mut dyn FnMut(usize) -> Result<(), Error>,
 ) -> Result<(), Error> {
     if n > v.capacity() {
+        // Geometric growth bounds cumulative admission, including overlapping
+        // old/new allocations, to a linear multiple of the final frame size.
+        let n = n.max(v.capacity().saturating_mul(2));
         let size = std::mem::size_of::<T>();
         admit(n.checked_mul(size).ok_or(Error::Allocation)?)?;
         v.try_reserve_exact(n - v.len())
@@ -128,7 +161,16 @@ pub(crate) fn frame_len(
     cursor: &mut FrameCursor,
 ) -> Result<usize, Error> {
     match context {
-        Context::Management => management_frame_len(b, limits, cursor),
+        Context::Management | Context::ManagementRequests | Context::ManagementReplies => {
+            need(b, MANAGEMENT_HEADER_BYTES, limits)?;
+            let request = u16_at(b, 2) & OP_REQUEST_BIT != 0;
+            if (context == Context::ManagementRequests && !request)
+                || (context == Context::ManagementReplies && request)
+            {
+                return Err(Error::Invalid("management direction"));
+            }
+            management_frame_len(b, limits, cursor)
+        }
         Context::Requests | Context::Replies(_) => transfer_frame_len(b, context, limits),
     }
 }
@@ -211,30 +253,32 @@ fn transfer_frame_len(b: &[u8], context: Context, limits: Limits) -> Result<usiz
     ) {
         return Err(Error::Invalid("transfer command or phase"));
     }
-    let direction = Direction::parse(u32_at(b, 12))?;
-    if u32_at(b, 16) > 15 {
+    let direction = Direction::parse(u32_at(b, transfer_field::DIRECTION))?;
+    if u32_at(b, transfer_field::ENDPOINT) > MAX_ENDPOINT {
         return Err(Error::Invalid("endpoint"));
     }
     if reply {
-        zero(&b[8..20])?;
+        zero(&b[transfer_field::DEVICE..transfer_field::ARGUMENT])?;
     }
     if matches!(command, USBIP_CMD_UNLINK | USBIP_RET_UNLINK) {
-        zero(&b[12..20])?;
-        zero(&b[24..48])?;
-        return Ok(48);
+        zero(&b[transfer_field::DIRECTION..transfer_field::ARGUMENT])?;
+        zero(&b[transfer_field::LENGTH..TRANSFER_HEADER_LEN])?;
+        return Ok(TRANSFER_HEADER_LEN);
     }
-    let length = transfer_length(u32_at(b, 24), limits)?;
-    let count = packet_count(i32_at(b, 32), limits)?;
+    let length = transfer_length(u32_at(b, transfer_field::LENGTH), limits)?;
+    let count = packet_count(i32_at(b, transfer_field::PACKETS), limits)?;
     let payload_len = if reply {
-        zero(&b[40..48])?;
-        let r = context_for(context, u32_at(b, 4), limits)?;
+        zero(&b[transfer_field::SETUP..TRANSFER_HEADER_LEN])?;
+        let r = context_for(context, u32_at(b, transfer_field::SEQUENCE), limits)?;
         if length > r.transfer_buffer_length as usize {
             return Err(Error::Invalid("completion exceeds request"));
         }
         if count != packet_count(r.number_of_packets, limits)? {
             return Err(Error::Invalid("completion ISO count"));
         }
-        if i32_at(b, 36) < 0 || u32_at(b, 36) as usize > count {
+        if i32_at(b, transfer_field::INTERVAL) < 0
+            || u32_at(b, transfer_field::INTERVAL) as usize > count
+        {
             return Err(Error::Invalid("ISO error count"));
         }
         if r.direction == Direction::In {
@@ -247,27 +291,30 @@ fn transfer_frame_len(b: &[u8], context: Context, limits: Limits) -> Result<usiz
     } else {
         0
     };
-    let n = add(add(48, payload_len)?, mul(count, 16)?)?;
+    let n = add(
+        add(TRANSFER_HEADER_LEN, payload_len)?,
+        mul(count, ISO_PACKET_BYTES)?,
+    )?;
     need(b, n, limits)?;
     Ok(n)
 }
 
 fn device(b: &[u8]) -> Result<Device, Error> {
     Ok(Device {
-        path: WireString::parse(&b[..256])?,
-        bus_id: WireString::parse(&b[256..288])?,
-        bus_number: u32_at(b, 288),
-        device_number: u32_at(b, 292),
-        speed: u32_at(b, 296),
-        vendor_id: u16_at(b, 300),
-        product_id: u16_at(b, 302),
-        device_bcd: u16_at(b, 304),
-        class: b[306],
-        subclass: b[307],
-        protocol: b[308],
-        configuration: b[309],
-        configurations: b[310],
-        interfaces: b[311],
+        path: WireString::parse(&b[..DEVICE_PATH_BYTES])?,
+        bus_id: WireString::parse(&b[DEVICE_PATH_BYTES..device_field::BUS])?,
+        bus_number: u32_at(b, device_field::BUS),
+        device_number: u32_at(b, device_field::NUMBER),
+        speed: u32_at(b, device_field::SPEED),
+        vendor_id: u16_at(b, device_field::VENDOR),
+        product_id: u16_at(b, device_field::PRODUCT),
+        device_bcd: u16_at(b, device_field::REVISION),
+        class: b[device_field::CLASS],
+        subclass: b[device_field::SUBCLASS],
+        protocol: b[device_field::PROTOCOL],
+        configuration: b[device_field::CONFIGURATION],
+        configurations: b[device_field::CONFIGURATIONS],
+        interfaces: b[device_field::INTERFACES],
     })
 }
 fn iso(
@@ -278,7 +325,7 @@ fn iso(
 ) -> Result<Vec<IsoPacket>, Error> {
     let mut sum = 0u32;
     // Validate every descriptor before allocating its representation.
-    for p in b.as_chunks::<16>().0 {
+    for p in b.as_chunks::<ISO_PACKET_BYTES>().0 {
         let offset = u32_at(p, 0);
         let length = u32_at(p, 4);
         let actual = u32_at(p, 8);
@@ -292,8 +339,8 @@ fn iso(
     if !b.is_empty() && reply_length.is_some_and(|n| n != sum) {
         return Err(Error::Invalid("ISO actual sum"));
     }
-    let mut packets = reserve(b.len() / 16, admit)?;
-    for p in b.as_chunks::<16>().0 {
+    let mut packets = reserve(b.len() / ISO_PACKET_BYTES, admit)?;
+    for p in b.as_chunks::<ISO_PACKET_BYTES>().0 {
         packets.push(IsoPacket {
             offset: u32_at(p, 0),
             length: u32_at(p, 4),
@@ -325,7 +372,9 @@ pub fn decode(
     let n = frame_len(bytes, context, limits, &mut FrameCursor::default())?;
     let b = &bytes[..n];
     let message = match context {
-        Context::Management => management(b, admit)?,
+        Context::Management | Context::ManagementRequests | Context::ManagementReplies => {
+            management(b, admit)?
+        }
         Context::Requests | Context::Replies(_) => {
             let body = &b[TRANSFER_HEADER_LEN..];
             transfer(
@@ -405,30 +454,30 @@ fn transfer(
     payload: impl FnOnce(&[u8], &mut dyn FnMut(usize) -> Result<(), Error>) -> Result<Vec<u8>, Error>,
     admit: &mut dyn FnMut(usize) -> Result<(), Error>,
 ) -> Result<Message, Error> {
-    let seqnum = u32_at(b, 4);
-    let device_id = u32_at(b, 8);
+    let seqnum = u32_at(b, transfer_field::SEQUENCE);
+    let device_id = u32_at(b, transfer_field::DEVICE);
     let message = match u32_at(b, 0) {
         USBIP_CMD_SUBMIT => {
-            let direction = Direction::parse(u32_at(b, 12))?;
-            let length = u32_at(b, 24);
+            let direction = Direction::parse(u32_at(b, transfer_field::DIRECTION))?;
+            let length = u32_at(b, transfer_field::LENGTH);
             let payload_len = if direction == Direction::Out {
                 length as usize
             } else {
                 0
             };
             let packets = iso(&body[payload_len..], length, None, admit)?;
-            let mut setup = [0; 8];
-            setup.copy_from_slice(&b[40..48]);
+            let mut setup = [0; SETUP_BYTES];
+            setup.copy_from_slice(&b[transfer_field::SETUP..TRANSFER_HEADER_LEN]);
             Message::Submit(Submit {
                 seqnum,
                 device_id,
                 direction,
-                endpoint: u32_at(b, 16),
-                transfer_flags: u32_at(b, 20),
+                endpoint: u32_at(b, transfer_field::ENDPOINT),
+                transfer_flags: u32_at(b, transfer_field::ARGUMENT),
                 transfer_buffer_length: length,
-                start_frame: i32_at(b, 28),
-                number_of_packets: i32_at(b, 32),
-                interval: i32_at(b, 36),
+                start_frame: i32_at(b, transfer_field::START_FRAME),
+                number_of_packets: i32_at(b, transfer_field::PACKETS),
+                interval: i32_at(b, transfer_field::INTERVAL),
                 setup,
                 data: payload(&body[..payload_len], admit)?,
                 iso_packets: packets,
@@ -436,7 +485,7 @@ fn transfer(
         }
         USBIP_RET_SUBMIT => {
             let request = context_for(context, seqnum, limits)?;
-            let actual_length = u32_at(b, 24);
+            let actual_length = u32_at(b, transfer_field::LENGTH);
             let payload_len = if request.direction == Direction::In {
                 actual_length as usize
             } else {
@@ -450,11 +499,11 @@ fn transfer(
             )?;
             Message::ReturnSubmit(ReturnSubmit {
                 request,
-                status: i32_at(b, 20),
+                status: i32_at(b, transfer_field::ARGUMENT),
                 actual_length,
-                start_frame: i32_at(b, 28),
-                number_of_packets: i32_at(b, 32),
-                error_count: u32_at(b, 36),
+                start_frame: i32_at(b, transfer_field::START_FRAME),
+                number_of_packets: i32_at(b, transfer_field::PACKETS),
+                error_count: u32_at(b, transfer_field::INTERVAL),
                 data: payload(&body[..payload_len], admit)?,
                 iso_packets: packets,
             })
@@ -462,11 +511,11 @@ fn transfer(
         USBIP_CMD_UNLINK => Message::Unlink {
             seqnum,
             device_id,
-            target_seqnum: u32_at(b, 20),
+            target_seqnum: u32_at(b, transfer_field::ARGUMENT),
         },
         USBIP_RET_UNLINK => Message::ReturnUnlink {
             seqnum,
-            status: i32_at(b, 20),
+            status: i32_at(b, transfer_field::ARGUMENT),
         },
         _ => unreachable!(),
     };
@@ -488,7 +537,7 @@ pub(crate) fn decode_owned_transfer(
     limits: Limits,
     admit: &mut dyn FnMut(usize) -> Result<(), Error>,
 ) -> Result<Message, Error> {
-    if context == Context::Management {
+    if context.management() {
         return Err(Error::Invalid("transfer phase"));
     }
     let n = match frame_len(header, context, limits, &mut FrameCursor::default()) {
@@ -558,7 +607,7 @@ impl Writer {
         dir: Direction,
         ep: u32,
     ) -> Result<(), Error> {
-        if ep > 15 {
+        if ep > MAX_ENDPOINT {
             return Err(Error::Invalid("endpoint"));
         }
         for n in [code, seq, devid, dir.wire(), ep] {
@@ -662,6 +711,7 @@ impl Writer {
         data: &[u8],
         packets: &[IsoPacket],
         limits: Limits,
+        scatter: bool,
     ) -> Result<(), Error> {
         transfer_length(s.request.transfer_buffer_length, limits)?;
         transfer_length(s.actual_length, limits)?;
@@ -681,16 +731,33 @@ impl Writer {
         self.i32(s.start_frame)?;
         self.i32(s.number_of_packets)?;
         self.u32(s.error_count)?;
-        self.put(&[0; 8])?;
+        self.put(&[0; SETUP_BYTES])?;
         let expected = if s.request.direction == Direction::In {
             s.actual_length as usize
         } else {
             0
         };
-        if data.len() != expected {
-            return Err(Error::Invalid("completion payload length"));
+        if scatter {
+            if s.request.direction != Direction::In
+                || packets.is_empty()
+                || data.len() != s.request.transfer_buffer_length as usize
+            {
+                return Err(Error::Invalid("native ISO payload"));
+            }
+            for packet in packets {
+                let start = packet.offset as usize;
+                let end = add(start, packet.actual_length as usize)?;
+                self.put(
+                    data.get(start..end)
+                        .ok_or(Error::Invalid("ISO payload range"))?,
+                )?;
+            }
+        } else {
+            if data.len() != expected {
+                return Err(Error::Invalid("completion payload length"));
+            }
+            self.put(data)?;
         }
-        self.put(data)?;
         self.iso(
             packets,
             s.number_of_packets,
@@ -739,7 +806,7 @@ impl Writer {
             }
             Message::Submit(s) => self.submit(&s.into(), &s.data, &s.iso_packets, limits)?,
             Message::ReturnSubmit(s) => {
-                self.return_submit(&s.into(), &s.data, &s.iso_packets, limits)?
+                self.return_submit(&s.into(), &s.data, &s.iso_packets, limits, false)?
             }
             Message::Unlink {
                 seqnum,
@@ -748,12 +815,12 @@ impl Writer {
             } => {
                 self.basic(USBIP_CMD_UNLINK, *seqnum, *device_id, Direction::Out, 0)?;
                 self.u32(*target_seqnum)?;
-                self.put(&[0; 24])?;
+                self.put(&[0; TRANSFER_HEADER_LEN - transfer_field::LENGTH])?;
             }
             Message::ReturnUnlink { seqnum, status } => {
                 self.basic(USBIP_RET_UNLINK, *seqnum, 0, Direction::Out, 0)?;
                 self.i32(*status)?;
-                self.put(&[0; 24])?;
+                self.put(&[0; TRANSFER_HEADER_LEN - transfer_field::LENGTH])?;
             }
         }
         Ok(())
@@ -774,7 +841,12 @@ pub fn encode<'a>(
             header,
             data,
             packets,
-        } => writer.return_submit(&header, data, packets, limits),
+        } => writer.return_submit(&header, data, packets, limits, false),
+        Frame::ReturnIso {
+            header,
+            data,
+            packets,
+        } => writer.return_submit(&header, data, packets, limits, true),
         Frame::Submit {
             header,
             data,

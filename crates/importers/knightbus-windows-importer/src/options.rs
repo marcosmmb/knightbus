@@ -154,8 +154,10 @@ mod tests {
     }
     #[test]
     fn stop_file_is_absolute_initially_absent_and_observed_after_creation() {
-        let directory =
-            std::env::temp_dir().join(format!("knightbus-options-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!(
+            "knightbus-options-{}",
+            knightbus_transport::security::epoch().unwrap()
+        ));
         std::fs::create_dir(&directory).unwrap();
         let marker = directory.join("stop");
         let a = args(&format!("until-stop={}", marker.display()));

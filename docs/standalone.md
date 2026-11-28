@@ -183,7 +183,7 @@ knightbus manage EXPORTER_ENDPOINT diagnostics DIAGNOSTICS_FILE
 ```
 
 The output must not exist. It includes OS/architecture, device/session identifiers
-and sanitized error categories, but no configuration files, certificates, keys,
+peer fingerprints and sanitized error categories, but no configuration files, certificates, keys,
 tickets, raw USB payloads or serial-string descriptors. Store it privately; it can
 still identify a session. Collection is paced to respect the local request limit.
 The report records `complete=false` and the command exits with an error if any

@@ -44,3 +44,51 @@ fn command_parser_keeps_generations_and_epoch_tokens_exact() {
     let bad = ["share", "1", "1", "01"].map(str::to_owned);
     assert_eq!(knightbus_sdk::cli::command(&bad), Err(Error::Invalid));
 }
+
+#[cfg(unix)]
+#[test]
+fn configuration_reads_reject_writable_files_symlinks_and_special_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!(
+        "kb-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("config");
+    let text = format!(
+        "role=exporter\nstate={}\nusb=127.0.0.1:3240\ncontrol=127.0.0.1:3241\nregistry=18\ncapture=true\n",
+        root.display()
+    );
+    std::fs::write(&path, text).unwrap();
+    for mode in [0o600, 0o644] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(Configuration::read(&path).is_ok());
+    }
+    for mode in [0o620, 0o602] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(matches!(Configuration::read(&path), Err(Error::Denied)));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = root.join("link");
+    symlink(&path, &link).unwrap();
+    assert!(Configuration::read(&link).is_err());
+    assert!(matches!(Configuration::read(&root), Err(Error::Denied)));
+    let fifo = root.join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(Configuration::read(&fifo), Err(Error::Denied)));
+    assert!(matches!(
+        Configuration::read(&root.join("absent")),
+        Err(Error::NotFound)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}

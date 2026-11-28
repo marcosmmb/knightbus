@@ -125,6 +125,7 @@ pub(crate) struct Framed {
     used: usize,
     expected: usize,
     started: Option<Instant>,
+    interest: mio::Interest,
 }
 impl Framed {
     pub fn new(mut stream: Stream) -> Result<Self> {
@@ -140,6 +141,7 @@ impl Framed {
             used: 0,
             expected: LENGTH_PREFIX_BYTES,
             started: None,
+            interest: mio::Interest::READABLE,
         })
     }
     pub fn into_stream(mut self) -> Result<Stream> {
@@ -158,37 +160,40 @@ impl Framed {
         } else {
             mio::Interest::READABLE
         };
-        self.poll
-            .registry()
-            .reregister(&mut self.stream.socket, SOCKET, interest)
-            .map_err(|_| Error::Unavailable)?;
+        if self.interest != interest {
+            self.poll
+                .registry()
+                .reregister(&mut self.stream.socket, SOCKET, interest)
+                .map_err(|_| Error::Unavailable)?;
+            self.interest = interest;
+        }
         self.poll
             .poll(&mut self.events, Some(duration))
             .map_err(|_| Error::Unavailable)
     }
     pub fn send(&mut self, payload: &[u8]) -> Result<()> {
-        self.send_until(
-            payload,
-            &Operation::new(Instant::now() + TIMEOUT, &|| false),
-        )
+        self.send_until(payload, &Operation::until(Instant::now() + TIMEOUT))
     }
     pub fn send_until(&mut self, payload: &[u8], operation: &Operation<'_>) -> Result<()> {
         if payload.is_empty() || payload.len() > MAX_FRAME {
             return Err(Error::Invalid);
         }
-        let mut output = [0; MAX_FRAME + LENGTH_PREFIX_BYTES];
-        output[..LENGTH_PREFIX_BYTES].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        output[LENGTH_PREFIX_BYTES..LENGTH_PREFIX_BYTES + payload.len()].copy_from_slice(payload);
+        let prefix = (payload.len() as u32).to_be_bytes();
         let mut offset = 0;
         loop {
             operation.check()?;
             if offset < LENGTH_PREFIX_BYTES + payload.len() {
-                match self
-                    .stream
-                    .write(&output[offset..LENGTH_PREFIX_BYTES + payload.len()])
-                {
+                match self.stream.write(if offset < LENGTH_PREFIX_BYTES {
+                    &prefix[offset..]
+                } else {
+                    &payload[offset - LENGTH_PREFIX_BYTES..]
+                }) {
                     Ok(0) => return Err(Error::Unavailable),
-                    Ok(n) => offset += n,
+                    Ok(n) => {
+                        offset += n;
+                        self.stream.pump().map_err(|_| Error::Unavailable)?;
+                        continue;
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(_) => return Err(Error::Unavailable),
                 }
@@ -204,7 +209,7 @@ impl Framed {
     pub fn receive(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
         self.receive_until(
             timeout,
-            &Operation::new(Instant::now() + timeout + TIMEOUT, &|| false),
+            &Operation::until(Instant::now() + timeout + TIMEOUT),
         )
     }
     pub fn receive_until(

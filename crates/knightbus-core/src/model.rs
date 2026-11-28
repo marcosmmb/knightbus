@@ -197,7 +197,9 @@ impl Device {
             let mut interfaces = std::collections::BTreeSet::new();
             let mut active_endpoints = std::collections::BTreeSet::new();
             for i in &c.interfaces {
-                if !interfaces.insert((i.number, i.alternate)) || i.endpoints.len() > 30 {
+                if !interfaces.insert((i.number, i.alternate))
+                    || i.endpoints.len() > knightbus_usb::MAX_ENDPOINTS
+                {
                     return Err(Error::Invalid);
                 }
                 let mut endpoints = std::collections::BTreeSet::new();

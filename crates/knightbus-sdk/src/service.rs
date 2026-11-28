@@ -19,6 +19,7 @@ const BROWSE_DURATION: Duration = Duration::from_secs(2);
 
 const HEX_DIGITS_PER_BYTE: usize = 2;
 
+#[derive(Clone)]
 struct Selection {
     runtime: Runtime,
     config: Configuration,
@@ -37,6 +38,7 @@ pub struct Service {
     driver: Option<host::DriverStatus>,
     epoch: u64,
     selected: Mutex<Option<Selection>>,
+    selection_changes: Mutex<()>,
     stop: Cancellation,
     #[cfg(feature = "mdns")]
     presence: Mutex<Option<Presence>>,
@@ -56,6 +58,7 @@ impl Service {
             driver: driver_status(),
             epoch: security::epoch()?,
             selected: Mutex::new(None),
+            selection_changes: Mutex::new(()),
             stop: Cancellation::default(),
             #[cfg(feature = "mdns")]
             presence: Mutex::new(None),
@@ -91,6 +94,9 @@ impl Service {
         if self.stop.is_cancelled() {
             return Err(Error::State);
         }
+        if matches!(command, Command::Version) {
+            return Ok(Reply::Version(VERSION.into()));
+        }
         if matches!(command, Command::Info) {
             return Ok(Reply::Info {
                 version: CONTROL_VERSION,
@@ -102,21 +108,49 @@ impl Service {
             self.shutdown();
             return Ok(Reply::Done);
         }
-        let mut selected = self.selected.lock().map_err(|_| Error::Internal)?;
-        // Account for time waiting behind another administrator before any mutation.
+        if let Command::Host(request) = command {
+            // Serialize replacements, but keep status and management responsive
+            // while a runtime starts or waits for native retirement.
+            let changes_selection = matches!(
+                request,
+                host::Request::Export { .. }
+                    | host::Request::Import { .. }
+                    | host::Request::Clear
+                    | host::Request::Revoke { .. }
+            );
+            let _change = changes_selection
+                .then(|| self.selection_changes.lock())
+                .transpose()
+                .map_err(|_| Error::Internal)?;
+            if self.clock.elapsed().as_millis() as u64 >= deadline {
+                return Err(Error::Deadline);
+            }
+            let mut selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
+            let result = self.setup(request, &mut selected);
+            if changes_selection && result.is_ok() {
+                *self.selected.lock().map_err(|_| Error::Internal)? = selected;
+            }
+            return result;
+        }
+        // Admission and permission changes must finish before a selection can
+        // be cleared or a peer revoked. Keep read-only queries independent.
+        let _change = matches!(command, Command::Authorize { .. } | Command::Attach(_))
+            .then(|| self.selection_changes.lock())
+            .transpose()
+            .map_err(|_| Error::Internal)?;
         if self.clock.elapsed().as_millis() as u64 >= deadline {
             return Err(Error::Deadline);
-        }
-        if let Command::Host(request) = command {
-            return self.setup(request, &mut selected);
         }
         if let Command::Authorize {
             peer, allow: true, ..
         } = &command
-            && !Store::open(&self.state)?.peers()?.contains(*peer)
+            && !Store::open_enrollment(&self.state)?
+                .peers()?
+                .contains(*peer)
         {
             return Err(Error::Denied);
         }
+        let selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
         let Some(selection) = selected.as_ref() else {
             return match command {
                 Command::List => Ok(Reply::Devices(vec![])),
@@ -130,43 +164,60 @@ impl Service {
         endpoint.execute(caller, command, native_deadline)
     }
     fn setup(&self, request: host::Request, selected: &mut Option<Selection>) -> Result<Reply> {
-        let store = Store::open(&self.state)?;
+        let store = Store::open_enrollment(&self.state)?;
         match request {
             host::Request::Status => {
                 self.refresh_presence()?;
-                let identity = store.identity()?;
-                let (role, selection) = selected.as_ref().map_or(("idle", String::new()), |s| {
-                    let role = if matches!(s.config.role, Role::Exporter { .. }) {
-                        "exporter"
-                    } else {
-                        "importer"
-                    };
-                    (
-                        role,
-                        format!(
-                            "{:?}; USB {}; control {}; host {}",
-                            s.config.role,
-                            s.config.usb,
-                            s.config.control,
-                            if s.runtime.stopped() {
-                                "stopped"
-                            } else {
-                                "running"
-                            }
-                        ),
-                    )
-                });
+                let certificate = store.certificate()?;
+                let (role, selection) =
+                    selected
+                        .as_ref()
+                        .map_or((host::Role::Idle, String::new()), |s| {
+                            let (role, device) = match &s.config.role {
+                                Role::Exporter { registry, .. } => {
+                                    (host::Role::Exporter, format!("USB device {registry}"))
+                                }
+                                Role::Importer { peer } => (
+                                    host::Role::Importer,
+                                    format!("Computer {}", security::display_fingerprint(*peer)),
+                                ),
+                            };
+                            (
+                                role,
+                                format!(
+                                    "{device}; USB {}; control {}; host {}",
+                                    s.config.usb,
+                                    s.config.control,
+                                    if s.runtime.stopped() {
+                                        "stopped"
+                                    } else {
+                                        "running"
+                                    }
+                                ),
+                            )
+                        });
                 Ok(Reply::Host(host::Reply::Status(host::Status {
-                    fingerprint: security::display_fingerprint(identity.peer()), certificate: hex(identity.certificate()),
-                    peers: store.peers()?.identities().map(security::display_fingerprint).collect(),
-                    exporter: cfg!(target_os = "macos"), importer: cfg!(windows), discovery: cfg!(feature = "mdns"), pin_pairing: true, process_id: std::process::id(), capture_ready: capture_ready(), storage_consent_ready: capture_ready() && self.app_context, driver: self.driver, role: role.into(), selection,
-                    guidance: if cfg!(target_os = "macos") {
-                        if capture_ready() { "Administrator capture is available. Only an authorized device attachment takes control from OS drivers; replug or release requires a fresh selection." } else { "Approve administrator setup when sharing a device to enable USB capture. Pairing and inspection do not need capture access." }
-                    } else if cfg!(windows) {
-                        match self.driver { Some(host::DriverStatus::Missing) => "The KnightBus USB driver is missing. Install a Windows-trusted driver package, then restart the service.", Some(host::DriverStatus::Staged) => "A compatible driver package is staged. Driver ABI, load policy and controller access are checked at attachment.", _ => "The Windows driver store could not be checked. Repair the installed service and retry." }
-                    } else { "No native exporter or importer is available in this build." }.into(),
+                    fingerprint: security::display_fingerprint(security::fingerprint(&certificate)),
+                    certificate: hex(&certificate),
+                    peers: store
+                        .peers()?
+                        .identities()
+                        .map(security::display_fingerprint)
+                        .collect(),
+                    exporter: cfg!(target_os = "macos"),
+                    importer: cfg!(windows),
+                    discovery: cfg!(feature = "mdns"),
+                    pin_pairing: true,
+                    process_id: std::process::id(),
+                    capture_ready: capture_ready(),
+                    storage_consent_ready: capture_ready() && self.app_context,
+                    driver: self.driver,
+                    role,
+                    selection,
+                    guidance: prerequisites(self.driver).into(),
                 })))
             }
+
             host::Request::Physical => {
                 let devices = crate::physical::shareable()?;
                 if devices.len() > host::MAX_PHYSICAL_DEVICES {
@@ -202,26 +253,9 @@ impl Service {
                 let peer = security::parse_fingerprint(&fingerprint)?;
                 self.pairing.lock().map_err(|_| Error::Internal)?.take();
                 store.revoke(peer)?;
-                // Remove live grants immediately as well as transport trust on its next tick.
-                if let Some(s) = selected.as_ref()
-                    && matches!(s.config.role, Role::Exporter { .. })
-                {
-                    let mut target = s.runtime.endpoint();
-                    if let Reply::Devices(devices) =
-                        target.execute(crate::runtime::ADMIN, Command::List, u64::MAX)?
-                    {
-                        for d in devices {
-                            target.execute(
-                                crate::runtime::ADMIN,
-                                Command::Authorize {
-                                    device: d.key,
-                                    peer,
-                                    allow: false,
-                                },
-                                u64::MAX,
-                            )?;
-                        }
-                    }
+                // Push revocation to all live sessions without waiting for disk polling.
+                if let Some(selection) = selected.as_ref() {
+                    selection.runtime.revoke(peer)?;
                 }
                 Ok(Reply::Done)
             }
@@ -387,7 +421,8 @@ impl Service {
             host::Request::Discover => {
                 #[cfg(feature = "mdns")]
                 {
-                    let own = security::display_fingerprint(store.identity()?.peer());
+                    let own =
+                        security::display_fingerprint(security::fingerprint(&store.certificate()?));
                     let computers = crate::discovery::computers(BROWSE_DURATION)?
                         .into_iter()
                         .filter(|c| c.fingerprint != own)
@@ -492,7 +527,11 @@ impl Service {
                     && let Some(selection) = selected.as_ref()
                 {
                     while let Some(audit) = selection.runtime.audit() {
-                        eprintln!("event=audit kind={:?} error={:?}", audit.kind, audit.error);
+                        knightbus_core::diagnostics::info!(
+                            "event=audit kind={:?} error={:?}",
+                            audit.kind,
+                            audit.error
+                        );
                     }
                 }
                 workers.retain(|w: &std::thread::ScopedJoinHandle<'_, ()>| !w.is_finished());
@@ -585,3 +624,30 @@ fn driver_status() -> Option<host::DriverStatus> {
         None
     }
 }
+
+fn prerequisites(driver: Option<host::DriverStatus>) -> &'static str {
+    if cfg!(target_os = "macos") {
+        if capture_ready() {
+            "Administrator capture is available. Only an authorized device attachment takes control from OS drivers; replug or release requires a fresh selection."
+        } else {
+            "Approve administrator setup when sharing a device to enable USB capture. Pairing and inspection do not need capture access."
+        }
+    } else if cfg!(windows) {
+        match driver {
+            Some(host::DriverStatus::Missing) => {
+                "The KnightBus USB driver is missing. Install a Windows-trusted driver package, then restart the service."
+            }
+            Some(host::DriverStatus::Staged) => {
+                "A compatible driver package is staged. Driver ABI, load policy and controller access are checked at attachment."
+            }
+            _ => {
+                "The Windows driver store could not be checked. Repair the installed service and retry."
+            }
+        }
+    } else {
+        "No native exporter or importer is available in this build."
+    }
+}
+
+#[cfg(test)]
+mod tests;

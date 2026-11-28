@@ -12,6 +12,7 @@ const POLL_CAPACITY: usize = 2;
 pub struct Operation<'a> {
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
+    poll_cancellation: bool,
 }
 impl<'a> Operation<'a> {
     /// Bound all connection and bootstrap stages with the same clock and signal.
@@ -19,6 +20,15 @@ impl<'a> Operation<'a> {
         Self {
             deadline,
             cancelled,
+            poll_cancellation: true,
+        }
+    }
+    /// A deadline-only operation can wait for socket readiness without polling.
+    pub fn until(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            cancelled: &|| false,
+            poll_cancellation: false,
         }
     }
     /// Fail before starting more work, including native publication.
@@ -34,10 +44,12 @@ impl<'a> Operation<'a> {
     /// Cap socket waits at 10 ms so cancellation is checked promptly.
     pub(crate) fn wait(&self) -> Result<Duration> {
         self.check()?;
-        Ok(self
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .min(CANCELLATION_POLL_INTERVAL))
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        Ok(if self.poll_cancellation {
+            remaining.min(CANCELLATION_POLL_INTERVAL)
+        } else {
+            remaining
+        })
     }
     /// Connect without blocking the worker for the OS's TCP timeout.
     pub fn connect(&self, address: SocketAddr) -> Result<TcpStream> {

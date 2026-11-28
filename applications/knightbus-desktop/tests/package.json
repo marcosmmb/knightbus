@@ -3,10 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test connection.test.js && playwright test"
+    "test": "npm run format:check && node --test connection.test.js && playwright test",
+    "format": "prettier --write ../frontend/*.js",
+    "format:check": "prettier --check ../frontend/*.js"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.11.1",
     "@playwright/test": "1.58.2",
-    "@axe-core/playwright": "4.11.1"
+    "prettier": "3.6.2"
   }
 }

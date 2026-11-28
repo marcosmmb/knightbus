@@ -6,6 +6,9 @@ use rustls::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+#[cfg_attr(windows, allow(unsafe_code))]
+mod keystore;
+
 /// Maximum certificate or private-key encoding accepted from storage.
 pub const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 /// Maximum explicitly paired peers per host.
@@ -14,7 +17,10 @@ const FINGERPRINT_BYTES: usize = ring::digest::SHA256_OUTPUT_LEN;
 const HEX_DIGITS_PER_BYTE: usize = 2;
 const FINGERPRINT_HEX_LEN: usize = FINGERPRINT_BYTES * HEX_DIGITS_PER_BYTE;
 const CERTIFICATE_LENGTH_BYTES: usize = size_of::<u32>();
-const IDENTITY_RECORDS: usize = 2; // Private identity and public certificate.
+const IDENTITY_RECORDS: usize = 3; // Plain/protected identity and public certificate.
+const PROTECTED_IDENTITY: &str = "identity-protected.bin";
+const KEYSTORE_OVERHEAD_BYTES: usize = 4096;
+const MAX_PROTECTED_IDENTITY_BYTES: usize = MAX_IDENTITY_BYTES + KEYSTORE_OVERHEAD_BYTES;
 const MAX_IDENTITY_BYTES: usize = CERTIFICATE_LENGTH_BYTES + MAX_CREDENTIAL_BYTES * 2;
 const SERVER_NAME: &str = "knightbus.local";
 
@@ -122,7 +128,7 @@ pub fn epoch() -> Result<u64> {
 }
 
 /// Bounded, default-deny trust store. Enrollment never changes device permissions.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Peers(BTreeMap<PeerId, CertificateDer<'static>>);
 impl Peers {
     /// Enroll a certificate only after confirming its fingerprint out of band.
@@ -174,6 +180,17 @@ impl Peers {
         identity: &Identity,
         channel: Channel,
     ) -> Result<rustls::Connection> {
+        Ok(
+            rustls::ServerConnection::new(self.server_config(identity, channel)?)
+                .map_err(|_| Error::Invalid)?
+                .into(),
+        )
+    }
+    pub(crate) fn server_config(
+        &self,
+        identity: &Identity,
+        channel: Channel,
+    ) -> Result<Arc<ServerConfig>> {
         let mut roots = RootCertStore::empty();
         for certificate in self.0.values() {
             roots.add(certificate.clone()).map_err(|_| Error::Invalid)?;
@@ -194,9 +211,7 @@ impl Peers {
         config.max_early_data_size = 0;
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        Ok(rustls::ServerConnection::new(Arc::new(config))
-            .map_err(|_| Error::Invalid)?
-            .into())
+        Ok(Arc::new(config))
     }
     pub(crate) fn verify(
         &self,
@@ -249,10 +264,82 @@ impl Store {
         store.identity()?;
         Ok(store)
     }
+    /// Open protected enrollment storage without rebuilding the cached local identity.
+    pub fn open_enrollment(path: &std::path::Path) -> Result<Self> {
+        Ok(Self {
+            directory: knightbus_ipc::private::Directory::open(path)?,
+        })
+    }
+    /// Read the protected public identity without parsing the private key.
+    pub fn certificate(&self) -> Result<Vec<u8>> {
+        self.directory.read("certificate.der", MAX_CREDENTIAL_BYTES)
+    }
     /// Load the local identity. Never include returned key bytes in logs.
     pub fn identity(&self) -> Result<Identity> {
-        let bytes =
-            zeroize::Zeroizing::new(self.directory.read(Self::IDENTITY, MAX_IDENTITY_BYTES)?);
+        self.identity_with(keystore::open)
+    }
+    fn identity_with(
+        &self,
+        open: impl FnOnce(&[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<Identity> {
+        let bytes = match self
+            .directory
+            .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+        {
+            Ok(sealed) => open(&sealed)?,
+            Err(Error::NotFound) => {
+                zeroize::Zeroizing::new(self.directory.read(Self::IDENTITY, MAX_IDENTITY_BYTES)?)
+            }
+            Err(error) => return Err(error),
+        };
+        let identity = Self::decode_identity(&bytes)?;
+        if identity.certificate() != self.certificate()? {
+            return Err(Error::Denied);
+        }
+        Ok(identity)
+    }
+    /// Export a private installation snapshot in the calling account's context.
+    /// Resolve account-bound protection before elevation; the destination holds
+    /// plaintext credentials with owner-only filesystem permissions. The caller
+    /// must use a fresh private directory and remove it after the installer exits.
+    /// The source identity and its Keychain/DPAPI protection are never changed.
+    pub fn snapshot_for_install(&self, target: &std::path::Path, expected: PeerId) -> Result<()> {
+        self.snapshot_with(target, expected, keystore::open)
+    }
+    fn snapshot_with(
+        &self,
+        target: &std::path::Path,
+        expected: PeerId,
+        open: impl FnOnce(&[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
+        let identity = self.identity_with(open)?;
+        if identity.peer() != expected {
+            return Err(Error::Denied);
+        }
+        let peers = self.peers()?;
+        let directory = knightbus_ipc::private::Directory::open(target)?;
+        if !directory.names(0)?.is_empty() {
+            return Err(Error::State);
+        }
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        bytes.extend_from_slice(&(identity.certificate().len() as u32).to_be_bytes());
+        bytes.extend_from_slice(identity.certificate());
+        bytes.extend_from_slice(identity.private_key());
+        directory.create(Self::IDENTITY, &bytes)?;
+        directory.create("certificate.der", identity.certificate())?;
+        for (peer, certificate) in &peers.0 {
+            directory.create(
+                &format!("peer-{}", display_fingerprint(*peer)),
+                certificate.as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+    fn decode_identity(bytes: &[u8]) -> Result<Identity> {
+        if bytes.len() > MAX_IDENTITY_BYTES {
+            return Err(Error::Invalid);
+        }
         let length = u32::from_be_bytes(
             bytes
                 .get(..CERTIFICATE_LENGTH_BYTES)
@@ -267,6 +354,73 @@ impl Store {
             bytes[CERTIFICATE_LENGTH_BYTES..CERTIFICATE_LENGTH_BYTES + length].to_vec(),
             bytes[CERTIFICATE_LENGTH_BYTES + length..].to_vec(),
         )
+    }
+    /// Move an existing identity into this account's Keychain (macOS) or DPAPI
+    /// protection (Windows), retaining its certificate, fingerprint and pairings.
+    /// Publish and verify protected storage before removing plaintext. A failed
+    /// publication leaves the original usable; a published envelope never falls
+    /// back to plaintext when decryption fails. Rerunning finishes interrupted cleanup.
+    pub fn protect_identity(&self) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
+        self.protect_with(keystore::seal, keystore::open, keystore::discard)
+    }
+    fn protect_with(
+        &self,
+        seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+        open: impl FnOnce(&[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+        discard: impl FnOnce(&[u8]),
+    ) -> Result<()> {
+        match self
+            .directory
+            .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+        {
+            Ok(sealed) => {
+                let identity = Self::decode_identity(&open(&sealed)?)?;
+                if identity.certificate() != self.certificate()? {
+                    return Err(Error::Denied);
+                }
+            }
+            Err(Error::NotFound) => {
+                let plain = zeroize::Zeroizing::new(
+                    self.directory.read(Self::IDENTITY, MAX_IDENTITY_BYTES)?,
+                );
+                let original = Self::decode_identity(&plain)?;
+                if original.certificate() != self.certificate()? {
+                    return Err(Error::Denied);
+                }
+                let sealed = seal(&plain)?;
+                let result = (|| {
+                    if sealed.len() > MAX_PROTECTED_IDENTITY_BYTES {
+                        return Err(Error::Exhausted);
+                    }
+                    let restored = Self::decode_identity(&open(&sealed)?)?;
+                    if restored.peer() != original.peer() {
+                        return Err(Error::Denied);
+                    }
+                    self.directory.create(PROTECTED_IDENTITY, &sealed)
+                })();
+                if result.is_err()
+                    && self
+                        .directory
+                        .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+                        .as_deref()
+                        != Ok(sealed.as_slice())
+                {
+                    discard(&sealed);
+                }
+                result?;
+            }
+            Err(error) => return Err(error),
+        }
+        match self
+            .directory
+            .read(Self::IDENTITY, MAX_IDENTITY_BYTES)
+            .map(zeroize::Zeroizing::new)
+        {
+            Ok(_) => self.directory.remove(Self::IDENTITY),
+            Err(Error::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
     /// Load only bounded, fingerprint-checked enrollment records.
     pub fn peers(&self) -> Result<Peers> {
@@ -284,7 +438,11 @@ impl Store {
                     Err(error) => return Err(error),
                 };
                 peers.pair(certificate, peer)?;
-            } else if name != Self::IDENTITY && name != "certificate.der" {
+            } else if name != Self::IDENTITY
+                && name != PROTECTED_IDENTITY
+                && name != "certificate.der"
+                && !name.starts_with('.')
+            {
                 return Err(Error::Invalid);
             }
         }
@@ -292,6 +450,7 @@ impl Store {
     }
     /// Persist explicit enrollment; repeated confirmation of the same identity is idempotent.
     pub fn pair(&self, certificate: Vec<u8>, confirmed: PeerId) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
         let mut peers = self.peers()?;
         let exists = peers.contains(confirmed);
         peers.pair(certificate.clone(), confirmed)?;
@@ -305,6 +464,7 @@ impl Store {
     }
     /// Remove persistent trust. A running Host must also revoke its live peer.
     pub fn revoke(&self, peer: PeerId) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
         if self.peers()?.contains(peer) {
             self.directory
                 .remove(&format!("peer-{}", display_fingerprint(peer)))?;
@@ -338,10 +498,12 @@ pub fn parse_fingerprint(text: &str) -> Result<PeerId> {
 }
 /// Shared identity commands for thin OS runners. Returns None for other commands.
 pub fn command(args: &[String]) -> Option<std::result::Result<(), Box<dyn std::error::Error>>> {
-    if !args
-        .first()
-        .is_some_and(|s| matches!(s.as_str(), "identity" | "pair" | "unpair" | "fingerprint"))
-    {
+    if !args.first().is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "identity" | "pair" | "unpair" | "fingerprint" | "protect-identity"
+        )
+    }) {
         return None;
     }
     Some(identity_command(args))
@@ -358,6 +520,9 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
             let identity = Store::open(Path::new(path))?.identity()?;
             println!("{}", display_fingerprint(identity.peer()));
         }
+        [cmd, path] if cmd == "protect-identity" => {
+            Store::open(Path::new(path))?.protect_identity()?;
+        }
         [cmd, path, certificate, confirmed] if cmd == "pair" => {
             let mut bytes = Vec::new();
             std::fs::File::open(certificate)?
@@ -368,7 +533,7 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
         [cmd, path, peer] if cmd == "unpair" => {
             Store::open(Path::new(path))?.revoke(parse_fingerprint(peer)?)?;
         }
-        _ => return Err("usage: identity STATE_DIR | fingerprint STATE_DIR | pair STATE_DIR CERTIFICATE.der CONFIRMED_FINGERPRINT | unpair STATE_DIR FINGERPRINT".into()),
+        _ => return Err("usage: identity STATE_DIR | fingerprint STATE_DIR | protect-identity STATE_DIR | pair STATE_DIR CERTIFICATE.der CONFIRMED_FINGERPRINT | unpair STATE_DIR FINGERPRINT".into()),
     }
     Ok(())
 }
@@ -376,6 +541,127 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    #[test]
+    fn concurrent_enrollment_cannot_exceed_the_peer_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "kb-enrollment-{}-{}",
+            std::process::id(),
+            epoch().unwrap()
+        ));
+        Store::initialize(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        for _ in 0..MAX_PEERS - 1 {
+            let peer = Identity::generate().unwrap();
+            store
+                .pair(peer.certificate().to_vec(), peer.peer())
+                .unwrap();
+        }
+        const CONTENDERS: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(CONTENDERS));
+        let workers: Vec<_> = (0..CONTENDERS)
+            .map(|_| {
+                let path = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&path).unwrap();
+                    let peer = Identity::generate().unwrap();
+                    barrier.wait();
+                    (
+                        peer.peer(),
+                        store.pair(peer.certificate().to_vec(), peer.peer()),
+                    )
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(
+            outcomes.iter().filter(|(_, result)| result.is_ok()).count(),
+            1
+        );
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, result)| matches!(result, Ok(()) | Err(Error::Exhausted)))
+        );
+        assert_eq!(store.peers().unwrap().identities().count(), MAX_PEERS);
+        let winner = outcomes
+            .into_iter()
+            .find(|(_, result)| result.is_ok())
+            .unwrap()
+            .0;
+        store.revoke(winner).unwrap();
+        assert_eq!(store.peers().unwrap().identities().count(), MAX_PEERS - 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protected_install_snapshot_resolves_in_source_account_and_preserves_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "kb-protected-install-{}-{}",
+            std::process::id(),
+            epoch().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let expected = Store::initialize(&source).unwrap();
+        let store = Store::open(&source).unwrap();
+        let peer = Identity::generate().unwrap();
+        store
+            .pair(peer.certificate().to_vec(), peer.peer())
+            .unwrap();
+        let plain = zeroize::Zeroizing::new(
+            store
+                .directory
+                .read(Store::IDENTITY, MAX_IDENTITY_BYTES)
+                .unwrap(),
+        );
+        let reference = b"account-bound-reference";
+        store
+            .protect_with(
+                |_| Ok(reference.to_vec()),
+                |_| Ok(plain.clone()),
+                |_| panic!("published reference must survive"),
+            )
+            .unwrap();
+        assert!(!source.join(Store::IDENTITY).exists());
+        let target = root.join("snapshot");
+        store
+            .snapshot_with(&target, expected, |sealed| {
+                assert_eq!(sealed, reference);
+                Ok(plain.clone())
+            })
+            .unwrap();
+        let copied = Store::open(&target).unwrap();
+        assert_eq!(copied.identity().unwrap().peer(), expected);
+        assert!(copied.peers().unwrap().contains(peer.peer()));
+        assert_eq!(
+            copied
+                .directory
+                .read(Store::IDENTITY, MAX_IDENTITY_BYTES)
+                .unwrap(),
+            *plain
+        );
+        assert!(!target.join(PROTECTED_IDENTITY).exists());
+        assert_eq!(
+            store
+                .directory
+                .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+                .unwrap(),
+            reference
+        );
+        let denied = root.join("denied");
+        assert_eq!(
+            store.snapshot_with(&denied, expected, |_| Err(Error::Denied)),
+            Err(Error::Denied)
+        );
+        assert!(!denied.exists());
+        assert_eq!(
+            store.snapshot_with(&denied, peer.peer(), |_| Ok(plain.clone())),
+            Err(Error::Denied)
+        );
+        assert!(!denied.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn unpair_during_enumeration_skips_only_the_removed_record() {
         let root = std::env::temp_dir().join(format!(

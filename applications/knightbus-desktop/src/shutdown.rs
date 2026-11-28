@@ -94,7 +94,7 @@ finally {{ $process.Dispose() }}
 "#,
         timeout_ms = timeout.as_millis()
     );
-    let result = Process::new("powershell.exe")
+    let result = Process::new(crate::companion::powershell()?)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -114,7 +114,7 @@ mod tests {
     const SHORT_WAIT: Duration = Duration::from_millis(100);
     const CHILD_SLEEP_SECONDS: u64 = 60;
     fn child(script: &str) -> std::process::Child {
-        Process::new("powershell.exe")
+        Process::new(crate::companion::powershell().unwrap())
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()

@@ -8,6 +8,7 @@ use std::{
 };
 const MAX_BROWSE_DURATION: Duration = Duration::from_secs(10);
 const MAX_HINTS: usize = 64;
+const MAX_ADDRESSES_PER_INSTANCE: usize = 2;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVICE: &str = "_knightbus._tcp.local.";
 // Computer presence is distinct from an active USB exporter listener.
@@ -19,7 +20,7 @@ use knightbus_transport::security::parse_fingerprint;
 fn valid_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.len() <= MAX_COMPUTER_NAME_BYTES
-        && !name.chars().any(char::is_control)
+        && !name.chars().any(knightbus_core::host::hidden_character)
 }
 
 fn computer_info(
@@ -86,7 +87,7 @@ fn resolved_computers(info: &ResolvedService) -> Vec<NearbyComputer> {
         .filter(|ip| {
             !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
         })
-        .take(MAX_NEARBY_COMPUTERS)
+        .take(MAX_ADDRESSES_PER_INSTANCE)
         .map(|ip| NearbyComputer {
             name: name.to_owned(),
             fingerprint: fingerprint.to_lowercase(),
@@ -102,37 +103,42 @@ fn resolved_computers(info: &ResolvedService) -> Vec<NearbyComputer> {
 
 /// Discover bounded, unverified computer presence without selecting a USB role.
 pub fn computers(duration: Duration) -> Result<Vec<NearbyComputer>> {
+    let mut computers = std::collections::BTreeMap::new();
+    resolve(COMPUTER_SERVICE, duration, |info| {
+        for computer in resolved_computers(info) {
+            if computers.len() < MAX_NEARBY_COMPUTERS
+                || computers.contains_key(&computer.fingerprint)
+            {
+                // TXT updates replace the previous name and pairing port.
+                computers.insert(computer.fingerprint.clone(), computer);
+            }
+        }
+    })?;
+    Ok(computers.into_values().collect())
+}
+
+fn resolve(
+    service: &str,
+    duration: Duration,
+    mut visit: impl FnMut(&ResolvedService),
+) -> Result<()> {
     if duration.is_zero() || duration > MAX_BROWSE_DURATION {
         return Err(Error::Invalid);
     }
     let daemon = ServiceDaemon::new().map_err(|_| Error::Unavailable)?;
     let monitor = daemon.monitor().map_err(|_| Error::Unavailable)?;
     let guard = Announcement(daemon, monitor);
-    let receiver = guard
-        .0
-        .browse(COMPUTER_SERVICE)
-        .map_err(|_| Error::Unavailable)?;
+    let receiver = guard.0.browse(service).map_err(|_| Error::Unavailable)?;
     let end = Instant::now() + duration;
-    let mut computers = std::collections::BTreeMap::new();
-    while Instant::now() < end && computers.len() < MAX_NEARBY_COMPUTERS {
+    while Instant::now() < end {
         let Ok(event) = receiver.recv_timeout(end.saturating_duration_since(Instant::now())) else {
             break;
         };
         if let ServiceEvent::ServiceResolved(info) = event {
-            for computer in resolved_computers(&info) {
-                // A TXT update replaces the old PIN port/name for this address.
-                computers.insert(
-                    (computer.fingerprint.clone(), computer.control.clone()),
-                    computer,
-                );
-                if computers.len() == MAX_NEARBY_COMPUTERS {
-                    break;
-                }
-            }
+            visit(&info);
         }
     }
-    guard.check()?;
-    Ok(computers.into_values().collect())
+    guard.check()
 }
 
 fn validate_addresses(usb: SocketAddr, control: SocketAddr) -> Result<()> {
@@ -159,50 +165,55 @@ pub struct Hint {
 /// Browse for at most ten seconds, returning at most 64 unique IPv4 address pairs.
 /// IPv6/manual addresses remain usable through explicit configuration.
 pub fn browse(duration: Duration) -> Result<Vec<Hint>> {
-    if duration.is_zero() || duration > MAX_BROWSE_DURATION {
-        return Err(Error::Invalid);
-    }
-    let daemon = ServiceDaemon::new().map_err(|_| Error::Unavailable)?;
-    let monitor = daemon.monitor().map_err(|_| Error::Unavailable)?;
-    let guard = Announcement(daemon, monitor);
-    let receiver = guard.0.browse(SERVICE).map_err(|_| Error::Unavailable)?;
-    let end = Instant::now() + duration;
-    let mut hints = std::collections::BTreeSet::new();
-    let version = CONTROL_VERSION.to_string();
-    while Instant::now() < end && hints.len() < MAX_HINTS {
-        let Ok(event) = receiver.recv_timeout(end.saturating_duration_since(Instant::now())) else {
-            break;
-        };
-        if let ServiceEvent::ServiceResolved(info) = event {
-            if info.get_property_val_str("version") != Some(version.as_str())
-                || info.get_port() == 0
-            {
-                continue;
-            }
-            let Some(port) = info
-                .get_property_val_str("usb")
-                .and_then(|s| s.parse::<u16>().ok())
-                .filter(|p| *p != 0)
-            else {
-                continue;
-            };
-            for address in info.get_addresses_v4() {
-                if address.is_unspecified() || address.is_multicast() || address.is_broadcast() {
-                    continue;
-                }
-                hints.insert(Hint {
-                    control: (address, info.get_port()).into(),
-                    usb: (address, port).into(),
-                });
-                if hints.len() == MAX_HINTS {
-                    break;
-                }
-            }
-        }
-    }
-    guard.check()?;
-    Ok(hints.into_iter().collect())
+    let mut instances = std::collections::BTreeMap::new();
+    resolve(SERVICE, duration, |info| {
+        update_hints(&mut instances, info);
+    })?;
+    Ok(instances
+        .into_values()
+        .flatten()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect())
 }
+
+fn update_hints(
+    instances: &mut std::collections::BTreeMap<String, Vec<Hint>>,
+    info: &ResolvedService,
+) {
+    // A resolved event is a replacement snapshot. A per-event address cap alone
+    // lets one instance fill the browse result by repeatedly changing its address.
+    let instance = info.get_fullname().to_ascii_lowercase();
+    instances.remove(&instance);
+    if info.get_property_val_str("version") != Some(CONTROL_VERSION.to_string().as_str()) {
+        return;
+    }
+    let Some(port) = info
+        .get_property_val_str("usb")
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return;
+    };
+    let available = MAX_HINTS.saturating_sub(instances.values().map(Vec::len).sum::<usize>());
+    let hints: Vec<_> = info
+        .get_addresses_v4()
+        .into_iter()
+        .filter_map(|address| {
+            let hint = Hint {
+                control: (address, info.get_port()).into(),
+                usb: (address, port).into(),
+            };
+            validate_addresses(hint.usb, hint.control)
+                .ok()
+                .map(|()| hint)
+        })
+        .take(MAX_ADDRESSES_PER_INSTANCE.min(available))
+        .collect();
+    if !hints.is_empty() {
+        instances.insert(instance, hints);
+    }
+}
+
 pub(crate) struct Announcement(ServiceDaemon, Receiver<DaemonEvent>);
 impl Announcement {
     pub fn computer(
@@ -247,14 +258,7 @@ impl Announcement {
         Ok(())
     }
     pub fn new(name: &str, usb: SocketAddr, control: SocketAddr) -> Result<Self> {
-        if usb.ip() != control.ip()
-            || usb.ip().is_unspecified()
-            || usb.ip().is_loopback()
-            || usb.port() == 0
-            || control.port() == 0
-        {
-            return Err(Error::Invalid);
-        }
+        validate_addresses(usb, control)?;
         let daemon = ServiceDaemon::new().map_err(|_| Error::Unavailable)?;
         let monitor = daemon.monitor().map_err(|_| Error::Unavailable)?;
         let instance = Self(daemon, monitor);
@@ -285,6 +289,62 @@ impl Drop for Announcement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_address_updates_cannot_fill_the_browse_results() {
+        let mut instances = std::collections::BTreeMap::new();
+        let record = |name: &str, addresses: &str| {
+            ServiceInfo::new(
+                SERVICE,
+                name,
+                &format!("{name}.local."),
+                addresses,
+                3338,
+                &[
+                    ("version", CONTROL_VERSION.to_string()),
+                    ("usb", "3337".into()),
+                ][..],
+            )
+            .unwrap()
+            .as_resolved_service()
+        };
+        for last in 1..=MAX_HINTS + 1 {
+            update_hints(
+                &mut instances,
+                &record("changing", &format!("192.0.2.{last}")),
+            );
+        }
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances.values().map(Vec::len).sum::<usize>(), 1);
+        update_hints(&mut instances, &record("CHANGING", "192.0.2.1"));
+        assert_eq!(instances.len(), 1);
+        update_hints(&mut instances, &record("honest", "198.51.100.1"));
+        assert_eq!(instances.len(), 2);
+        update_hints(
+            &mut instances,
+            &record("changing", "192.0.2.1,192.0.2.2,192.0.2.3"),
+        );
+        assert_eq!(
+            instances.values().map(Vec::len).sum::<usize>(),
+            MAX_ADDRESSES_PER_INSTANCE + 1
+        );
+        for index in 0..MAX_HINTS {
+            update_hints(
+                &mut instances,
+                &record(&format!("instance-{index}"), "203.0.113.1"),
+            );
+        }
+        assert_eq!(instances.values().map(Vec::len).sum::<usize>(), MAX_HINTS);
+        // Replacements remain possible at capacity and invalid snapshots retire
+        // the previous hints instead of leaving stale addresses behind.
+        update_hints(&mut instances, &record("changing", "192.0.2.99"));
+        assert_eq!(
+            instances.values().map(Vec::len).sum::<usize>(),
+            MAX_HINTS - 1
+        );
+        update_hints(&mut instances, &record("changing", "127.0.0.1"));
+        assert!(!instances.contains_key(record("changing", "192.0.2.1").get_fullname()));
+    }
     fn presence() -> ServiceInfo {
         computer_info(
             "Hagrid",
@@ -312,13 +372,13 @@ mod tests {
         for properties in [
             vec![
                 ("name", "Hagrid"),
-                ("version", "2"),
+                ("version", CONTROL_VERSION.to_string().as_str()),
                 ("usb", "3337"),
                 ("fingerprint", "not-a-fingerprint"),
             ],
             vec![
                 ("name", "bad\nname"),
-                ("version", "2"),
+                ("version", CONTROL_VERSION.to_string().as_str()),
                 ("usb", "3337"),
                 ("fingerprint", &"a".repeat(64)),
             ],
@@ -330,7 +390,7 @@ mod tests {
             ],
             vec![
                 ("name", "Hagrid"),
-                ("version", "2"),
+                ("version", CONTROL_VERSION.to_string().as_str()),
                 ("usb", "0"),
                 ("fingerprint", &"a".repeat(64)),
             ],
