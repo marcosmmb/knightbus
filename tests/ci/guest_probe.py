@@ -14,7 +14,7 @@ from native_host import NativeHost
 HTTP_PORT = 39472
 GUEST_MEMORY_MIB = 4096
 GUEST_CPUS = 2
-GUEST_TIMEOUT_SECONDS = 600
+GUEST_TIMEOUT_SECONDS = 1200
 POLL_SECONDS = 5
 SCREENSHOT_SECONDS = 120
 MAX_RESULT_BYTES = 1024 * 1024
@@ -112,7 +112,12 @@ def main():
     qemu = shutil.which("qemu-system-x86_64")
     if not qemu:
         raise RuntimeError("QEMU is not installed")
-    command = [qemu, "-machine", "q35,accel=hvf", "-cpu", "host", "-smp", str(GUEST_CPUS),
+    accelerator = os.environ.get("QEMU_ACCEL", "hvf")
+    if accelerator not in ("hvf", "tcg"):
+        raise ValueError("Unsupported experiment accelerator")
+    cpu = "host" if accelerator == "hvf" else "max"
+    acceleration = "hvf" if accelerator == "hvf" else "tcg,thread=multi"
+    command = [qemu, "-machine", "q35", "-accel", acceleration, "-cpu", cpu, "-smp", str(GUEST_CPUS),
                "-m", str(GUEST_MEMORY_MIB), "-drive", f"file={image},format=vpc,if=ide",
                "-snapshot", "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
                "-display", "none", "-serial", f"file:{root / 'serial.log'}",

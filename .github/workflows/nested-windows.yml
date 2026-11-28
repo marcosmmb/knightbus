@@ -6,6 +6,11 @@ on:
         description: Workflow run containing windows-evaluation-guest
         required: true
         default: '46124227997'
+      accelerator:
+        description: QEMU CPU accelerator
+        type: choice
+        options: [tcg, hvf]
+        default: tcg
   push:
     branches: [ci/cross-platform-forwarding-e2e]
     paths: [.github/workflows/nested-windows.yml, tests/ci/guest_probe.py, tests/ci/native_host.py, tests/ci/native-test.ps1, tests/ci/hid-reader.cs]
@@ -59,6 +64,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       IMAGE_RUN: ${{ inputs.image_run || '46124227997' }}
       NATIVE_E2E: '1'
+      QEMU_ACCEL: ${{ inputs.accelerator || 'tcg' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -129,7 +135,7 @@ jobs:
           import os, time
           from pathlib import Path
           root = Path(os.environ['PROBE_DIR'])
-          RESULT_SECONDS = 900
+          RESULT_SECONDS = 1500
           POLL_SECONDS = 5
           deadline = time.monotonic() + RESULT_SECONDS
           while not (root / 'exit-code').exists():

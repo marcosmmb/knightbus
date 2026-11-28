@@ -2,6 +2,13 @@ name: Native USB experiment
 on:
   push:
     branches: [ci/cross-platform-forwarding-e2e]
+    paths:
+      - .github/workflows/native-usb.yml
+      - tests/ci/usb-fixture.m
+      - tests/ci/mac_exporter_probe.py
+      - tests/ci/prepare-windows-guest.ps1
+      - crates/exporters/knightbus-macos-exporter/**
+      - Cargo.*
   workflow_dispatch:
 permissions:
   contents: read
