@@ -1,5 +1,0 @@
-name: Measure an artifact link
-description: Measure byte-preserving round trips between hosted runners using only Actions storage
-runs:
-  using: node24
-  main: main.mjs

@@ -1,8 +1,0 @@
-{
-  "name": "knightbus-ci-artifact-link",
-  "version": "0.0.0",
-  "private": true,
-  "dependencies": {
-    "@actions/artifact": "6.3.1"
-  }
-}

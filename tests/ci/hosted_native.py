@@ -1,5 +1,6 @@
 """Run both real native hosts over the CI overlay network."""
 import argparse
+from http import HTTPStatus
 import http.server
 import ipaddress
 import json
@@ -44,7 +45,7 @@ def host(root):
         config = native.start()
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def reply(self, value, status=200):
+            def reply(self, value, status=HTTPStatus.OK):
                 data = json.dumps(value).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -56,7 +57,7 @@ def host(root):
                 if self.path == "/config":
                     self.reply(config)
                 else:
-                    self.reply({"error": "Unknown endpoint"}, 404)
+                    self.reply({"error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
 
             def do_POST(self):
                 nonlocal result
@@ -83,9 +84,9 @@ def host(root):
                         self.reply(result)
                         completed.set()
                     else:
-                        self.reply({"error": "Unknown endpoint"}, 404)
+                        self.reply({"error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
                 except Exception as error:
-                    self.reply({"error": str(error)}, 500)
+                    self.reply({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         server = http.server.ThreadingHTTPServer((address, HTTP_PORT), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()

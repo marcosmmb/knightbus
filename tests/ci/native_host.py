@@ -10,11 +10,10 @@ COMMAND_SECONDS = 20
 POLL_SECONDS = 1
 DATA_PORT = 39473
 CONTROL_PORT = 39474
-GUEST_HOST = "10.0.2.2"  # QEMU user networking's host address.
 
 
 class NativeHost:
-    def __init__(self, root, listen_host="127.0.0.1", advertised_host=GUEST_HOST):
+    def __init__(self, root, listen_host, advertised_host):
         self.root = root
         self.listen_host = listen_host
         self.advertised_host = advertised_host
@@ -67,7 +66,7 @@ class NativeHost:
 
     def enroll(self, enrollment):
         if self.exporter is not None:
-            raise RuntimeError("Only one guest enrollment is allowed")
+            raise RuntimeError("Only one importer enrollment is allowed")
         certificate = self.root / "importer.der"
         certificate.write_bytes(base64.b64decode(enrollment["certificate"], validate=True))
         fingerprint = enrollment["fingerprint"]

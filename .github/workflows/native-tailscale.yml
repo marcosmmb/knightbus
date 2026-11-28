@@ -71,6 +71,18 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Native test preparation failed' }
           & (Join-Path $env:PROBE_DIR 'install-driver.ps1')
+      - name: Preserve hosted Mac DNS configuration
+        if: matrix.role == 'mac'
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, subprocess
+          from pathlib import Path
+          settings = {}
+          for kind in ['dnsservers', 'searchdomains']:
+              value = subprocess.check_output(['networksetup', '-get' + kind, 'Ethernet'], text=True).strip()
+              settings[kind] = [] if value.startswith("There aren't any") else value.splitlines()
+          (Path(os.environ['PROBE_DIR']) / 'original-dns.json').write_text(json.dumps(settings))
+          PYCODE
       - name: Join the CI tailnet
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
@@ -80,6 +92,17 @@ jobs:
           hostname: kb-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.role }}
           version: 1.104.4
           retry: 1
+          args: --accept-dns=false
+      - name: Restore hosted Mac DNS configuration
+        if: matrix.role == 'mac'
+        run: |
+          python3 - <<'PYCODE'
+          import json, os, subprocess
+          from pathlib import Path
+          settings = json.loads((Path(os.environ['PROBE_DIR']) / 'original-dns.json').read_text())
+          for kind, values in settings.items():
+              subprocess.run(['sudo', 'networksetup', '-set' + kind, 'Ethernet', *(values or ['Empty'])], check=True)
+          PYCODE
       - name: Record overlay address
         shell: bash
         run: |
