@@ -1,7 +1,13 @@
 name: Native macOS USB
 on:
   push:
-    branches: [ci/cross-platform-forwarding-e2e]
+    paths:
+      - .github/workflows/native-usb.yml
+      - tests/ci/usb-fixture.m
+      - tests/ci/mac_exporter_probe.py
+      - crates/exporters/knightbus-macos-exporter/**
+      - Cargo.*
+  pull_request:
     paths:
       - .github/workflows/native-usb.yml
       - tests/ci/usb-fixture.m

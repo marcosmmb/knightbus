@@ -74,7 +74,13 @@ gh api repos/OWNER/REPOSITORY/actions/oidc/customization/sub
 
 Newer GitHub subjects include permanent owner and repository IDs. The Tailscale
 action authenticates with short-lived GitHub tokens and removes its temporary
-nodes during job cleanup. Client binaries are cached; the first macOS run builds
+nodes during job cleanup. Native E2E runs automatically for relevant pushes and
+same-repository pull requests when those variables are configured. Fork pull
+requests run the ordinary tests and native macOS component checks; their native
+E2E jobs are skipped. A maintainer can test reviewed changes on a repository
+branch. Restrict the Tailscale credential's `workflow_ref` claim to this
+repository's `.github/workflows/native-tailscale.yml@*`.
+Client binaries are cached; the first macOS run builds
 the client from source. The workflows preserve the hosted Mac's DNS settings
 and address peers by their overlay IPs.
 

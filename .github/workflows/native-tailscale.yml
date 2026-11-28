@@ -1,17 +1,34 @@
 name: Native USB over Tailscale
 on:
   push:
-    branches: [ci/cross-platform-forwarding-e2e]
     paths:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
+      - crates/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - tools/windows_driver.py
+      - tools/install/install-driver.ps1
+  pull_request:
+    paths:
+      - .github/workflows/native-tailscale.yml
+      - tests/ci/**
+      - crates/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - tools/windows_driver.py
+      - tools/install/install-driver.ps1
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
   id-token: write
+concurrency:
+  group: native-usb-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   native:
+    if: vars.TS_CLIENT_ID != '' && vars.TS_AUDIENCE != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
