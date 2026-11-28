@@ -13,9 +13,6 @@ const root = path.join(process.env.RUNNER_TEMP, 'artifact-link');
 const role = process.env.LINK_ROLE;
 const peer = role === 'mac' ? 'windows' : 'mac';
 const prefix = `link-${process.env.GITHUB_RUN_ATTEMPT}`;
-const [repositoryOwner, repositoryName] = process.env.GITHUB_REPOSITORY.split('/');
-const findBy = {token: process.env.GITHUB_TOKEN, repositoryOwner, repositoryName,
-  workflowRunId: Number(process.env.GITHUB_RUN_ID)};
 const client = new DefaultArtifactClient();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -35,9 +32,9 @@ async function receive(key) {
   const deadline = Date.now() + PEER_TIMEOUT_MS;
   while (Date.now() < deadline) {
     try {
-      const {artifact} = await client.getArtifact(name, {findBy});
+      const {artifact} = await client.getArtifact(name);
       const directory = path.join(root, 'received', name);
-      const downloaded = await client.downloadArtifact(artifact.id, {findBy, path: directory});
+      const downloaded = await client.downloadArtifact(artifact.id, {path: directory});
       if (downloaded.digestMismatch) throw new Error('Artifact digest mismatch');
       return JSON.parse(await fs.readFile(path.join(directory, 'value.json'), 'utf8'));
     } catch (error) {
