@@ -43,6 +43,9 @@ fn protected_directory(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 fn snapshot(source: &Path, uid: u32, target: &Path, expected: &str) -> Result<()> {
+    // Desktop resolves protected credentials under the installing account and
+    // passes IdentityTransfer's private snapshot. Never copy a user-Keychain
+    // reference into root state: the helper cannot open that account's key.
     let handle = File::from(
         rustix::fs::open(
             source,
@@ -276,7 +279,12 @@ mod tests {
             .unwrap();
         let uid = rustix::process::geteuid().as_raw();
         let target = parent.join("target");
-        snapshot(&source, uid, &target, &fingerprint).unwrap();
+        let transfer =
+            knightbus_sdk::macos::IdentityTransfer::prepare(&source, &fingerprint).unwrap();
+        let transfer_path = transfer.path().to_owned();
+        snapshot(transfer.path(), uid, &target, &fingerprint).unwrap();
+        drop(transfer);
+        assert!(!transfer_path.exists());
         let copied = Store::open(&target).unwrap();
         assert_eq!(
             security::display_fingerprint(copied.identity().unwrap().peer()),

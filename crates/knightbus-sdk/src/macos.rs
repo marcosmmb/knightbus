@@ -27,6 +27,55 @@ pub const LEGACY_LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/io.knightbus.daem
 /// System-domain label used to stop the previous launchd service.
 pub const LEGACY_LAUNCHD_LABEL: &str = "system/io.knightbus.daemon";
 
+/// Short-lived owner-only credentials for the root installer's validated copy.
+/// Resolve the user's Keychain in the GUI login session, never in the root helper.
+#[cfg(target_os = "macos")]
+pub struct IdentityTransfer {
+    path: std::path::PathBuf,
+}
+#[cfg(target_os = "macos")]
+impl IdentityTransfer {
+    /// Check login-session access before stopping the old service. The final
+    /// snapshot is taken after shutdown so it includes the last accepted pairing.
+    pub fn check_access(source: &std::path::Path, expected: &str) -> crate::core::Result<()> {
+        use knightbus_transport::security::{self, Store};
+        let expected = security::parse_fingerprint(expected)?;
+        if Store::open(source)?.identity()?.peer() != expected {
+            return Err(crate::core::Error::Denied);
+        }
+        Ok(())
+    }
+    /// Prepare a canonical snapshot without changing the source's protection.
+    pub fn prepare(source: &std::path::Path, expected: &str) -> crate::core::Result<Self> {
+        use crate::core::Error;
+        use knightbus_transport::security::{self, Store};
+        use std::os::unix::fs::DirBuilderExt;
+        let expected = security::parse_fingerprint(expected)?;
+        let store = Store::open(source)?;
+        let path =
+            std::env::temp_dir().join(format!("knightbus-identity-{:x}", security::epoch()?));
+        // Exclusive creation prevents cleanup or writes through an existing path.
+        const TRANSFER_DIRECTORY_MODE: u32 = 0o700;
+        std::fs::DirBuilder::new()
+            .mode(TRANSFER_DIRECTORY_MODE)
+            .create(&path)
+            .map_err(|_| Error::Denied)?;
+        let transfer = Self { path };
+        store.snapshot_for_install(transfer.path(), expected)?;
+        Ok(transfer)
+    }
+    /// Path only; private key material is never passed in command arguments.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for IdentityTransfer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Literal `codesign -R` argument pinned when the applications were built.
 /// Unsigned development builds cannot install or execute privileged helpers.
 #[cfg(target_os = "macos")]

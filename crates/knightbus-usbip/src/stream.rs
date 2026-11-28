@@ -66,16 +66,26 @@ impl Decoder {
         }
         let filled = self.bytes.len();
         let end = self.needed.min(filled.saturating_add(maximum));
-        reserve_capacity(&mut self.bytes, self.needed, admit).map_err(io_error)?;
+        if let Err(error) = reserve_capacity(&mut self.bytes, self.needed, admit) {
+            self.poisoned = true;
+            return Err(io_error(error));
+        }
         self.bytes.resize(end, 0);
         let result = read(&mut self.bytes[filled..]);
         let count = match result {
             Ok(count) if count <= end - filled => count,
             result => {
                 self.bytes.truncate(filled);
-                return Err(result
+                let error = result
                     .err()
-                    .unwrap_or_else(|| io_error(Error::Invalid("read count"))));
+                    .unwrap_or_else(|| io_error(Error::Invalid("read count")));
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    self.poisoned = true;
+                }
+                return Err(error);
             }
         };
         self.bytes.truncate(filled + count);

@@ -108,17 +108,45 @@ pub(crate) fn prepare(directory: std::path::PathBuf, endpoint: String) -> Result
     knightbus_sdk::macos::verify_helper(&daemon).map_err(super::failure)?;
     knightbus_sdk::macos::verify_helper(&daemon.with_file_name("knightbus-launcher"))
         .map_err(super::failure)?;
+    // Decrypt in the installing account's login session. The root installer
+    // cannot use a copied user-Keychain reference. Fail before stopping the
+    // local service if the key is unavailable; remove staging on every exit.
+    if endpoint != SYSTEM_ENDPOINT {
+        knightbus_sdk::macos::IdentityTransfer::check_access(
+            &directory.join("identity"),
+            &status.fingerprint,
+        )
+        .map_err(super::failure)?;
+    }
     // Refuse to migrate while any connection still owns a device.
     client.request(Command::Host(core::host::Request::Clear), CONTROL_TIMEOUT_MS).map_err(|_| "The USB sharing helper needs an update. Disconnect active devices, then try sharing again.".to_string())?;
     drop(client);
     super::shutdown::stop(Path::new(&endpoint))?;
+    let transfer = if endpoint != SYSTEM_ENDPOINT {
+        Some(
+            knightbus_sdk::macos::IdentityTransfer::prepare(
+                &directory.join("identity"),
+                &status.fingerprint,
+            )
+            .map_err(super::failure)?,
+        )
+    } else {
+        None // An installed helper retains its existing root-owned identity.
+    };
     let uid = rustix::process::getuid().as_raw();
     let command = privileged_command(
         &daemon,
         &[
             "--install-desktop-service".into(),
             uid.to_string(),
-            directory.join("identity").to_string_lossy().into_owned(),
+            transfer
+                .as_ref()
+                .map_or_else(
+                    || directory.join("identity"),
+                    |snapshot| snapshot.path().to_owned(),
+                )
+                .to_string_lossy()
+                .into_owned(),
             status.fingerprint.clone(),
         ],
     )?;
@@ -135,6 +163,7 @@ pub(crate) fn prepare(directory: std::path::PathBuf, endpoint: String) -> Result
             String::from_utf8_lossy(&result.stderr).trim()
         ));
     }
+    drop(transfer);
     let mut child = launch_installed()?;
     let deadline = Instant::now() + START_TIMEOUT;
     loop {

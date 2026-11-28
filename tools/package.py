@@ -121,7 +121,9 @@ def main():
             shutil.copy2(ROOT / "tools/install" / name, output)
     if args.notary_profile:
         archive = target / "KnightBus-notarization.zip"
-        run("ditto", "-c", "-k", "--keepParent", str(output / "KnightBus.app"), str(archive))
+        # Include the separately distributed CLI, daemon and launcher as well
+        # as the app. Stapling the app alone does not cover those executables.
+        run("ditto", "-c", "-k", "--keepParent", str(output), str(archive))
         run("xcrun", "notarytool", "submit", str(archive), "--keychain-profile", args.notary_profile, "--wait")
         run("xcrun", "stapler", "staple", str(output / "KnightBus.app"))
     for source in ("LICENSE", "tools/install/INSTALL.md", "docs/standalone.md", "docs/architecture.md"):

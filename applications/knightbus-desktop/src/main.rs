@@ -50,6 +50,21 @@ fn failure(error: core::Error) -> String {
     format!("{error}: {}", knightbus_sdk::guidance(error))
 }
 
+// Hold the client lock across pacing and dispatch. Concurrent invocations must
+// observe the previous completed request before choosing their send time.
+fn with_paced_link<T>(
+    state: &Mutex<Link>,
+    run: impl FnOnce(&mut Link) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut link = state.lock().map_err(|_| failure(core::Error::Internal))?;
+    if let Some(last) = link.last {
+        std::thread::sleep(CONTROL_POLL_INTERVAL.saturating_sub(last.elapsed()));
+    }
+    let result = run(&mut link);
+    link.last = Some(Instant::now());
+    result
+}
+
 #[tauri::command]
 async fn request(
     app: tauri::AppHandle,
@@ -113,11 +128,7 @@ async fn request(
             let mut client = knightbus_sdk::connect_local(Path::new(&endpoint)).map_err(failure)?;
             return client.request(command, timeout).map(present).map_err(failure);
         }
-        let last = state.lock().map_err(|_| failure(core::Error::Internal))?.last;
-        if let Some(last) = last {
-            std::thread::sleep(CONTROL_POLL_INTERVAL.saturating_sub(last.elapsed()));
-        }
-        let mut link = state.lock().map_err(|_| failure(core::Error::Internal))?;
+        with_paced_link(&state, |link| {
         if link.endpoint != endpoint {
             link.client = None;
             link.endpoint = endpoint.clone();
@@ -131,7 +142,6 @@ async fn request(
             .as_mut()
             .ok_or_else(|| failure(core::Error::Unavailable))?
             .request(command, timeout);
-        link.last = Some(Instant::now());
         match result {
             Ok(reply) => Ok(present(reply)),
             Err(error) => {
@@ -139,6 +149,7 @@ async fn request(
                 Err(failure(error))
             }
         }
+        })
     })
     .await
     .map_err(|_| failure(core::Error::Internal))?
@@ -268,4 +279,41 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("Could not start KnightBus desktop");
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+    #[test]
+    fn concurrent_metadata_requests_keep_the_dispatch_interval() {
+        const CLIENTS: usize = 4;
+        let state = Arc::new(Mutex::new(Link::default()));
+        let barrier = Arc::new(std::sync::Barrier::new(CLIENTS));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let workers: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                let sends = sends.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    with_paced_link(&state, |_| {
+                        sends.lock().unwrap().push(Instant::now());
+                        Ok(())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let sends = sends.lock().unwrap();
+        assert_eq!(sends.len(), CLIENTS);
+        assert!(
+            sends
+                .windows(2)
+                .all(|pair| pair[1].duration_since(pair[0]) >= CONTROL_POLL_INTERVAL)
+        );
+    }
 }

@@ -21,6 +21,36 @@ spec.loader.exec_module(package)
 driver = package.windows_driver
 
 class PackageTests(unittest.TestCase):
+    def test_notarization_submits_all_shipped_macos_executables(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "build"
+            release = target / "release"
+            release.mkdir(parents=True)
+            names = ("knightbus", "knightbusd", "knightbus-desktop", "knightbus-launcher")
+            for name in names:
+                (release / name).write_bytes(name.encode())
+            output = root / "package"
+            args = ["package.py", "--output", str(output), "--target-dir", str(target),
+                    "--sign", "Developer ID Application: Fixture", "--team-id", "AAAAAAAAAA",
+                    "--notary-profile", "fixture"]
+            submitted = []
+            def run(*command, **kwargs):
+                if command[0] == "ditto":
+                    source, archive = Path(command[-2]), Path(command[-1])
+                    with zipfile.ZipFile(archive, "w") as package_file:
+                        for path in source.rglob("*"):
+                            if path.is_file():
+                                package_file.write(path, path.relative_to(source.parent))
+                if command[:3] == ("xcrun", "notarytool", "submit"):
+                    with zipfile.ZipFile(command[3]) as package_file:
+                        submitted.extend(package_file.namelist())
+            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Darwin"), patch.object(package, "run", side_effect=run):
+                package.main()
+            for name in ("knightbus", "knightbusd", "knightbus-launcher"):
+                self.assertIn(f"package/{name}", submitted)
+            self.assertIn("package/KnightBus.app/Contents/MacOS/knightbus-desktop", submitted)
+
     def test_mac_app_contains_the_companion_and_icon(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

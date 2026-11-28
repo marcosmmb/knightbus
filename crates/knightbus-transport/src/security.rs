@@ -276,17 +276,65 @@ impl Store {
     }
     /// Load the local identity. Never include returned key bytes in logs.
     pub fn identity(&self) -> Result<Identity> {
+        self.identity_with(keystore::open)
+    }
+    fn identity_with(
+        &self,
+        open: impl FnOnce(&[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<Identity> {
         let bytes = match self
             .directory
             .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
         {
-            Ok(sealed) => keystore::open(&sealed)?,
+            Ok(sealed) => open(&sealed)?,
             Err(Error::NotFound) => {
                 zeroize::Zeroizing::new(self.directory.read(Self::IDENTITY, MAX_IDENTITY_BYTES)?)
             }
             Err(error) => return Err(error),
         };
-        Self::decode_identity(&bytes)
+        let identity = Self::decode_identity(&bytes)?;
+        if identity.certificate() != self.certificate()? {
+            return Err(Error::Denied);
+        }
+        Ok(identity)
+    }
+    /// Export a private installation snapshot in the calling account's context.
+    /// Resolve account-bound protection before elevation; the destination holds
+    /// plaintext credentials with owner-only filesystem permissions. The caller
+    /// must use a fresh private directory and remove it after the installer exits.
+    /// The source identity and its Keychain/DPAPI protection are never changed.
+    pub fn snapshot_for_install(&self, target: &std::path::Path, expected: PeerId) -> Result<()> {
+        self.snapshot_with(target, expected, keystore::open)
+    }
+    fn snapshot_with(
+        &self,
+        target: &std::path::Path,
+        expected: PeerId,
+        open: impl FnOnce(&[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
+        let identity = self.identity_with(open)?;
+        if identity.peer() != expected {
+            return Err(Error::Denied);
+        }
+        let peers = self.peers()?;
+        let directory = knightbus_ipc::private::Directory::open(target)?;
+        if !directory.names(0)?.is_empty() {
+            return Err(Error::State);
+        }
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        bytes.extend_from_slice(&(identity.certificate().len() as u32).to_be_bytes());
+        bytes.extend_from_slice(identity.certificate());
+        bytes.extend_from_slice(identity.private_key());
+        directory.create(Self::IDENTITY, &bytes)?;
+        directory.create("certificate.der", identity.certificate())?;
+        for (peer, certificate) in &peers.0 {
+            directory.create(
+                &format!("peer-{}", display_fingerprint(*peer)),
+                certificate.as_ref(),
+            )?;
+        }
+        Ok(())
     }
     fn decode_identity(bytes: &[u8]) -> Result<Identity> {
         if bytes.len() > MAX_IDENTITY_BYTES {
@@ -313,6 +361,7 @@ impl Store {
     /// publication leaves the original usable; a published envelope never falls
     /// back to plaintext when decryption fails. Rerunning finishes interrupted cleanup.
     pub fn protect_identity(&self) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
         self.protect_with(keystore::seal, keystore::open, keystore::discard)
     }
     fn protect_with(
@@ -401,6 +450,7 @@ impl Store {
     }
     /// Persist explicit enrollment; repeated confirmation of the same identity is idempotent.
     pub fn pair(&self, certificate: Vec<u8>, confirmed: PeerId) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
         let mut peers = self.peers()?;
         let exists = peers.contains(confirmed);
         peers.pair(certificate.clone(), confirmed)?;
@@ -414,6 +464,7 @@ impl Store {
     }
     /// Remove persistent trust. A running Host must also revoke its live peer.
     pub fn revoke(&self, peer: PeerId) -> Result<()> {
+        let _mutation = self.directory.lock_record("certificate.der")?;
         if self.peers()?.contains(peer) {
             self.directory
                 .remove(&format!("peer-{}", display_fingerprint(peer)))?;
@@ -490,6 +541,127 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    #[test]
+    fn concurrent_enrollment_cannot_exceed_the_peer_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "kb-enrollment-{}-{}",
+            std::process::id(),
+            epoch().unwrap()
+        ));
+        Store::initialize(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        for _ in 0..MAX_PEERS - 1 {
+            let peer = Identity::generate().unwrap();
+            store
+                .pair(peer.certificate().to_vec(), peer.peer())
+                .unwrap();
+        }
+        const CONTENDERS: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(CONTENDERS));
+        let workers: Vec<_> = (0..CONTENDERS)
+            .map(|_| {
+                let path = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&path).unwrap();
+                    let peer = Identity::generate().unwrap();
+                    barrier.wait();
+                    (
+                        peer.peer(),
+                        store.pair(peer.certificate().to_vec(), peer.peer()),
+                    )
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(
+            outcomes.iter().filter(|(_, result)| result.is_ok()).count(),
+            1
+        );
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, result)| matches!(result, Ok(()) | Err(Error::Exhausted)))
+        );
+        assert_eq!(store.peers().unwrap().identities().count(), MAX_PEERS);
+        let winner = outcomes
+            .into_iter()
+            .find(|(_, result)| result.is_ok())
+            .unwrap()
+            .0;
+        store.revoke(winner).unwrap();
+        assert_eq!(store.peers().unwrap().identities().count(), MAX_PEERS - 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protected_install_snapshot_resolves_in_source_account_and_preserves_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "kb-protected-install-{}-{}",
+            std::process::id(),
+            epoch().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let expected = Store::initialize(&source).unwrap();
+        let store = Store::open(&source).unwrap();
+        let peer = Identity::generate().unwrap();
+        store
+            .pair(peer.certificate().to_vec(), peer.peer())
+            .unwrap();
+        let plain = zeroize::Zeroizing::new(
+            store
+                .directory
+                .read(Store::IDENTITY, MAX_IDENTITY_BYTES)
+                .unwrap(),
+        );
+        let reference = b"account-bound-reference";
+        store
+            .protect_with(
+                |_| Ok(reference.to_vec()),
+                |_| Ok(plain.clone()),
+                |_| panic!("published reference must survive"),
+            )
+            .unwrap();
+        assert!(!source.join(Store::IDENTITY).exists());
+        let target = root.join("snapshot");
+        store
+            .snapshot_with(&target, expected, |sealed| {
+                assert_eq!(sealed, reference);
+                Ok(plain.clone())
+            })
+            .unwrap();
+        let copied = Store::open(&target).unwrap();
+        assert_eq!(copied.identity().unwrap().peer(), expected);
+        assert!(copied.peers().unwrap().contains(peer.peer()));
+        assert_eq!(
+            copied
+                .directory
+                .read(Store::IDENTITY, MAX_IDENTITY_BYTES)
+                .unwrap(),
+            *plain
+        );
+        assert!(!target.join(PROTECTED_IDENTITY).exists());
+        assert_eq!(
+            store
+                .directory
+                .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+                .unwrap(),
+            reference
+        );
+        let denied = root.join("denied");
+        assert_eq!(
+            store.snapshot_with(&denied, expected, |_| Err(Error::Denied)),
+            Err(Error::Denied)
+        );
+        assert!(!denied.exists());
+        assert_eq!(
+            store.snapshot_with(&denied, peer.peer(), |_| Ok(plain.clone())),
+            Err(Error::Denied)
+        );
+        assert!(!denied.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn unpair_during_enumeration_skips_only_the_removed_record() {
         let root = std::env::temp_dir().join(format!(

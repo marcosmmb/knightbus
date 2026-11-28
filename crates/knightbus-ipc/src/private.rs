@@ -20,7 +20,32 @@ pub struct Directory {
     #[cfg(unix)]
     handle: File,
 }
+/// Cross-process mutation guard for an existing, immutable private record.
+/// Keep the record in place for the lifetime of the directory; replacing it
+/// would split coordination between different file objects.
+pub struct RecordLock {
+    file: File,
+}
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+        #[cfg(windows)]
+        windows::unlock_record(&self.file);
+    }
+}
 impl Directory {
+    /// Serialize mutations across threads and processes using a stable record.
+    /// Readers remain independent; on Windows the locked byte is beyond EOF.
+    pub fn lock_record(&self, name: &str) -> Result<RecordLock> {
+        let file = self.file(name, false)?;
+        #[cfg(unix)]
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(|_| Error::Unavailable)?;
+        #[cfg(windows)]
+        windows::lock_record(&file)?;
+        Ok(RecordLock { file })
+    }
     /// Create a new private directory or validate an existing one. Symlinks are rejected.
     pub fn open(path: &Path) -> Result<Self> {
         if !path.is_absolute() {
@@ -226,6 +251,46 @@ pub use windows::AdmissionMutex;
 pub(crate) mod windows {
     use super::*;
     use std::{ffi::c_void, ptr};
+    // Coordinate beyond the bounded record contents so metadata reads never
+    // collide with Windows' mandatory byte-range locks.
+    const LOCK_OFFSET: u32 = u32::MAX;
+    const LOCK_BYTES: u32 = 1;
+    pub(super) fn lock_record(file: &File) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx},
+            System::IO::OVERLAPPED,
+        };
+        let mut overlapped = OVERLAPPED::default();
+        overlapped.Anonymous.Anonymous.Offset = LOCK_OFFSET;
+        // SAFETY: The checked, synchronous file handle remains owned throughout
+        // this blocking call; the initialized OVERLAPPED remains live until return.
+        if unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                LOCK_BYTES,
+                0,
+                &mut overlapped,
+            )
+        } == 0
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+    pub(super) fn unlock_record(file: &File) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Storage::FileSystem::UnlockFileEx, System::IO::OVERLAPPED};
+        let mut overlapped = OVERLAPPED::default();
+        overlapped.Anonymous.Anonymous.Offset = LOCK_OFFSET;
+        // SAFETY: RecordLock retains this handle and releases exactly the range
+        // acquired by lock_record before closing the file.
+        unsafe {
+            UnlockFileEx(file.as_raw_handle(), 0, LOCK_BYTES, 0, &mut overlapped);
+        }
+    }
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree},
         Security::{Authorization::*, *},

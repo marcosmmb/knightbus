@@ -71,6 +71,13 @@ On macOS, closing the UI leaves sharing running. After a reboot or **Quit
 KnightBus**, use **Start local service** in the app. Administrator approval is
 needed for initial setup or repair. Existing pairings are preserved.
 
+If the Mac's desktop identity uses Keychain protection, capture setup reads it
+in your login session before requesting administrator installation. Setup uses
+a temporary owner-only credential snapshot and removes it when the installer
+finishes. The installed helper keeps its own root-only identity file, so it can
+start independently of your login Keychain. The original desktop identity stays
+protected, and its fingerprint and paired computers are preserved.
+
 The default Mac listener ports are TCP **3337** and **3338**. Allow those ports on
 its trusted private LAN if a firewall blocks the connection. Pairing and LAN
 advertisement alone never grant access to a USB device.

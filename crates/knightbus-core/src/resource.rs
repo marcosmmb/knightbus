@@ -129,8 +129,10 @@ impl Budget {
                     total
                 },
             );
-            if b > s.limits.bytes.saturating_sub(reserved.bytes)
-                || r > s.limits.requests.saturating_sub(reserved.requests)
+            // A new member can lower an allowance below existing usage. Only
+            // gate growth of that resource so outstanding work can still retire.
+            if (bytes != 0 && b > s.limits.bytes.saturating_sub(reserved.bytes))
+                || (requests != 0 && r > s.limits.requests.saturating_sub(reserved.requests))
             {
                 return Err(Error::Exhausted);
             }
@@ -458,6 +460,27 @@ impl DecodedMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peer_join_does_not_block_reply_bytes_or_unchanged_resource_usage() {
+        let limits = ResourceLimits {
+            bytes: 4096,
+            requests: 64,
+        };
+        let root = Budget::new(limits);
+        let first = root.fair_sub_budget(limits);
+        let busy = first.reserve(0, 62).unwrap();
+        let second = root.fair_sub_budget(limits);
+        let reply = first.buffer(128).unwrap();
+        assert!(first.reserve(0, 1).is_err());
+        drop((busy, reply, second));
+        let busy = first.reserve(4000, 0).unwrap();
+        let second = root.fair_sub_budget(limits);
+        let request = first.reserve(0, 1).unwrap();
+        let unchanged = first.reserve(0, 0).unwrap();
+        assert!(first.reserve(1, 0).is_err());
+        drop((busy, request, unchanged, second));
+        assert_eq!(root.usage(), Usage::default());
+    }
     #[test]
     fn fair_children_reserve_equal_shares_and_borrow_only_the_remainder() {
         let limits = ResourceLimits {

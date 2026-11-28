@@ -1166,6 +1166,48 @@ fn borrowed_completion_matches_every_golden_reply_and_rejects_before_allocation(
 }
 
 #[test]
+fn direct_read_admission_failure_is_fatal_but_transient_io_is_retryable() {
+    let mut decoder = Decoder::new(Context::Requests, Limits::default());
+    assert!(
+        decoder
+            .read_with(1, &mut |_| Err(Error::Limit("denied")), |_| panic!(
+                "must not read unadmitted storage"
+            ))
+            .is_err()
+    );
+    assert!(matches!(
+        decoder.push(&[], &mut |_| Ok(())),
+        Err(Error::Poisoned)
+    ));
+    assert!(
+        decoder
+            .read_with(1, &mut |_| Ok(()), |_| panic!("poisoned"))
+            .is_err()
+    );
+    for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
+        let mut decoder = Decoder::new(Context::Requests, Limits::default());
+        assert_eq!(
+            decoder
+                .read_with(1, &mut |_| Ok(()), |_| Err(io::Error::from(kind)))
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+        assert!(decoder.push(&[], &mut |_| Ok(())).is_ok());
+    }
+    let mut decoder = Decoder::new(Context::Requests, Limits::default());
+    assert!(
+        decoder
+            .read_with(1, &mut |_| Ok(()), |bytes| Ok(bytes.len() + 1))
+            .is_err()
+    );
+    assert!(matches!(
+        decoder.push(&[], &mut |_| Ok(())),
+        Err(Error::Poisoned)
+    ));
+}
+
+#[test]
 fn blocking_reader_admits_storage_and_denial_does_not_read_a_body() {
     let bytes = fixture("bulk-out");
     let mut reader = Cursor::new(bytes.clone());
