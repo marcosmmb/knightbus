@@ -162,6 +162,7 @@ fn session(id: core::SessionId) -> Value {
 }
 fn present(reply: Reply) -> Value {
     match reply {
+        Reply::Version(version) => json!({"buildVersion":version}),
         Reply::Host(value) => json!({"host":value}),
         Reply::Devices(devices) => {
             let devices: Vec<_> = devices
@@ -217,10 +218,14 @@ async fn defaults(app: tauri::AppHandle) -> Result<Value, String> {
     let endpoint = "/run/knightbus/control";
     let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        json!({"endpoint":endpoint,"localEndpoint":companion::endpoint(&directory),"name":computer::name(),"address":computer::address()})
+        json!({"version":core::VERSION,"endpoint":endpoint,"localEndpoint":companion::endpoint(&directory),"name":computer::name(),"address":computer::address()})
     }).await.map_err(|e| e.to_string())
 }
 fn main() {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("KnightBus {}", core::VERSION);
+        return;
+    }
     knightbus_sdk::core::diagnostics::stderr();
     tauri::Builder::default()
         .manage(State::default())

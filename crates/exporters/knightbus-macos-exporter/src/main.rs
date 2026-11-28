@@ -6,6 +6,10 @@ mod standalone;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use knightbus_macos_exporter::native;
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("KnightBus {}", knightbus_core::VERSION);
+        return Ok(());
+    }
     if let Some(result) = knightbus_transport::host::command(&args) {
         return result;
     }

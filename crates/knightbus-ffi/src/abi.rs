@@ -39,6 +39,11 @@ unsafe fn bytes<'a>(data: *const u8, len: usize, max: usize) -> Result<&'a [u8]>
     // SAFETY: the caller supplies a readable allocation of len bytes.
     Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
+/// Return the immutable, NUL-terminated product build version. Do not free.
+#[unsafe(no_mangle)]
+pub extern "C" fn kb_version() -> *const std::ffi::c_char {
+    VERSION_C.as_ptr()
+}
 /// Return the ABI version without creating any host or connection.
 #[unsafe(no_mangle)]
 pub extern "C" fn kb_abi_version() -> u32 {
@@ -251,6 +256,13 @@ pub unsafe extern "C" fn kb_close(handle: *mut KbHandle) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn product_version_is_a_stable_nul_terminated_string() {
+        // SAFETY: kb_version returns static NUL-terminated bytes owned by the library.
+        let version = unsafe { std::ffi::CStr::from_ptr(kb_version()) };
+        assert_eq!(version.to_str().unwrap(), VERSION);
+        assert_eq!(kb_version(), kb_version());
+    }
     use std::time::{Duration, Instant};
     #[test]
     fn c_header_matches_the_rust_contract() {

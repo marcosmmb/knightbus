@@ -153,6 +153,7 @@ impl<B: ExporterBackend, C: Clock> ControlTarget for Engine<B, C> {
             return Err(Error::Deadline);
         }
         match command {
+            Command::Version => Ok(Reply::Version(crate::VERSION.into())),
             Command::Host(_) => Err(if caller.administrator {
                 Error::Unsupported
             } else {

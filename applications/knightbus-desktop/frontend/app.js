@@ -579,6 +579,15 @@ async function refresh(includeInventory = false) {
     try {
         const info = await control("info");
         const changed = epoch !== info.epoch;
+        if (changed) {
+            try {
+                const build = await control("version");
+                $("service-version").textContent =
+                    build.buildVersion || "Unknown";
+            } catch {
+                $("service-version").textContent = "Unknown (older service)";
+            }
+        }
         if (epoch !== null && changed) {
             inventory = [];
             sessions = [];
@@ -1415,6 +1424,7 @@ $("control-port").value = DEFAULT_CONTROL_PORT;
 controls();
 try {
     const defaults = await invoke("defaults");
+    $("app-version").textContent = defaults.version || "";
     $("listen-address").placeholder = "";
     $("computer-name").placeholder = defaults.name || "";
     $("local-address").placeholder = defaults.address || "";

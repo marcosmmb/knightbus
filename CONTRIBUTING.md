@@ -1,5 +1,15 @@
 # Contributing
 
+Product versions come from the workspace package version in `Cargo.toml`.
+Development builds append the first seven Git commit characters, including
+optimized builds: for example, `v0.1.0-512514d` or `v1.2.3-512514d`.
+Use `KNIGHTBUS_RELEASE=1` for an official version without the suffix, or
+`tools/package.py --release-version` when packaging an official release.
+For source snapshots without `.git`, set `KNIGHTBUS_GIT_COMMIT` to the original
+commit hash. Without Git metadata or that override the suffix is `unknown`.
+Packages record the built CLI's actual version in `BUILD_VERSION`; protocol and
+C ABI version numbers are maintained independently.
+
 Read the [architecture](docs/architecture.md) before changing crate boundaries.
 Keep changes focused and explain the resulting behavior and validation in the PR.
 Bug reports should include the OS, device and steps to reproduce the problem.

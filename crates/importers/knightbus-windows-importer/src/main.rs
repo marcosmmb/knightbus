@@ -17,6 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("KnightBus {}", knightbus_core::VERSION);
+        return Ok(());
+    }
     if let Some(result) = knightbus_transport::host::command(&args) {
         return result;
     }

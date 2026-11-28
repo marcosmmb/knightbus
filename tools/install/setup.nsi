@@ -5,8 +5,11 @@ Unicode true
 !ifndef VERSION
  !error "Pass /DVERSION from the workspace package version"
 !endif
+!ifndef BUILD_VERSION
+ !define BUILD_VERSION "v${VERSION}"
+!endif
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\KnightBus"
-Name "${PRODUCT}"
+Name "${PRODUCT} ${BUILD_VERSION}"
 OutFile "${OUTPUT}"
 InstallDir "$PROGRAMFILES64\KnightBus"
 RequestExecutionLevel admin
@@ -15,10 +18,11 @@ ShowInstDetails show
 ShowUninstDetails show
 Icon "${ICON}"
 UninstallIcon "${ICON}"
-VIProductVersion "0.1.0.0"
+VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "KnightBus"
 VIAddVersionKey "FileDescription" "KnightBus setup"
-VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${BUILD_VERSION}"
+VIAddVersionKey "ProductVersion" "${BUILD_VERSION}"
 VIAddVersionKey "LegalCopyright" "KnightBus contributors"
 !define MUI_WELCOMEPAGE_TEXT "Install or update KnightBus and its background service for this Windows account.$\r$\n$\r$\nDisconnect USB devices and choose Quit UI in the tray before upgrading. Pairing data is retained. The signed USB/IP driver is included.$\r$\n$\r$\nThis development build is unsigned."
 !insertmacro MUI_PAGE_WELCOME
@@ -54,7 +58,7 @@ Section "Install"
  SetOutPath "$INSTDIR"
  WriteUninstaller "$INSTDIR\Uninstall.exe"
  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
- WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+ WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${BUILD_VERSION}"
  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\knightbus-desktop.exe"
  WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
  WriteRegStr HKLM "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'

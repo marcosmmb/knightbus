@@ -15,8 +15,8 @@ ARCHIVE_SHA256 = "38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a851
 SOURCE_URL = f"https://codeload.github.com/vadimgrn/usbip-win2/tar.gz/{COMMIT}"
 SOURCE_SHA256 = "8ede57738de77921695362741f69a310fd09e01c6e6fdf5b074f6442336553c2"
 SOURCE_NAME = "usbip-win2-source.tar.gz"
-UNPACKER_URL = "https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_13/innounp-2.zip"
-UNPACKER_SHA256 = "f8e45c9676bebc7d7570108ab572673b541fcf7a7d3d24a04319ac6b5315b4e8"
+UNPACKER_URL = "https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_14/innounp-2.zip"
+UNPACKER_SHA256 = "078ddb005aa17e669f0b5545980bff92200f7401418174172dca0d75f9e5d8f0"
 DRIVER_PACKAGES = ("usbip2_ude", "usbip2_filter")
 DRIVER_HASHES = {
     "usbip2_filter.cat": "f259d60bdb5ad9d7a976418bfc9156b788dfcec9b67c8d05d036eb03fb18ffe1",

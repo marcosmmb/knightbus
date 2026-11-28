@@ -6,6 +6,10 @@ use std::path::Path;
 mod install;
 fn run() -> Result<(), Error> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        println!("KnightBus daemon {}", knightbus_sdk::core::VERSION);
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if let [mode, uid, source, fingerprint] = args.as_slice()
         && mode == "--install-desktop-service"

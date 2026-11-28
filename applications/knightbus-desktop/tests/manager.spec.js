@@ -6,7 +6,7 @@ async function fixture(page,role='exporter') {
     window.fixture = {role,peer,peers:[peer],online:true,epoch:'9007199254740993',calls:[],devices:[{key:{id:'9007199254740995',generation:'18446744073709551615'},busy:false,shared:false,vendor:1133,product:49685,speed:2,class:0}],sessions:[],deny:false};
     window.__TAURI__ = {core:{invoke:async (command,args) => {
       const f=window.fixture;
-      if(command==='defaults') return {endpoint:'/test/control',localEndpoint:'/test/local-control',name:'Test Mac',address:'192.168.1.42'};
+      if(command==='defaults') return {version:'v0.1.0-512514d',endpoint:'/test/control',localEndpoint:'/test/local-control',name:'Test Mac',address:'192.168.1.42'};
       if(command==='quit_service') { f.quitCalls=(f.quitCalls||0)+1; if(f.quitFailure) throw f.quitFailure; f.quit=true; return; }
       if(command==='enable_capture') { f.captureCalls=(f.captureCalls||0)+1; if(f.captureFailure) throw f.captureFailure; f.captureReady=true; f.consentReady=true; f.role='idle'; return '/test/control'; }
       if(command==='start_service') {
@@ -36,6 +36,7 @@ async function fixture(page,role='exporter') {
         return {text:'done'};
       }
       const [op,...fields]=req.value;
+      if(op==='version') return {buildVersion:f.serviceVersion || 'v0.1.0-2229412'};
       if(op==='info') return {version:2,epoch:f.epoch};
       if(op==='list') {if(f.networkLoss) throw 'Unavailable: network disconnected';return {devices:f.devices};}
       if(op==='sessions') return {sessions:f.sessions.map(s=>s.id)};
@@ -698,4 +699,11 @@ test('local devices move between shared and available sections',async({page})=>{
   await page.getByRole('button',{name:'Confirm',exact:true}).click();
   await expect(page.locator('#shared-devices .device-card')).toHaveCount(0);
   await expect(page.locator('#physical .device-card')).toHaveCount(1);
+});
+
+test('app and service display their own product build versions',async ({page}) => {
+  await fixture(page);
+  await expect(page.locator('#app-version')).toHaveText('v0.1.0-512514d');
+  await settings(page);
+  await expect(page.locator('#service-version')).toHaveText('v0.1.0-2229412');
 });

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -25,11 +26,20 @@ def verify_driver(source):
 def run(*args, **kwargs):
     subprocess.run(args, check=True, cwd=ROOT, **kwargs)
 
+def product_version(binary):
+    """Use the built product's stamp, including when packaging with --skip-build."""
+    text = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True).stdout.strip()
+    match = re.fullmatch(r"KnightBus (v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-f]{7}|-unknown)?)", text)
+    if not match:
+        raise ValueError("The built CLI did not report a valid KnightBus version")
+    return match[1]
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--target-dir", required=True, type=Path)
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--release-version", action="store_true", help="Build an official version without a Git suffix; cargo --release alone remains a development build")
     parser.add_argument("--driver-package", type=Path, help="Prepared pinned usbip-win2 package with source/notices (otherwise downloaded automatically); requires SignTool")
     parser.add_argument("--sign", help="Developer ID Application identity for macOS release signing")
     parser.add_argument("--team-id", help="Ten-character Apple Team ID pinned into privileged helpers")
@@ -64,6 +74,7 @@ def main():
         if system != "Windows": parser.error("--driver-package is only supported on Windows")
         verify_driver(args.driver_package.resolve())
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    env["KNIGHTBUS_RELEASE"] = "1" if args.release_version else "0"
     env.pop("KNIGHTBUS_TEAM_ID", None)
     if args.team_id:
         env["KNIGHTBUS_TEAM_ID"] = args.team_id
@@ -83,6 +94,10 @@ def main():
     output.mkdir(parents=True)
     release = target / "release"
     suffix = ".exe" if system == "Windows" else ""
+    build_version = product_version(release / ("knightbus" + suffix))
+    if build_version != "v" + VERSION and not build_version.startswith("v" + VERSION + "-"):
+        raise ValueError("Built CLI and workspace package versions do not match")
+    (output / "BUILD_VERSION").write_text(build_version + "\n")
     for name in ("knightbus", "knightbusd"):
         shutil.copy2(release / (name + suffix), output)
     if system == "Darwin":
@@ -91,12 +106,16 @@ def main():
         executable = contents / "MacOS"
         executable.mkdir(parents=True)
         shutil.copy2(release / "knightbus-desktop", executable)
+        shutil.copy2(release / "knightbus", executable)
         shutil.copy2(release / "knightbusd", executable)
         shutil.copy2(release / "knightbus-launcher", executable)
         sign(executable / "knightbus-launcher")
+        sign(executable / "knightbus")
         sign(executable / "knightbusd")
         info = dict(CFBundleName="KnightBus", CFBundleDisplayName="KnightBus", CFBundleIdentifier="io.knightbus.desktop", CFBundleExecutable="knightbus-desktop", CFBundlePackageType="APPL", CFBundleIconFile="KnightBus.icns", CFBundleVersion=VERSION, CFBundleShortVersionString=VERSION, LSMinimumSystemVersion=MACOS_MINIMUM, NSHighResolutionCapable=True)
         info.update(plistlib.loads((ROOT / "applications/knightbus-desktop/Info.plist").read_bytes()))
+        info["CFBundleGetInfoString"] = f"KnightBus {build_version}"
+        info["KnightBusBuildVersion"] = build_version
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         resources = contents / "Resources"
         resources.mkdir()
@@ -136,7 +155,7 @@ def main():
         (output / "SHA256SUMS").write_text("\n".join(records) + "\n")
     checksums()
     if system == "Windows":
-        run("makensis", f"/DVERSION={VERSION}", f"/DPAYLOAD={output}", f"/DOUTPUT={output / 'KnightBus-Setup-x64.exe'}",
+        run("makensis", f"/DVERSION={VERSION}", f"/DBUILD_VERSION={build_version}", f"/DPAYLOAD={output}", f"/DOUTPUT={output / 'KnightBus-Setup-x64.exe'}",
             f"/DICON={ROOT / 'applications/knightbus-desktop/icons/icon.ico'}", str(ROOT / "tools/install/setup.nsi"))
         sign_windows(output / "KnightBus-Setup-x64.exe")
         checksums()

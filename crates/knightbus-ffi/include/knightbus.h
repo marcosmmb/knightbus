@@ -31,6 +31,8 @@ typedef struct KbBuffer KbBuffer;
  * 11 internal/panic, 12 cleanup (native resources still quarantined).
  */
 KB_API uint32_t kb_abi_version(void);
+/* Product build version: immutable NUL-terminated UTF-8; do not free. */
+KB_API const char *kb_version(void);
 KB_API uint16_t kb_control_version(void);
 KB_API uint16_t kb_embedded_open(uint32_t abi, const uint8_t *config, size_t len, KbHandle **out);
 KB_API uint16_t kb_service_open(uint32_t abi, const uint8_t *path, size_t len, KbHandle **out);

@@ -10,6 +10,7 @@ pub fn command(args: &[String]) -> Option<std::result::Result<(), Box<dyn std::e
             return Err("usage: manage SOCKET list|permissions DEVICE_ID GENERATION|grant DEVICE_ID GENERATION PEER|deny DEVICE_ID GENERATION PEER|shutdown".into());
         };
         let command = match (operation.as_str(), rest) {
+            ("version", []) => Command::Version,
             ("list", []) => Command::List,
             ("shutdown", []) => Command::Shutdown,
             ("permissions", [id, generation]) => Command::Permissions(key(id, generation)?),

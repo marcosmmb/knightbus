@@ -44,6 +44,7 @@ fn diagnostics_collects_forty_sessions_and_reports_missing_results() {
             let mut statuses = 0;
             let _ = connection.serve(&Cancellation::default(), |_, command, _| {
                 Ok(match command {
+                    Command::Version => Reply::Version(VERSION.into()),
                     Command::Info => Reply::Info {
                         version: CONTROL_VERSION,
                         epoch: 1,

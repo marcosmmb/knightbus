@@ -20,6 +20,7 @@ body { margin: 0; height: 100dvh; display: flex; flex-direction: column; overflo
 .brand { display: flex; gap: 12px; align-items: center; }
 .app-subtitle { font-size: 12px; color: var(--muted); margin: 2px 0 0; }
 .brand h1 { font-size: 22px; letter-spacing: -.5px; margin: 0; }
+.brand h1 small { font-size: 12px; font-weight: 400; color: var(--muted); letter-spacing: 0; margin-left: 6px; }
 main { width: 100%; max-width: 1240px; margin: 0 auto; padding: 0 32px 26px; display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .tabs { flex: none; display: flex; gap: 26px; border-bottom: 1px solid var(--border); padding-top: 10px; }
 .tabs button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--muted); padding: 17px 2px 14px; margin: 0; font-size: 14px; }

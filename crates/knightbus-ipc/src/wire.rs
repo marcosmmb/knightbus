@@ -38,6 +38,7 @@ const CMD_INSPECT: u8 = 13;
 const CMD_SESSIONS: u8 = 14;
 const CMD_UNSHARE: u8 = 15;
 const CMD_HOST: u8 = 16;
+const CMD_VERSION: u8 = 17;
 
 const REPLY_DONE: u8 = 0;
 const REPLY_DEVICES: u8 = 1;
@@ -49,6 +50,8 @@ const REPLY_INFO: u8 = 6;
 const REPLY_INSPECTION: u8 = 7;
 const REPLY_SESSIONS: u8 = 8;
 const REPLY_HOST: u8 = 9;
+const REPLY_VERSION: u8 = 10;
+const MAX_VERSION_BYTES: usize = 64;
 
 const STATE_ACQUIRING: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
@@ -85,6 +88,7 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>> {
     b.extend_from_slice(&request.deadline.to_le_bytes());
     let mut put = |tag: u8| b.push(tag);
     match &request.command {
+        Command::Version => put(CMD_VERSION),
         Command::Host(value) => {
             put(CMD_HOST);
             b.extend(serde_json::to_vec(value).map_err(|_| Error::Invalid)?);
@@ -209,6 +213,7 @@ pub fn decode_request(frame: &[u8]) -> Result<Request> {
     let id = r.u64()?;
     let deadline = r.u64()?;
     let command = match r.take::<1>()?[0] {
+        CMD_VERSION => Command::Version,
         CMD_HOST => {
             let value = serde_json::from_slice(r.0).map_err(|_| Error::Invalid)?;
             r.0 = &[];
@@ -272,6 +277,18 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
         Ok(reply) => {
             b.extend_from_slice(&STATUS_OK.to_le_bytes());
             match reply {
+                Reply::Version(version) => {
+                    if version.is_empty()
+                        || version.len() > MAX_VERSION_BYTES
+                        || !version
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    b.push(REPLY_VERSION);
+                    b.extend_from_slice(version.as_bytes());
+                }
                 Reply::Host(value) => {
                     b.push(REPLY_HOST);
                     b.extend(serde_json::to_vec(value).map_err(|_| Error::Invalid)?);
@@ -445,6 +462,22 @@ pub fn decode_response(frame: &[u8]) -> Result<Response> {
         Err(error)
     } else {
         Ok(match r.take::<1>()?[0] {
+            REPLY_VERSION => {
+                if r.0.is_empty()
+                    || r.0.len() > MAX_VERSION_BYTES
+                    || !r
+                        .0
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(b))
+                {
+                    return Err(Error::Invalid);
+                }
+                let version = std::str::from_utf8(r.0)
+                    .map_err(|_| Error::Invalid)?
+                    .to_owned();
+                r.0 = &[];
+                Reply::Version(version)
+            }
             REPLY_HOST => {
                 let value = serde_json::from_slice(r.0).map_err(|_| Error::Invalid)?;
                 r.0 = &[];

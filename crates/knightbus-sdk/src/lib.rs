@@ -8,6 +8,7 @@ mod importer;
 mod pairing;
 pub mod physical;
 mod policy;
+pub use knightbus_core::VERSION;
 pub use policy::{ATTACH_TIMEOUT_MS, CONTROL_POLL_INTERVAL, CONTROL_TIMEOUT_MS};
 mod runtime;
 pub use knightbus_core as core;

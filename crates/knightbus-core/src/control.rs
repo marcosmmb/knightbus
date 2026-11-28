@@ -15,6 +15,8 @@ pub enum Command {
     Host(crate::host::Request),
     /// Negotiate the contract and learn the host's monotonic clock and epoch.
     Info,
+    /// Read the host's product build version, independently of protocol negotiation.
+    Version,
     /// Authorized descriptor topology, without claiming the device.
     Inspect(DeviceKey),
     /// Snapshot of visible session IDs; fetch each with Status.
@@ -76,6 +78,8 @@ pub struct DeviceInfo {
 /// Control result, identical in direct and service hosts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
+    /// Product build version reported by the host serving this request.
+    Version(String),
     /// Host setup metadata; never includes private keys.
     Host(crate::host::Reply),
     /// Negotiation result; clocks are local to this host epoch.

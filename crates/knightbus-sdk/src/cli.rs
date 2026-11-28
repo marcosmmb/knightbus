@@ -10,7 +10,7 @@ use std::path::Path;
 const MAX_WATCH_SECONDS: u64 = 3_600;
 
 /// Command help for the unified KnightBus CLI.
-pub const HELP: &str = "Usage: knightbus COMMAND [ARGUMENTS]\n\nlocal-list | local-inspect REGISTRY_ID\nidentity STATE | fingerprint STATE | pair STATE CERT.der CONFIRMED_FINGERPRINT | unpair STATE FINGERPRINT\nmanage ENDPOINT info|list|sessions|inspect ID GENERATION|permissions ID GENERATION|share ID GENERATION PEER|grant ID GENERATION PEER|deny ID GENERATION PEER|unshare ID GENERATION|attach ID GENERATION|status EPOCH SERIAL|detach EPOCH SERIAL|forget EPOCH SERIAL|watch SECONDS|diagnostics OUTPUT|shutdown\ndiscover IMPORTER_CONFIG | browse SECONDS (mdns feature)\nHost setup (manage ENDPOINT): host-status | physical | physical-inspect GENERATION | enroll CERT_HEX FINGERPRINT | revoke FINGERPRINT | clear | browse\nIDs accept decimal or 0x-prefixed hex.";
+pub const HELP: &str = "KnightBus version: --version\nUsage: knightbus COMMAND [ARGUMENTS]\n\nlocal-list | local-inspect REGISTRY_ID\nidentity STATE | fingerprint STATE | pair STATE CERT.der CONFIRMED_FINGERPRINT | unpair STATE FINGERPRINT\nmanage ENDPOINT version|info|list|sessions|inspect ID GENERATION|permissions ID GENERATION|share ID GENERATION PEER|grant ID GENERATION PEER|deny ID GENERATION PEER|unshare ID GENERATION|attach ID GENERATION|status EPOCH SERIAL|detach EPOCH SERIAL|forget EPOCH SERIAL|watch SECONDS|diagnostics OUTPUT|shutdown\ndiscover IMPORTER_CONFIG | browse SECONDS (mdns feature)\nHost setup (manage ENDPOINT): host-status | physical | physical-inspect GENERATION | enroll CERT_HEX FINGERPRINT | revoke FINGERPRINT | clear | browse\nIDs accept decimal or 0x-prefixed hex.";
 /// Parse one management operation before opening an endpoint.
 pub fn command(args: &[String]) -> Result<Command> {
     let key = |id: &str, generation: &str| -> Result<DeviceKey> {
@@ -26,6 +26,7 @@ pub fn command(args: &[String]) -> Result<Command> {
         })
     };
     Ok(match args {
+        [c] if c == "version" => Command::Version,
         [c] if c == "host-status" => Command::Host(host::Request::Status),
         [c] if c == "physical" => Command::Host(host::Request::Physical),
         [c] if c == "clear" => Command::Host(host::Request::Clear),
@@ -63,6 +64,10 @@ pub fn command(args: &[String]) -> Result<Command> {
 }
 /// Execute explicit pairing, discovery or management; never captures a local device.
 pub fn run(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if matches!(args, [c] if c == "--version" || c == "-V" || c == "version") {
+        println!("KnightBus {VERSION}");
+        return Ok(());
+    }
     if args.is_empty() || matches!(args, [c] if c == "--help" || c == "help") {
         println!(
             "{HELP} Management timeout: {CONTROL_TIMEOUT_MS} ms; attach: {ATTACH_TIMEOUT_MS} ms."
@@ -152,7 +157,8 @@ pub fn run(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error
                     let reply = client
                         .request(command.clone(), CONTROL_TIMEOUT_MS)
                         .and_then(|reply| match (&command, &reply) {
-                            (Command::Info, Reply::Info { .. })
+                            (Command::Version, Reply::Version(_))
+                            | (Command::Info, Reply::Info { .. })
                             | (Command::Sessions, Reply::Sessions(_)) => Ok(reply),
                             (Command::Status(id), Reply::Session(session)) if *id == session.id => {
                                 Ok(reply)
@@ -166,6 +172,7 @@ pub fn run(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error
                     reply
                 };
                 let _ = collect(Command::Info);
+                let _ = collect(Command::Version);
                 if let Ok(Reply::Sessions(ids)) = collect(Command::Sessions) {
                     for id in ids {
                         let _ = collect(Command::Status(id));
@@ -225,12 +232,18 @@ pub fn format_reply(reply: &Reply) -> String {
         Reply::Host(value) => {
             let _ = writeln!(out, "{value:?}");
         }
+        Reply::Version(version) => {
+            let _ = writeln!(out, "version={version}");
+        }
         Reply::Info {
             version,
             epoch,
             now,
         } => {
-            let _ = writeln!(out, "version={version} epoch={epoch} monotonic_ms={now}");
+            let _ = writeln!(
+                out,
+                "control_version={version} epoch={epoch} monotonic_ms={now}"
+            );
         }
         Reply::Done => out.push_str("accepted=true\n"),
         Reply::Devices(devices) => {

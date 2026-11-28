@@ -19,8 +19,16 @@ spec = importlib.util.spec_from_file_location("package", ROOT / "tools/package.p
 package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(package)
 driver = package.windows_driver
+# Follow the workspace version; the commit is a fixed test fixture.
+TEST_BUILD_VERSION = f"v{package.VERSION}-512514d"
 
 class PackageTests(unittest.TestCase):
+    def setUp(self):
+        # These fixtures use byte placeholders, not runnable native binaries.
+        patcher = patch.object(package, "product_version", return_value=TEST_BUILD_VERSION)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_notarization_submits_all_shipped_macos_executables(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -67,10 +75,13 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(archive.with_suffix(".zip.sha256").read_text(),
                              f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
             contents = output / "KnightBus.app" / "Contents"
+            self.assertEqual((output / "BUILD_VERSION").read_text(), TEST_BUILD_VERSION + "\n")
             self.assertEqual((contents / "MacOS" / "knightbusd").read_bytes(), b"knightbusd")
+            self.assertEqual((contents / "MacOS" / "knightbus").read_bytes(), b"knightbus")
             self.assertEqual((contents / "MacOS" / "knightbus-launcher").read_bytes(), b"knightbus-launcher")
             self.assertEqual((output / "knightbus-launcher").read_bytes(), b"knightbus-launcher")
             info = plistlib.loads((contents / "Info.plist").read_bytes())
+            self.assertEqual(info["KnightBusBuildVersion"], TEST_BUILD_VERSION)
             self.assertIn("NSRemovableVolumesUsageDescription", info)
             self.assertTrue((contents / "Resources" / info["CFBundleIconFile"]).is_file())
 

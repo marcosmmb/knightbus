@@ -94,6 +94,9 @@ impl Service {
         if self.stop.is_cancelled() {
             return Err(Error::State);
         }
+        if matches!(command, Command::Version) {
+            return Ok(Reply::Version(VERSION.into()));
+        }
         if matches!(command, Command::Info) {
             return Ok(Reply::Info {
                 version: CONTROL_VERSION,

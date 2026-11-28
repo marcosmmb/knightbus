@@ -324,6 +324,7 @@ impl Managed for Host {
             return Err(Error::Deadline);
         }
         match command {
+            Command::Version => Ok(Reply::Version(VERSION.into())),
             Command::Info => Ok(Reply::Info {
                 version: CONTROL_VERSION,
                 epoch: self.epoch,

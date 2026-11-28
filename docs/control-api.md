@@ -8,6 +8,11 @@ provided engine/backend without introducing a second forwarding implementation.
 
 The current control schema is version 4; the independently versioned C ABI is 1.
 `Info` returns the control version, restart epoch and monotonic milliseconds.
+`Version` returns the product build, such as `v0.1.0-512514d`; it does not change
+the control or ABI version. Older hosts can reject this optional metadata command.
+The CLI exposes it as `knightbus manage ENDPOINT version`; `knightbus --version`
+reports the local executable instead. C callers can use `kb_version()` for the
+library's immutable NUL-terminated product version (do not free it).
 The SDK negotiates before exposing operations, translates relative timeout
 milliseconds to the host clock, and never automatically replays failed calls.
 `KnightBusControl::call` itself takes an absolute **host-clock** deadline. Do not
@@ -83,6 +88,7 @@ a session ID is `(u64 epoch, u64 serial)`; a peer fingerprint is 32 bytes.
 | 10 | Shutdown | none |
 | 11 | Permissions | device key |
 | 12 | Info | none |
+| 17 | Version | none |
 | 13 | Inspect | device key |
 | 14 | Sessions | none |
 | 15 | Unshare | device key |
@@ -99,6 +105,7 @@ the frame. A successful response then contains `u8 reply_tag` and its value.
 | 4 | Event | u8 present; if present: u64 sequence, u8 kind, u8 session-present, optional session ID |
 | 5 | Peers | u16 count, fingerprints (maximum 255) |
 | 6 | Info | u16 version, u64 epoch, u64 monotonic milliseconds |
+| 10 | Version | remaining payload: 1–64 ASCII alphanumeric, dot, hyphen or plus bytes |
 | 7 | Inspection | device key and descriptor topology (below) |
 | 8 | Sessions | u16 count, session IDs |
 
