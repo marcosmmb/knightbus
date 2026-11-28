@@ -14,8 +14,10 @@ GUEST_HOST = "10.0.2.2"  # QEMU user networking's host address.
 
 
 class NativeHost:
-    def __init__(self, root):
+    def __init__(self, root, listen_host="127.0.0.1", advertised_host=GUEST_HOST):
         self.root = root
+        self.listen_host = listen_host
+        self.advertised_host = advertised_host
         self.executable = Path("target/debug/knightbus-macos-exporter").resolve()
         self.state = root / "exporter-identity"
         self.management = root / "management" / "socket"
@@ -73,15 +75,15 @@ class NativeHost:
         subprocess.run(["sudo", "mkdir", "-m", "700", str(self.management.parent)],
                        check=True, timeout=COMMAND_SECONDS)
         self.exporter = self.launch("exporter.log", ["sudo", str(self.executable), "serve",
-            self.registry, f"127.0.0.1:{DATA_PORT}", f"127.0.0.1:{CONTROL_PORT}",
+            self.registry, f"{self.listen_host}:{DATA_PORT}", f"{self.listen_host}:{CONTROL_PORT}",
             str(self.state), fingerprint, "--capture", str(self.management)])
         deadline = time.monotonic() + COMMAND_SECONDS
         while time.monotonic() < deadline:
             if self.exporter.poll() is not None:
                 raise RuntimeError("Real exporter exited before TLS listeners became ready")
             if "usb=" in (self.root / "exporter.log").read_text():
-                return {"data": f"{GUEST_HOST}:{DATA_PORT}",
-                        "control": f"{GUEST_HOST}:{CONTROL_PORT}", "bus": self.bus}
+                return {"data": f"{self.advertised_host}:{DATA_PORT}",
+                        "control": f"{self.advertised_host}:{CONTROL_PORT}", "bus": self.bus}
             time.sleep(POLL_SECONDS)
         raise TimeoutError("Real exporter did not start its TLS listeners")
 
