@@ -57,9 +57,10 @@ def main():
             while time.monotonic() < deadline:
                 listing = subprocess.run([str(executable), "list"], capture_output=True, text=True, check=True, timeout=OPERATION_SECONDS).stdout
                 (root / "devices.txt").write_text(listing)
-                match = re.search(r"registry=(0x[0-9a-f]+).*vid=1209 pid=4b01", listing)
+                match = re.search(r"registry=(0x[0-9a-f]+) location=(0x[0-9a-f]+).*vid=1209 pid=4b01", listing)
                 if match:
                     registry = match[1]
+                    location = match[2]
                     break
                 if fixture.poll() is not None:
                     raise RuntimeError("Synthetic peripheral exited before enumeration")
@@ -84,7 +85,7 @@ def main():
                 raise TimeoutError("Exporter did not listen")
             with stream:
                 stream.settimeout(OPERATION_SECONDS)
-                bus = f"kb-{int(registry, 16):x}".encode()
+                bus = f"kb-{int(location, 16):016x}".encode()
                 stream.sendall(struct.pack("!HHI", USBIP_VERSION, IMPORT_REQUEST, 0) + bus.ljust(BUS_ID_BYTES, b"\0"))
                 version, operation, status = struct.unpack("!HHI", receive(stream, 8))
                 assert (version, operation, status) == (USBIP_VERSION, IMPORT_REPLY, 0), "Native capture must accept import"

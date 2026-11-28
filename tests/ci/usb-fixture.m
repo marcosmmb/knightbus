@@ -116,6 +116,7 @@ static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
 
 - (void)command:(IOUSBHostCIMessage)command host:(IOUSBHostControllerInterface *)host {
     IOUSBHostCIMessageType type = messageType(&command);
+    NSLog(@"command type=%u data0=%x data1=%llx", type, command.data0, command.data1);
     NSError *error = nil;
     BOOL success = NO;
     if ([host.controllerStateMachine inspectCommand:&command error:NULL]) {
@@ -173,6 +174,7 @@ static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
     uint8_t requestType = (setup & IOUSBHostCISetupTransferData1bmRequestType) >> IOUSBHostCISetupTransferData1bmRequestTypePhase;
     uint8_t request = (setup & IOUSBHostCISetupTransferData1bRequest) >> IOUSBHostCISetupTransferData1bRequestPhase;
     uint16_t value = (setup & IOUSBHostCISetupTransferData1wValue) >> IOUSBHostCISetupTransferData1wValuePhase;
+    NSLog(@"setup type=%02x request=%02x value=%04x", requestType, request, value);
     self.controlResponse = [NSData data];
     self.controlOffset = 0;
     self.controlOut = !(requestType & InDirection);
@@ -209,6 +211,7 @@ static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
         if (endpoint.endpointState != IOUSBHostCIEndpointStateActive || !message || !(message->control & IOUSBHostCIMessageControlValid)) return;
         NSUInteger length = 0;
         IOUSBHostCIMessageStatus status = IOUSBHostCIMessageStatusSuccess;
+        NSLog(@"transfer endpoint=%lu type=%u length=%u flags=%x", (unsigned long)endpoint.endpointAddress, messageType(message), message->data0, message->control);
         switch (messageType(message)) {
             case IOUSBHostCIMessageTypeSetupTransfer:
                 if (![self setup:message->data1]) status = IOUSBHostCIMessageStatusStallError;

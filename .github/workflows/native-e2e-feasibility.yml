@@ -1,7 +1,5 @@
 name: Native E2E feasibility
 on:
-  push:
-    branches: [ci/cross-platform-forwarding-e2e]
   workflow_dispatch:
 permissions:
   contents: read
