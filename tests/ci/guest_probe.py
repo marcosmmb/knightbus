@@ -9,6 +9,8 @@ import subprocess
 import threading
 import time
 
+from native_host import NativeHost
+
 HTTP_PORT = 39472
 GUEST_MEMORY_MIB = 4096
 GUEST_CPUS = 2
@@ -23,31 +25,55 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     completed = threading.Event()
     result = {"passed": False, "error": "Guest did not report a result"}
+    native = NativeHost(root) if os.environ.get("NATIVE_E2E") == "1" else None
+    configuration = {"mode": "native-driver-capability"}
+    if native:
+        try:
+            configuration = native.start()
+        except Exception:
+            native.close()
+            raise
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/config":
-                data = json.dumps({"mode": "native-driver-capability"}).encode()
+                data = json.dumps(configuration).encode()
             elif self.path == "/payload.zip":
                 data = (root / "payload.zip").read_bytes()
             else:
                 self.send_error(404)
                 return
             self.send_response(200)
+            self.send_header("Content-Type", "application/json" if self.path == "/config" else "application/zip")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
         def do_POST(self):
             nonlocal result
-            if self.path != "/result":
+            if self.path not in ("/result", "/enroll"):
                 self.send_error(404)
                 return
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_RESULT_BYTES:
                 self.send_error(413)
                 return
-            result = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+            incoming = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+            if self.path == "/enroll":
+                try:
+                    if not native:
+                        raise RuntimeError("Native exporter was not configured")
+                    response = json.dumps(native.enroll(incoming)).encode()
+                except Exception as error:
+                    self.send_error(500, str(error))
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
+            result = incoming
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"OK")
@@ -102,6 +128,13 @@ def main():
                     process.kill()
                     process.wait()
             server.shutdown()
+            if native:
+                try:
+                    native.close()
+                except Exception as error:
+                    result["passed"] = False
+                    result["error"] = str(error)
+                result.setdefault("assertions", []).extend(native.assertions)
     (root / "guest-result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)
     return 0 if result["passed"] else 1
