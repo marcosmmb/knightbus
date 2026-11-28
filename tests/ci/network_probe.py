@@ -46,11 +46,22 @@ def serve(directory):
 
     def echo(sock, datagram):
         while time.monotonic() < deadline:
+            peers = []
+            if datagram:
+                for path in directory.glob("punch-*.json"):
+                    peer = json.loads(path.read_text())
+                    peers.append(peer)
+                    sock.sendto(peer["token"].encode(), (peer["ip"], peer["port"]))
             try:
                 if datagram:
                     data, address = sock.recvfrom(BUFFER_BYTES)
                     if data == token.encode():
                         sock.sendto(data, address)
+                    for peer in peers:
+                        if data == peer["token"].encode():
+                            (directory / f"punched-{peer['name']}.json").write_text(json.dumps({
+                                "reachable": True, "observed_endpoint": address,
+                            }))
                 else:
                     conn, _ = sock.accept()
                     with conn:
@@ -101,6 +112,10 @@ def download_artifact(directory, peer, prefix):
 def probe(directory, peer):
     target = download_artifact(directory, peer, "endpoint")
     endpoint = json.loads((target / "endpoint.json").read_text())
+    endpoint["name"] = peer
+    temporary = directory / f"punch-{peer}.tmp"
+    temporary.write_text(json.dumps(endpoint))
+    temporary.replace(directory / f"punch-{peer}.json")
     address = (endpoint["ip"], endpoint["port"])
     payload = endpoint["token"].encode()
 
@@ -123,6 +138,8 @@ def probe(directory, peer):
         tcp = pool.submit(attempt, socket.SOCK_STREAM)
         udp = pool.submit(attempt, socket.SOCK_DGRAM)
         result = {"peer": peer, "tcp": tcp.result(), "udp": udp.result()}
+    punched = directory / f"punched-{peer}.json"
+    result["udp_simultaneous_fixed_port"] = json.loads(punched.read_text()) if punched.exists() else {"reachable": False}
     (directory / f"network-{peer}.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
 
