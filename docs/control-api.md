@@ -315,3 +315,26 @@ Unknown fields and trailing JSON are rejected. The management frame remains
 bounded independently by the existing binary transport limit. A response that
 cannot fit returns Exhausted. Raw transport credentials and USB payloads never
 appear in this facade.
+
+## Application importer ownership
+
+Idle-capable hosts accept `lease_import` with the same `fingerprint`, `usb`, and
+`control` fields as `import`, plus a nonzero decimal-string `token` and `ttl_ms`
+(1–15,000). It requires an idle host and an enrolled peer; it never adopts a
+standalone selection. It selects a runtime but attaches no devices. Older hosts
+reject the optional operation; callers must not fall back to persistent import.
+These host requests use the existing versioned JSON envelope and C ABI.
+
+`renew_import` takes the original token and TTL. Expired ownership cannot be
+revived. `release_import` takes the original token and requests shutdown of that
+selection, including pending attachments. An absent selection is an idempotent
+success; another owner or standalone selection is denied. Tokens distinguish
+application ownership within the authenticated local account, not separate users.
+
+The host expires ownership without an IPC connection and refuses new attachment
+at expiry. Native resources drain through the existing runtime; draining and
+quarantined selections remain unavailable until retirement. Restart never restores
+an activity. Applications should release explicitly on normal exit, renew before
+expiry and retain the same token after an ambiguous response. Pairing remains
+persistent and grants no device permission. Embedded hosts are already scoped to
+the owning handle; these operations address the independently-lived Service host.

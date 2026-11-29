@@ -90,6 +90,7 @@ impl Fixture {
         });
         *service.selected.lock().unwrap() = Some(Selection {
             runtime: Runtime::spawn(host.clone(), || Ok(())).unwrap(),
+            lease: None,
             config: Configuration {
                 state: root.clone(),
                 role: Role::Importer { peer },
@@ -216,4 +217,187 @@ fn unpaired_application_grants_are_denied_before_runtime_dispatch() {
         );
     }
     assert!(fixture.host.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn import_lease_validates_limits_and_exact_owner() {
+    for (token, ttl) in [
+        ("0", 1),
+        ("-1", 1),
+        ("1", 0),
+        ("1", host::MAX_IMPORT_LEASE_MS + 1),
+    ] {
+        assert!(ImportLease::new(token, ttl, 0).is_err());
+    }
+    let lease = ImportLease::new("18446744073709551615", host::MAX_IMPORT_LEASE_MS, 7).unwrap();
+    assert_eq!(lease.expires, host::MAX_IMPORT_LEASE_MS + 7);
+    assert_eq!(lease.owns("18446744073709551615"), Ok(()));
+    assert_eq!(lease.owns("1"), Err(Error::Denied));
+}
+
+#[test]
+fn importer_activity_never_adopts_standalone_selection() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    for request in [
+        host::Request::RenewImport {
+            token: "1".into(),
+            ttl_ms: 1000,
+        },
+        host::Request::ReleaseImport { token: "1".into() },
+    ] {
+        assert_eq!(
+            fixture
+                .service
+                .execute(ADMIN, Command::Host(request), u64::MAX),
+            Err(Error::Denied)
+        );
+    }
+    assert!(fixture.host.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn expired_importer_activity_rejects_renewal_and_admission_and_retires() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lease = Some(ImportLease {
+        token: 1,
+        expires: 0,
+    });
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::RenewImport {
+                token: "1".into(),
+                ttl_ms: 1000
+            }),
+            u64::MAX
+        ),
+        Err(Error::State)
+    );
+    assert_eq!(
+        fixture
+            .service
+            .execute(ADMIN, Command::Attach(vec![DEVICE]), u64::MAX),
+        Err(Error::State)
+    );
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+    assert!(!fixture.host.events.lock().unwrap().contains(&"attach"));
+}
+
+#[test]
+fn releasing_another_applications_importer_is_denied() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lease = Some(ImportLease {
+        token: 1,
+        expires: u64::MAX,
+    });
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::ReleaseImport { token: "2".into() }),
+            u64::MAX
+        ),
+        Err(Error::Denied)
+    );
+    assert!(fixture.host.events.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::ReleaseImport { token: "1".into() }),
+            u64::MAX
+        ),
+        Ok(Reply::Done)
+    );
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+}
+
+#[test]
+fn importer_activity_renewal_preserves_owner_and_extends_only_a_live_runtime() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    let (finish, finished) = mpsc::channel();
+    {
+        let mut selected = fixture.service.selected.lock().unwrap();
+        let selection = selected.as_mut().unwrap();
+        selection.runtime = Runtime::spawn(fixture.host.clone(), move || {
+            finished
+                .recv_timeout(TIMEOUT)
+                .map_err(|_| Error::Deadline)?;
+            Ok(())
+        })
+        .unwrap();
+        selection.lease = Some(ImportLease {
+            token: 17,
+            expires: u64::MAX,
+        });
+    }
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::RenewImport {
+                token: "18".into(),
+                ttl_ms: 1000,
+            }),
+            u64::MAX
+        ),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::RenewImport {
+                token: "17".into(),
+                ttl_ms: host::MAX_IMPORT_LEASE_MS,
+            }),
+            u64::MAX
+        ),
+        Ok(Reply::Done)
+    );
+    let selected = fixture.service.selected.lock().unwrap().clone().unwrap();
+    assert_eq!(selected.lease.as_ref().unwrap().token, 17);
+    assert!(selected.lease.unwrap().expires >= host::MAX_IMPORT_LEASE_MS);
+    finish.send(()).unwrap();
+}
+
+#[test]
+fn leased_import_refuses_to_replace_an_existing_runtime() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    let request = host::Request::LeaseImport {
+        fingerprint: security::display_fingerprint(fixture.peer),
+        usb: "127.0.0.1:3337".into(),
+        control: "127.0.0.1:3338".into(),
+        token: "42".into(),
+        ttl_ms: host::MAX_IMPORT_LEASE_MS,
+    };
+    let encoded = serde_json::to_vec(&serde_json::json!({"kind":"host","value":request})).unwrap();
+    let command = crate::json::command(&encoded).unwrap();
+    assert_eq!(
+        fixture.service.execute(ADMIN, command, u64::MAX),
+        Err(Error::State)
+    );
+    assert!(
+        fixture
+            .service
+            .selected
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .lease
+            .is_none()
+    );
 }

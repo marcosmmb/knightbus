@@ -23,6 +23,31 @@ const HEX_DIGITS_PER_BYTE: usize = 2;
 struct Selection {
     runtime: Runtime,
     config: Configuration,
+    lease: Option<ImportLease>,
+}
+/// Application ownership is independent of IPC connection lifetime.
+#[derive(Clone)]
+struct ImportLease {
+    token: u64,
+    expires: u64,
+}
+impl ImportLease {
+    fn new(token: &str, ttl_ms: u64, now: u64) -> Result<Self> {
+        let token = crate::config::number(token)?;
+        if token == 0 || ttl_ms == 0 || ttl_ms > host::MAX_IMPORT_LEASE_MS {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            token,
+            expires: now.saturating_add(ttl_ms),
+        })
+    }
+    fn owns(&self, token: &str) -> Result<()> {
+        if crate::config::number(token)? != self.token {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
 }
 #[cfg(feature = "mdns")]
 struct Presence {
@@ -115,6 +140,9 @@ impl Service {
                 request,
                 host::Request::Export { .. }
                     | host::Request::Import { .. }
+                    | host::Request::LeaseImport { .. }
+                    | host::Request::RenewImport { .. }
+                    | host::Request::ReleaseImport { .. }
                     | host::Request::Clear
                     | host::Request::Revoke { .. }
             );
@@ -168,6 +196,17 @@ impl Service {
                 _ => Err(Error::State),
             };
         };
+        let now = self.clock.elapsed().as_millis() as u64;
+        if selection
+            .lease
+            .as_ref()
+            .is_some_and(|lease| now >= lease.expires)
+        {
+            selection.runtime.shutdown();
+            if matches!(command, Command::Attach(_)) {
+                return Err(Error::State);
+            }
+        }
         let mut endpoint = selection.runtime.endpoint();
         let remaining = deadline.saturating_sub(self.clock.elapsed().as_millis() as u64);
         let native_deadline = endpoint.now().saturating_add(remaining);
@@ -325,6 +364,47 @@ impl Service {
                     role: Role::Importer { peer },
                 };
                 self.select(selected, config)
+            }
+            host::Request::LeaseImport {
+                fingerprint,
+                usb,
+                control,
+                token,
+                ttl_ms,
+            } => {
+                let lease =
+                    ImportLease::new(&token, ttl_ms, self.clock.elapsed().as_millis() as u64)?;
+                self.setup(
+                    host::Request::Import {
+                        fingerprint,
+                        usb,
+                        control,
+                    },
+                    selected,
+                )?;
+                selected.as_mut().ok_or(Error::Internal)?.lease = Some(lease);
+                Ok(Reply::Done)
+            }
+            host::Request::RenewImport { token, ttl_ms } => {
+                let now = self.clock.elapsed().as_millis() as u64;
+                let replacement = ImportLease::new(&token, ttl_ms, now)?;
+                let selection = selected.as_mut().ok_or(Error::NotFound)?;
+                let lease = selection.lease.as_mut().ok_or(Error::Denied)?;
+                lease.owns(&token)?;
+                if now >= lease.expires || selection.runtime.stopped() {
+                    return Err(Error::State);
+                }
+                *lease = replacement;
+                Ok(Reply::Done)
+            }
+            host::Request::ReleaseImport { token } => {
+                if let Some(selection) = selected.as_mut() {
+                    let lease = selection.lease.as_mut().ok_or(Error::Denied)?;
+                    lease.owns(&token)?;
+                    lease.expires = 0;
+                    selection.runtime.shutdown();
+                }
+                Ok(Reply::Done)
             }
             host::Request::Clear => {
                 Self::clear(selected)?;
@@ -499,6 +579,7 @@ impl Service {
         *selected = Some(Selection {
             runtime: Runtime::start(&config)?,
             config,
+            lease: None,
         });
         Ok(Reply::Done)
     }
@@ -528,12 +609,33 @@ impl Service {
         *selected = None;
         Ok(())
     }
+    /// Expire abandoned activities even when no management connection remains.
+    fn retire_import(&self) -> Result<()> {
+        let Ok(_change) = self.selection_changes.try_lock() else {
+            return Ok(());
+        };
+        let mut selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
+        let now = self.clock.elapsed().as_millis() as u64;
+        if let Some(selection) = selected.as_ref()
+            && selection
+                .lease
+                .as_ref()
+                .is_some_and(|lease| now >= lease.expires)
+        {
+            selection.runtime.shutdown();
+            // Clear refuses draining/quarantined resources. Keep ownership until retired.
+            Self::clear(&mut selected)?;
+            *self.selected.lock().map_err(|_| Error::Internal)? = selected;
+        }
+        Ok(())
+    }
     /// Serve bounded authenticated connections; clients never own this host's lifetime.
     pub fn serve(&self, listener: &Listener) -> Result<()> {
         let result = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             while !self.stop.is_cancelled() {
                 let _ = self.refresh_presence();
+                let _ = self.retire_import();
                 if let Ok(selected) = self.selected.try_lock()
                     && let Some(selection) = selected.as_ref()
                 {
