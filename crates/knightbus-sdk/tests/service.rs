@@ -348,3 +348,56 @@ fn pin_pairing_is_local_only_cancelable_and_never_selects_a_usb_role() {
     assert_eq!(status.role, host::Role::Idle);
     assert!(status.pin_pairing);
 }
+
+#[test]
+fn sdk_paces_bursts_and_expired_deadlines_never_reach_the_service() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = Fixture::new();
+    #[cfg(unix)]
+    let endpoint = root.0.join("socket");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\kb-pacing-{}",
+        knightbus_transport::security::epoch().unwrap()
+    ));
+    let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let worker = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let connection = loop {
+            if let Some(connection) = listener.accept().unwrap() {
+                break connection;
+            }
+            assert!(std::time::Instant::now() < end);
+        };
+        let _ = connection.serve(
+            &ipc::local::Cancellation::default(),
+            |_, command, _| match command {
+                Command::Info => Ok(Reply::Info {
+                    version: CONTROL_VERSION,
+                    epoch: 1,
+                    now: 0,
+                }),
+                Command::List => {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Ok(Reply::Devices(vec![]))
+                }
+                _ => Err(Error::Invalid),
+            },
+        );
+    });
+    let mut client = Client::connect(&endpoint).unwrap();
+    assert_eq!(client.request(Command::List, 0), Err(Error::Deadline));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    // More than a complete daemon rate window, with no application sleeps.
+    for _ in 0..40 {
+        assert_eq!(
+            client.request(Command::List, TIMEOUT_MS),
+            Ok(Reply::Devices(vec![]))
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 40);
+    drop(client);
+    worker.join().unwrap();
+}

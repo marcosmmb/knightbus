@@ -21,6 +21,9 @@ const GROUP_OTHER_WRITE: u32 = 0o022;
 const ACCEPT_TIMEOUT: Duration = Duration::from_millis(100);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const REQUESTS_PER_WINDOW: u32 = 32;
+/// Conservative client spacing, rounded up to stay below the service window limit.
+pub const REQUEST_SPACING: Duration =
+    Duration::from_millis((RATE_WINDOW.as_millis() as u64).div_ceil(REQUESTS_PER_WINDOW as u64));
 const IO_WORKERS: usize = 1;
 #[cfg(windows)]
 const PIPE_PREFIX: &str = r"\\.\pipe\";

@@ -341,3 +341,68 @@ an activity. Applications should release explicitly on normal exit, renew before
 expiry and retain the same token after an ambiguous response. Pairing remains
 persistent and grants no device permission. Embedded hosts are already scoped to
 the owning handle; these operations address the independently-lived Service host.
+
+## Application activities
+
+The optional activity facade (`kb_activity_version() == KB_ACTIVITY_VERSION`,
+currently 1) composes the existing management contract in `knightbus-sdk`.
+It does not introduce a second USB transport or change the daemon wire version.
+Use one dedicated serialized `kb_service_open` handle per activity against an
+idle-capable service. The underlying host must support administration requests. Call
+`kb_activity_json(handle, version, json, length, timeout_ms, cancelled, context, &reply)`;
+`timeout_ms` bounds **each** underlying operation, including client-side pacing,
+and must be between 1 and 3000 ms. A complete setup can take several operations.
+The optional synchronous cancellation probe runs between operations, is never
+retained, and must not throw or reenter the handle. A cancelled or failed workflow
+attempts release of its owned resources before returning the original error.
+
+Exporter setup accepts an independently authenticated public identity and an
+explicit list of remembered physical selectors:
+
+```json
+{"operation":"begin_export","peer":{"certificate":"DER_HEX","fingerprint":"SHA256_HEX"},"devices":[{"id":"123","vendor":1133,"product":49685}],"usb":"0.0.0.0:3337","control":"0.0.0.0:3338"}
+```
+
+The SDK resolves each selector against the current OS incarnation, checks the
+model and descriptor access, prepares idle exports, and grants only those devices.
+At most `KB_MAX_ACTIVITY_DEVICES` devices may be selected. Existing shared or busy
+devices are not adopted. This API does not accept storage-unmount/privacy consent;
+storage requires the separate explicit export workflow. A successful stop revokes
+the activity's grants; an idle prepared exporter can be reused by a later activity.
+
+Importer setup reserves an idle importer without attaching devices yet:
+
+```json
+{"operation":"begin_import","peer":{"certificate":"DER_HEX","fingerprint":"SHA256_HEX"},"usb":"192.0.2.10:3337","control":"192.0.2.10:3338"}
+```
+
+Both begin operations return `{"active":true,"identity":{...},"sessions":[]}`.
+The local identity can be returned over the application's authenticated channel.
+The application, not KnightBus, must authenticate that channel and bind the
+addresses to its peer. Certificate syntax and matching fingerprints alone do not
+authenticate the source of an identity. `kb_identity_validate` exposes that same
+bounded identity validation without contacting a service or enrolling a peer.
+
+Call `{"operation":"poll"}` every two or three seconds while the application
+activity remains alive. The SDK renews ownership before slow operation batches,
+waits for initial exporter availability, attaches eligible authorized devices up
+to the importer capacity, and returns their current sessions. It never retries an
+ambiguous attach or reattaches the same device ID after a generation change within
+one activity. Failed renewal or native cleanup stops the activity. Tokens are
+random, private to the SDK handle, and retained through ambiguous failures.
+
+Call `{"operation":"stop"}` on normal completion; success returns
+`{"active":false}`. Closing the handle also attempts release. No autonomous
+renewal thread runs in the daemon or SDK: if the application stops polling, the
+existing daemon-enforced leases expire. Release acknowledges revocation, not
+completed native retirement. Persistent peer enrollment remains separate from
+activity grants and is not revoked on stop.
+
+The optional C++17 [wrapper](../crates/knightbus-ffi/include/knightbus.hpp) provides
+`knightbus::sdk::client` with absolute-path loading, ABI/facade negotiation,
+exception-safe buffer ownership, and synchronous cancellation. It has no Qt or JSON
+library dependency; applications encode requests and decode returned UTF-8 JSON.
+The library remains resident for Rust thread-local cleanup. Distribute both
+`knightbus.h` and `knightbus.hpp` when supplying SDK headers. Raw and activity SDK
+service calls are paced centrally against the IPC request limit; applications
+should not add fixed sleeps or automatically retry failed mutations.
