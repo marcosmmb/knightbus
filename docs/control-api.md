@@ -333,7 +333,10 @@ application ownership within the authenticated local account, not separate users
 
 The host expires ownership without an IPC connection and refuses new attachment
 at expiry. Native resources drain through the existing runtime; draining and
-quarantined selections remain unavailable until retirement. Restart never restores
+quarantined selections remain unavailable until retirement. The listener continues
+accepting management connections while the runtime worker finishes. Subscription
+IDs from a retired runtime cannot poll or unsubscribe a replacement runtime's
+subscriptions; clients must subscribe again after reselection. Restart never restores
 an activity. Applications should release explicitly on normal exit, renew before
 expiry and retain the same token after an ambiguous response. Pairing remains
 persistent and grants no device permission. Embedded hosts are already scoped to

@@ -174,6 +174,16 @@ impl Runtime {
     pub fn stopped(&self) -> bool {
         self.0.stop.is_cancelled()
     }
+    /// Whether joining can complete without waiting for the background worker.
+    pub(crate) fn finished(&self) -> Result<bool> {
+        Ok(self
+            .0
+            .worker
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished))
+    }
     /// Obtain the bounded metadata audit, with explicit overflow records.
     pub fn audit(&self) -> Option<Audit> {
         self.0.host.audit()

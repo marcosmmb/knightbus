@@ -8,8 +8,12 @@ use crate::{
 };
 use knightbus_transport::security::{self, Store};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +28,8 @@ struct Selection {
     runtime: Runtime,
     config: Configuration,
     lease: Option<ImportLease>,
+    /// Service IDs map only to subscriptions in this runtime, including across clones.
+    subscriptions: Arc<Mutex<BTreeMap<u64, u64>>>,
 }
 /// Application ownership is independent of IPC connection lifetime.
 #[derive(Clone)]
@@ -64,6 +70,7 @@ pub struct Service {
     epoch: u64,
     selected: Mutex<Option<Selection>>,
     selection_changes: Mutex<()>,
+    subscription: AtomicU64,
     stop: Cancellation,
     #[cfg(feature = "mdns")]
     presence: Mutex<Option<Presence>>,
@@ -84,6 +91,7 @@ impl Service {
             epoch: security::epoch()?,
             selected: Mutex::new(None),
             selection_changes: Mutex::new(()),
+            subscription: AtomicU64::new(0),
             stop: Cancellation::default(),
             #[cfg(feature = "mdns")]
             presence: Mutex::new(None),
@@ -210,7 +218,46 @@ impl Service {
         let mut endpoint = selection.runtime.endpoint();
         let remaining = deadline.saturating_sub(self.clock.elapsed().as_millis() as u64);
         let native_deadline = endpoint.now().saturating_add(remaining);
-        endpoint.execute(caller, command, native_deadline)
+        match command {
+            Command::Subscribe => {
+                // Never reuse an ID, even after the originating runtime is retired.
+                let id = self
+                    .subscription
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                    .map_err(|_| Error::Exhausted)?
+                    + 1;
+                let mut subscriptions = selection
+                    .subscriptions
+                    .lock()
+                    .map_err(|_| Error::Internal)?;
+                let Reply::Subscription(native) =
+                    endpoint.execute(caller, Command::Subscribe, native_deadline)?
+                else {
+                    return Err(Error::Internal);
+                };
+                subscriptions.insert(id, native);
+                Ok(Reply::Subscription(id))
+            }
+            Command::Poll(id) | Command::Unsubscribe(id) => {
+                let mut subscriptions = selection
+                    .subscriptions
+                    .lock()
+                    .map_err(|_| Error::Internal)?;
+                let native = *subscriptions.get(&id).ok_or(Error::Denied)?;
+                let release = matches!(command, Command::Unsubscribe(_));
+                let command = if release {
+                    Command::Unsubscribe(native)
+                } else {
+                    Command::Poll(native)
+                };
+                let reply = endpoint.execute(caller, command, native_deadline)?;
+                if release {
+                    subscriptions.remove(&id);
+                }
+                Ok(reply)
+            }
+            _ => endpoint.execute(caller, command, native_deadline),
+        }
     }
     fn setup(&self, request: host::Request, selected: &mut Option<Selection>) -> Result<Reply> {
         let store = Store::open_enrollment(&self.state)?;
@@ -580,6 +627,7 @@ impl Service {
             runtime: Runtime::start(&config)?,
             config,
             lease: None,
+            subscriptions: Default::default(),
         });
         Ok(Reply::Done)
     }
@@ -623,6 +671,11 @@ impl Service {
                 .is_some_and(|lease| now >= lease.expires)
         {
             selection.runtime.shutdown();
+            // Cancellation and closed sessions do not imply that the worker has exited.
+            // Keep the listener responsive while it finishes native cleanup.
+            if !selection.runtime.finished()? {
+                return Ok(());
+            }
             // Clear refuses draining/quarantined resources. Keep ownership until retired.
             Self::clear(&mut selected)?;
             *self.selected.lock().map_err(|_| Error::Internal)? = selected;

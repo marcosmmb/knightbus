@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::{ADMIN, Managed};
-use std::sync::{Arc, mpsc};
+use std::{collections::BTreeSet, sync::mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const BLOCKED_WINDOW: Duration = Duration::from_millis(100);
@@ -17,6 +17,7 @@ struct Gate {
 struct Host {
     gate: Mutex<Option<Gate>>,
     events: Mutex<Vec<&'static str>>,
+    subscriptions: Mutex<BTreeSet<u64>>,
 }
 impl Managed for Host {
     fn execute(&self, _: Caller, command: Command, _: u64) -> Result<Reply> {
@@ -39,6 +40,26 @@ impl Managed for Host {
                 now: 0,
             }),
             Command::Sessions => Ok(Reply::Sessions(vec![])),
+            Command::Subscribe => {
+                let mut subscriptions = self.subscriptions.lock().unwrap();
+                let id = subscriptions.last().copied().unwrap_or(0) + 1;
+                subscriptions.insert(id);
+                Ok(Reply::Subscription(id))
+            }
+            Command::Poll(id) => {
+                if self.subscriptions.lock().unwrap().contains(&id) {
+                    Ok(Reply::Event(None))
+                } else {
+                    Err(Error::Denied)
+                }
+            }
+            Command::Unsubscribe(id) => {
+                if self.subscriptions.lock().unwrap().remove(&id) {
+                    Ok(Reply::Done)
+                } else {
+                    Err(Error::Denied)
+                }
+            }
             Command::Authorize { .. } => {
                 self.events.lock().unwrap().push("grant");
                 Ok(Reply::Done)
@@ -87,10 +108,15 @@ impl Fixture {
                 release: wait,
             })),
             events: Mutex::new(vec![]),
+            subscriptions: Mutex::new(BTreeSet::new()),
         });
+        let runtime = Runtime::spawn(host.clone(), || Ok(())).unwrap();
+        // Most tests need a retired worker, not a race with its immediate exit.
+        runtime.join().unwrap();
         *service.selected.lock().unwrap() = Some(Selection {
-            runtime: Runtime::spawn(host.clone(), || Ok(())).unwrap(),
+            runtime,
             lease: None,
+            subscriptions: Default::default(),
             config: Configuration {
                 state: root.clone(),
                 role: Role::Importer { peer },
@@ -400,4 +426,151 @@ fn leased_import_refuses_to_replace_an_existing_runtime() {
             .lease
             .is_none()
     );
+}
+
+#[test]
+fn stale_connection_cannot_poll_or_remove_replacement_subscriptions() {
+    use crate::ipc::local::Client;
+
+    fn connect(
+        path: &Path,
+        listener: &Listener,
+        service: Arc<Service>,
+    ) -> (Client, std::thread::JoinHandle<Result<()>>) {
+        let client = Client::connect(path).unwrap();
+        let end = Instant::now() + TIMEOUT;
+        let connection = loop {
+            if let Some(connection) = listener.accept().unwrap() {
+                break connection;
+            }
+            assert!(Instant::now() < end);
+        };
+        let worker = std::thread::spawn(move || {
+            connection.serve(&service.stop, |caller, command, deadline| {
+                service.execute(caller, command, deadline)
+            })
+        });
+        (client, worker)
+    }
+
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    #[cfg(unix)]
+    let path = fixture.root.join("sock");
+    #[cfg(windows)]
+    let path = PathBuf::from(format!(
+        r"\\.\pipe\kb-subscriptions-{}",
+        security::epoch().unwrap()
+    ));
+    let listener = Listener::bind(&path).unwrap();
+    let (mut old, old_worker) = connect(&path, &listener, fixture.service.clone());
+    let Reply::Subscription(old_id) = old.call(Command::Subscribe, u64::MAX).unwrap() else {
+        panic!("expected a subscription");
+    };
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lease = Some(ImportLease {
+        token: 1,
+        expires: 0,
+    });
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+
+    let (replacement, _, _) = Fixture::new(Command::Version);
+    *fixture.service.selected.lock().unwrap() = replacement.service.selected.lock().unwrap().take();
+    let (mut current, current_worker) = connect(&path, &listener, fixture.service.clone());
+    let Reply::Subscription(current_id) = current.call(Command::Subscribe, u64::MAX).unwrap()
+    else {
+        panic!("expected a subscription");
+    };
+    // Both native hosts allocated the same ID; their service IDs must differ.
+    assert_eq!(
+        *fixture.host.subscriptions.lock().unwrap(),
+        *replacement.host.subscriptions.lock().unwrap()
+    );
+    assert_ne!(old_id, current_id);
+    assert_eq!(
+        old.call(Command::Poll(old_id), u64::MAX),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        old.call(Command::Poll(current_id), u64::MAX),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        old.call(Command::Unsubscribe(old_id), u64::MAX),
+        Err(Error::Denied)
+    );
+    drop(old);
+    assert_eq!(old_worker.join().unwrap(), Err(Error::Unavailable));
+    assert_eq!(
+        current.call(Command::Poll(current_id), u64::MAX),
+        Ok(Reply::Event(None))
+    );
+    drop(current);
+    assert_eq!(current_worker.join().unwrap(), Err(Error::Unavailable));
+    assert!(replacement.host.subscriptions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn exhausted_service_subscription_ids_do_not_allocate_native_subscriptions() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    fixture
+        .service
+        .subscription
+        .store(u64::MAX, Ordering::Relaxed);
+    assert_eq!(
+        fixture.service.execute(ADMIN, Command::Subscribe, u64::MAX),
+        Err(Error::Exhausted)
+    );
+    assert!(fixture.host.subscriptions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn expired_importer_retirement_waits_for_worker_without_blocking() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    let (finish, finished) = mpsc::channel();
+    let runtime = Runtime::spawn(fixture.host.clone(), move || {
+        finished.recv_timeout(TIMEOUT).map_err(|_| Error::Deadline)
+    })
+    .unwrap();
+    {
+        let mut selected = fixture.service.selected.lock().unwrap();
+        let selection = selected.as_mut().unwrap();
+        selection.runtime = runtime.clone();
+        selection.lease = Some(ImportLease {
+            token: 1,
+            expires: 0,
+        });
+    }
+    let (done, completed) = mpsc::channel();
+    let service = fixture.service.clone();
+    let retiring = std::thread::spawn(move || {
+        done.send(service.retire_import()).unwrap();
+    });
+    let result = completed.recv_timeout(BLOCKED_WINDOW);
+    let retained = fixture.service.selected.lock().unwrap().is_some();
+    let responsive = fixture.service.selection_changes.try_lock().is_ok();
+    let stopped = runtime.stopped();
+    // Always release the worker before assertions, including on regression.
+    finish.send(()).unwrap();
+    retiring.join().unwrap();
+    assert_eq!(result, Ok(Ok(())), "retirement waited for the worker");
+    assert!(
+        retained,
+        "selection must stay occupied until the worker exits"
+    );
+    assert!(responsive, "retirement held the selection change lock");
+    assert!(stopped, "retirement must still request shutdown");
+    let end = Instant::now() + TIMEOUT;
+    while !runtime.finished().unwrap() {
+        assert!(Instant::now() < end, "worker did not finish");
+        std::thread::yield_now();
+    }
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
 }
