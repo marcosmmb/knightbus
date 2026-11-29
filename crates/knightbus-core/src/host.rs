@@ -69,6 +69,13 @@ pub enum Request {
         #[serde(default)]
         announce: bool,
     },
+    /// Validate the listener pair of a prepared exporter without recapturing it.
+    CheckExport {
+        /// Required USB listener address.
+        usb: String,
+        /// Required control listener address.
+        control: String,
+    },
     /// Select a paired exporter. Does not attach anything.
     Import {
         /// Paired exporter fingerprint.

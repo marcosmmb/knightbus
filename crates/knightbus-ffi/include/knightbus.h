@@ -65,6 +65,8 @@ KB_API uint16_t kb_call_json(KbHandle *, uint32_t json_version, const uint8_t *j
                              size_t len, uint64_t timeout_ms, KbBuffer **out);
 /* Application activities are independent from the raw JSON facade. Each handle
  * owns at most one. timeout_ms bounds EACH management call (1..3000 ms).
+ * Export setup/poll require 3000 + (device_count + 1) * timeout_ms
+ * below the 15000 ms lease; use 1000 ms for eight devices.
  * The optional synchronous cancellation callback runs between calls, never
  * under engine locks. It must not throw or reenter the handle; return nonzero
  * to cancel. Nothing retains the callback or its context. Close attempts release;

@@ -351,7 +351,11 @@ Use one dedicated serialized `kb_service_open` handle per activity against an
 idle-capable service. The underlying host must support administration requests. Call
 `kb_activity_json(handle, version, json, length, timeout_ms, cancelled, context, &reply)`;
 `timeout_ms` bounds **each** underlying operation, including client-side pacing,
-and must be between 1 and 3000 ms. A complete setup can take several operations.
+and must be between 1 and 3000 ms. The IPC budget covers pacing, writing and
+reading the entire response; a partial response does not restart the timer.
+A timeout after dispatch is ambiguous: setup may already have committed. Inspect
+state through a new connection before deciding whether to retry a mutation.
+A complete setup can take several operations.
 The optional synchronous cancellation probe runs between operations, is never
 retained, and must not throw or reenter the handle. A cancelled or failed workflow
 attempts release of its owned resources before returning the original error.
@@ -365,10 +369,18 @@ explicit list of remembered physical selectors:
 
 The SDK resolves each selector against the current OS incarnation, checks the
 model and descriptor access, prepares idle exports, and grants only those devices.
-At most `KB_MAX_ACTIVITY_DEVICES` devices may be selected. Existing shared or busy
+At most `KB_MAX_ACTIVITY_DEVICES` devices may be selected. For an exporter with
+`N` devices, both setup and polling require
+`3000 + (N + 1) * timeout_ms < 15000` so a complete
+renewal pass and one intervening operation fit within the lease. Unsafe budgets
+return `Invalid`; setup rejects them before pairing or capture. Use a 1000 ms
+per-call timeout for eight devices (2000 ms allows at most four, and 3000 ms at
+most two). Existing shared or busy
 devices are not adopted. This API does not accept storage-unmount/privacy consent;
 storage requires the separate explicit export workflow. A successful stop revokes
-the activity's grants; an idle prepared exporter can be reused by a later activity.
+the activity's grants; an idle prepared exporter can be reused by a later activity
+only when both listener addresses match. The idempotent host `check_export`
+operation validates that pair without recapturing devices.
 
 Importer setup reserves an idle importer without attaching devices yet:
 

@@ -105,7 +105,12 @@ impl Client {
             return Err(Error::Deadline);
         }
         std::thread::sleep(delay);
-        let result = self.control.call(command, deadline);
+        let remaining = deadline.saturating_sub(self.clock.deadline(0));
+        let result = self.control.call_with_timeout(
+            command,
+            deadline,
+            std::time::Duration::from_millis(remaining),
+        );
         // Space from completion: a delayed server response must not compress
         // the next arrival into the same service rate window.
         self.next_request = Instant::now() + ipc::local::REQUEST_SPACING;

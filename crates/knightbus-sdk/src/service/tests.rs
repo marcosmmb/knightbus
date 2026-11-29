@@ -571,3 +571,76 @@ fn expired_importer_retirement_waits_for_worker_without_blocking() {
     fixture.service.retire_import().unwrap();
     assert!(fixture.service.selected.lock().unwrap().is_none());
 }
+
+#[test]
+fn prepared_export_checks_both_listeners_without_touching_the_backend() {
+    let (fixture, _, _) = Fixture::new(Command::Sessions);
+    let check = |usb: &str, control: &str| {
+        Command::Host(host::Request::CheckExport {
+            usb: usb.into(),
+            control: control.into(),
+        })
+    };
+    let matching = check("127.0.0.1:3337", "127.0.0.1:3338");
+    // An importer cannot satisfy the check, even with matching addresses.
+    assert_eq!(
+        fixture.service.execute(ADMIN, matching.clone(), u64::MAX),
+        Err(Error::State)
+    );
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .config
+        .role = Role::Exporter {
+        registry: 1,
+        capture: true,
+        storage_unmounted: false,
+        grants: vec![],
+    };
+    for command in [
+        check("0.0.0.0:3337", "127.0.0.1:3338"),
+        check("127.0.0.1:3337", "0.0.0.0:3338"),
+    ] {
+        assert_eq!(
+            fixture.service.execute(ADMIN, command, u64::MAX),
+            Err(Error::State)
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            fixture.service.execute(ADMIN, matching.clone(), u64::MAX),
+            Ok(Reply::Done)
+        );
+    }
+    assert!(fixture.host.events.lock().unwrap().is_empty());
+    fixture.service.selected.lock().unwrap().take();
+    assert_eq!(
+        fixture.service.execute(ADMIN, matching, u64::MAX),
+        Err(Error::State)
+    );
+}
+
+#[test]
+fn synchronous_setup_overrun_reports_deadline_and_keeps_committed_state() {
+    let (fixture, entered, release) = Fixture::new(Command::Sessions);
+    let service = fixture.service.clone();
+    let worker = std::thread::spawn(move || {
+        let deadline =
+            service.clock.elapsed().as_millis() as u64 + BLOCKED_WINDOW.as_millis() as u64;
+        service.execute(ADMIN, Command::Host(host::Request::Clear), deadline)
+    });
+    entered.recv_timeout(TIMEOUT).unwrap();
+    std::thread::sleep(BLOCKED_WINDOW);
+    release.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), Err(Error::Deadline));
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+    // Explicit retirement and the final Runtime drop both request shutdown.
+    assert_eq!(
+        *fixture.host.events.lock().unwrap(),
+        vec!["shutdown", "shutdown"]
+    );
+}

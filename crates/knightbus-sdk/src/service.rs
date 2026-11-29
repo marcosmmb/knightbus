@@ -114,6 +114,15 @@ impl Service {
     }
     /// Execute the shared control contract with trusted local authority.
     pub fn execute(&self, caller: Caller, command: Command, deadline: u64) -> Result<Reply> {
+        let result = self.execute_inner(caller, command, deadline);
+        // Setup may have committed while a synchronous backend call was running.
+        // Keep that state, but never report late success or replay the mutation.
+        if self.clock.elapsed().as_millis() as u64 >= deadline {
+            return Err(Error::Deadline);
+        }
+        result
+    }
+    fn execute_inner(&self, caller: Caller, command: Command, deadline: u64) -> Result<Reply> {
         if !caller.administrator {
             return Err(Error::Denied);
         }
@@ -390,6 +399,16 @@ impl Service {
                 } else {
                     self.select(selected, config)
                 }
+            }
+            host::Request::CheckExport { usb, control } => {
+                let selection = selected.as_ref().ok_or(Error::State)?;
+                if !matches!(selection.config.role, Role::Exporter { .. })
+                    || selection.config.usb != address(&usb)?
+                    || selection.config.control != address(&control)?
+                {
+                    return Err(Error::State);
+                }
+                Ok(Reply::Done)
             }
             host::Request::Import {
                 fingerprint,

@@ -145,18 +145,32 @@ struct State {
 }
 impl State {
     fn renew(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        if let Some(renewed) = &mut self.importer {
-            if due(*renewed, ctx)? {
-                let started = (ctx.now)();
-                ctx.request(Command::Host(host::Request::RenewImport {
-                    token: self.token.to_string(),
-                    ttl_ms: TTL_MS,
-                }))?;
-                *renewed = started;
-            }
+        export_budget(self.grants.len(), ctx.timeout)?;
+        if let Some(renewed) = &mut self.importer
+            && due(*renewed, ctx)?
+        {
+            let started = (ctx.now)();
+            ctx.request(Command::Host(host::Request::RenewImport {
+                token: self.token.to_string(),
+                ttl_ms: TTL_MS,
+            }))?;
+            *renewed = started;
         }
-        for grant in &mut self.grants {
-            if due(grant.renewed, ctx)? {
+        // Renew the whole group once any grant is due. Selectively renewing
+        // later entries can leave an earlier skipped grant behind a full pass.
+        let renew = self.grants.iter().try_fold(false, |renew, grant| {
+            Ok::<_, Error>(due(grant.renewed, ctx)? || renew)
+        })?;
+        if renew {
+            // Validate the complete pass before dispatching its first mutation.
+            for (index, grant) in self.grants.iter().enumerate() {
+                let age = (ctx.now)().saturating_duration_since(grant.renewed);
+                let budget = Duration::from_millis(ctx.timeout * (index as u64 + 1));
+                if age + budget >= Duration::from_millis(TTL_MS) {
+                    return Err(Error::Deadline);
+                }
+            }
+            for grant in &mut self.grants {
                 let started = (ctx.now)();
                 ctx.request(Command::RenewGrant {
                     device: grant.key,
@@ -177,15 +191,15 @@ impl State {
         // Cleanup ignores cancellation, attempts every owned grant, and never
         // replaces a token after an ambiguous mutation. Expiry is the fallback.
         let mut error = None;
-        if self.importer.take().is_some() {
-            if let Err(e) = (ctx.call)(
+        if self.importer.take().is_some()
+            && let Err(e) = (ctx.call)(
                 Command::Host(host::Request::ReleaseImport {
                     token: self.token.to_string(),
                 }),
                 ctx.timeout,
-            ) {
-                error = Some(e);
-            }
+            )
+        {
+            error = Some(e);
         }
         for grant in self.grants.drain(..) {
             if let Err(e) = (ctx.call)(
@@ -259,6 +273,12 @@ impl State {
             .collect::<Result<Vec<_>>>()?;
         Ok(json!({"active":true, "identity":self.identity, "sessions":sessions}))
     }
+}
+fn export_budget(devices: usize, timeout: u64) -> Result<()> {
+    if RENEW_INTERVAL_MS + (devices as u64 + 1) * timeout >= TTL_MS {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 fn due(renewed: Instant, ctx: &Context<'_>) -> Result<bool> {
     let elapsed = (ctx.now)().saturating_duration_since(renewed);
@@ -357,6 +377,9 @@ impl Activity {
             if devices.is_empty() || devices.len() > MAX_IMPORT_ATTACHMENTS {
                 return Err(Error::Invalid);
             }
+            // Reserve one operation after the renewal interval plus a full
+            // renewal pass. Reject impossible budgets before pairing or capture.
+            export_budget(devices.len(), ctx.timeout)?;
             let mut ids = std::collections::BTreeSet::new();
             for selection in devices {
                 let id = crate::config::number(&selection.id)?;
@@ -450,6 +473,13 @@ impl Activity {
                     if existing.shared || existing.busy {
                         return Err(Error::State);
                     }
+                    state.request(
+                        ctx,
+                        Command::Host(host::Request::CheckExport {
+                            usb: usb.clone(),
+                            control: control.clone(),
+                        }),
+                    )?;
                     key = Some(existing.key);
                 }
                 if key.is_none() {
@@ -619,6 +649,9 @@ mod tests {
         cost: Duration,
         state: SessionState,
         session_error: Option<Error>,
+        endpoints: Option<(String, String)>,
+        check_expiry: bool,
+        leases: std::collections::BTreeMap<DeviceId, Instant>,
     }
     fn operation(command: &Command) -> &'static str {
         match command {
@@ -630,6 +663,7 @@ mod tests {
             Command::Host(host::Request::Physical) => "physical",
             Command::Host(host::Request::Inspect { .. }) => "inspect",
             Command::Host(host::Request::Export { .. }) => "export",
+            Command::Host(host::Request::CheckExport { .. }) => "check_export",
             Command::LeaseGrant { .. } => "lease_grant",
             Command::RenewGrant { .. } => "renew_grant",
             Command::ReleaseGrant { .. } => "release_grant",
@@ -655,6 +689,9 @@ mod tests {
                 cost: Duration::ZERO,
                 state: SessionState::Active,
                 session_error: None,
+                endpoints: None,
+                check_expiry: false,
+                leases: Default::default(),
             }
         }
     }
@@ -663,6 +700,9 @@ mod tests {
             let op = operation(&command);
             self.calls.push(command.clone());
             self.clock.set(self.clock.get() + self.cost);
+            if self.check_expiry {
+                assert!(self.leases.values().all(|end| self.clock.get() < *end));
+            }
             if self.cancel_at == Some(op) {
                 self.cancelled.set(true);
             }
@@ -689,8 +729,30 @@ mod tests {
                         self.storage,
                     ))))
                 }
-                Command::Host(host::Request::Export { registry, .. }) => {
+                Command::Host(host::Request::Export {
+                    registry,
+                    usb,
+                    control,
+                    ..
+                }) => {
+                    self.endpoints = Some((usb, control));
                     self.devices.push(device(registry.parse().unwrap()));
+                    Ok(Reply::Done)
+                }
+                Command::Host(host::Request::CheckExport { usb, control }) => {
+                    if self.endpoints.as_ref() != Some(&(usb, control)) {
+                        return Err(Error::State);
+                    }
+                    Ok(Reply::Done)
+                }
+                Command::LeaseGrant { device, ttl_ms, .. }
+                | Command::RenewGrant { device, ttl_ms, .. } => {
+                    self.leases
+                        .insert(device.id, self.clock.get() + Duration::from_millis(ttl_ms));
+                    Ok(Reply::Done)
+                }
+                Command::ReleaseGrant { device, .. } => {
+                    self.leases.remove(&device.id);
                     Ok(Reply::Done)
                 }
                 Command::List => Ok(Reply::Devices(self.devices.clone())),
@@ -711,12 +773,20 @@ mod tests {
             self.calls.iter().filter(|c| operation(c) == op).count()
         }
         fn run(&mut self, activity: &mut Activity, request: Request) -> Result<Value> {
+            self.run_with_timeout(activity, request, 2000)
+        }
+        fn run_with_timeout(
+            &mut self,
+            activity: &mut Activity,
+            request: Request,
+            timeout: u64,
+        ) -> Result<Value> {
             // Share only the simulated clock and cancellation cells with the call closure.
             let clock = Cell::new(self.clock.get());
             let cancelled = Cell::new(self.cancelled.get());
             let result = activity.execute_at(
                 request,
-                2000,
+                timeout,
                 &mut |command, timeout| {
                     let result = self.call(command, timeout);
                     clock.set(self.clock.get());
@@ -1051,6 +1121,7 @@ mod tests {
         let mut old = device(1);
         old.key.generation = 2;
         fake.devices.push(old);
+        fake.endpoints = Some(("0.0.0.0:3337".into(), "0.0.0.0:3338".into()));
         fake.run(&mut activity, export(&[1])).unwrap();
         assert_eq!(fake.count("lease_grant"), 1);
     }
@@ -1080,5 +1151,67 @@ mod tests {
         assert_eq!(fake.count("lease_grant"), 2);
         fake.run(&mut activity, Request::Stop {}).unwrap();
         assert_eq!(fake.count("release_grant"), 2);
+    }
+    #[test]
+    fn maximum_export_rejects_unsafe_budgets_before_mutation() {
+        let ids: Vec<_> = (1..=MAX_IMPORT_ATTACHMENTS as u64).collect();
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        assert_eq!(fake.run(&mut activity, export(&ids)), Err(Error::Invalid));
+        assert!(fake.calls.is_empty());
+        assert!(activity.state.is_none());
+    }
+
+    #[test]
+    fn slow_maximum_export_setup_and_poll_keep_every_grant_alive() {
+        const CALL_MS: u64 = 1_000;
+        const POLLS: usize = 4;
+        let ids: Vec<_> = (1..=MAX_IMPORT_ATTACHMENTS as u64).collect();
+        let mut fake = Fake {
+            cost: Duration::from_millis(CALL_MS),
+            physical: ids.iter().copied().map(physical).collect(),
+            check_expiry: true,
+            ..Fake::default()
+        };
+        let mut activity = Activity::default();
+        fake.run_with_timeout(&mut activity, export(&ids), CALL_MS)
+            .unwrap();
+        assert_eq!(fake.count("lease_grant"), MAX_IMPORT_ATTACHMENTS);
+        for _ in 0..POLLS {
+            fake.clock
+                .set(fake.clock.get() + Duration::from_millis(RENEW_INTERVAL_MS));
+            fake.run_with_timeout(&mut activity, Request::Poll {}, CALL_MS)
+                .unwrap();
+        }
+        assert_eq!(fake.leases.len(), MAX_IMPORT_ATTACHMENTS);
+        // A later caller cannot increase the budget beyond what the group supports.
+        assert_eq!(
+            fake.run(&mut activity, Request::Poll {}),
+            Err(Error::Invalid)
+        );
+        assert!(activity.state.is_none());
+    }
+
+    #[test]
+    fn prepared_export_rejects_changed_listener_addresses() {
+        for change_usb in [false, true] {
+            let mut fake = Fake::default();
+            let mut activity = Activity::default();
+            fake.run(&mut activity, export(&[1])).unwrap();
+            fake.run(&mut activity, Request::Stop {}).unwrap();
+            let mut request = export(&[1]);
+            let Request::BeginExport { usb, control, .. } = &mut request else {
+                unreachable!()
+            };
+            if change_usb {
+                *usb = "127.0.0.1:3337".into();
+            } else {
+                *control = "127.0.0.1:3338".into();
+            }
+            assert_eq!(fake.run(&mut activity, request), Err(Error::State));
+            assert_eq!(fake.count("check_export"), 1);
+            assert_eq!(fake.count("export"), 1);
+            assert_eq!(fake.count("lease_grant"), 1);
+        }
     }
 }
