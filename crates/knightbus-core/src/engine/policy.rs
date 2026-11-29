@@ -82,14 +82,21 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         if !self.allowed(caller, device) {
             return Err(Error::NotFound);
         }
-        let expires = self.clock.now().checked_add(ttl_ms).ok_or(Error::Invalid)?;
+        let now = self.clock.now();
+        let expires = now.checked_add(ttl_ms).ok_or(Error::Invalid)?;
         if renew {
             let grant = self
                 .grants
                 .get_mut(&(device.id, peer))
                 .ok_or(Error::NotFound)?;
-            if grant.lease.is_none_or(|(owner, _)| owner != token) {
+            let Some((owner, previous_expires)) = grant.lease else {
                 return Err(Error::Denied);
+            };
+            if owner != token {
+                return Err(Error::Denied);
+            }
+            if now >= previous_expires {
+                return Err(Error::NotFound);
             }
             grant.lease = Some((token, expires));
         } else {

@@ -2183,6 +2183,70 @@ fn application_grants_cannot_adopt_persistent_or_other_owners_grants() {
 }
 
 #[test]
+fn grant_renewal_rejects_expiry_between_sweep_and_renewal() {
+    const TTL_MS: u64 = 100;
+    const TOKEN: u64 = 41;
+
+    #[derive(Clone, Default)]
+    struct RenewalClock {
+        current: Time,
+        reads: Rc<RefCell<VecDeque<u64>>>,
+    }
+    impl Clock for RenewalClock {
+        fn now(&self) -> u64 {
+            if let Some(now) = self.reads.borrow_mut().pop_front() {
+                self.current.0.set(now);
+            }
+            self.current.now()
+        }
+    }
+
+    for renewal_time in [TTL_MS, TTL_MS + 1] {
+        let clock = RenewalClock::default();
+        let mut engine =
+            Engine::new(clock.clone(), Config::default(), 7, |_| Ok(Mock::default())).unwrap();
+        engine.register(device(KEY)).unwrap();
+        engine
+            .execute(
+                ADMIN,
+                Command::LeaseGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: TOKEN,
+                    ttl_ms: TTL_MS,
+                },
+                END,
+            )
+            .unwrap();
+
+        // The command deadline check and expiry sweep see a live grant;
+        // the renewal's clock read reaches or crosses its expiry.
+        clock
+            .reads
+            .borrow_mut()
+            .extend([TTL_MS - 1, TTL_MS - 1, renewal_time]);
+        assert_eq!(
+            engine.execute(
+                ADMIN,
+                Command::RenewGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: TOKEN,
+                    ttl_ms: TTL_MS,
+                },
+                END,
+            ),
+            Err(knightbus_core::Error::NotFound)
+        );
+        assert!(clock.reads.borrow().is_empty());
+        assert_eq!(
+            engine.execute(ADMIN, Command::Permissions(KEY), END),
+            Ok(Reply::Peers(vec![]))
+        );
+    }
+}
+
+#[test]
 fn expired_grant_is_denied_before_the_next_tick_and_all_lease_commands_roundtrip() {
     let (mut e, _, time) = fixture(Config::default());
     let commands = [

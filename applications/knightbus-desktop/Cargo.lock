@@ -1859,6 +1859,8 @@ dependencies = [
  "knightbus-transport",
  "knightbus-windows-importer",
  "rustix",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 
