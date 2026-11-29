@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::{ADMIN, Managed};
-use std::sync::{Arc, mpsc};
+use std::{collections::BTreeSet, sync::mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const BLOCKED_WINDOW: Duration = Duration::from_millis(100);
@@ -17,6 +17,7 @@ struct Gate {
 struct Host {
     gate: Mutex<Option<Gate>>,
     events: Mutex<Vec<&'static str>>,
+    subscriptions: Mutex<BTreeSet<u64>>,
 }
 impl Managed for Host {
     fn execute(&self, _: Caller, command: Command, _: u64) -> Result<Reply> {
@@ -39,6 +40,26 @@ impl Managed for Host {
                 now: 0,
             }),
             Command::Sessions => Ok(Reply::Sessions(vec![])),
+            Command::Subscribe => {
+                let mut subscriptions = self.subscriptions.lock().unwrap();
+                let id = subscriptions.last().copied().unwrap_or(0) + 1;
+                subscriptions.insert(id);
+                Ok(Reply::Subscription(id))
+            }
+            Command::Poll(id) => {
+                if self.subscriptions.lock().unwrap().contains(&id) {
+                    Ok(Reply::Event(None))
+                } else {
+                    Err(Error::Denied)
+                }
+            }
+            Command::Unsubscribe(id) => {
+                if self.subscriptions.lock().unwrap().remove(&id) {
+                    Ok(Reply::Done)
+                } else {
+                    Err(Error::Denied)
+                }
+            }
             Command::Authorize { .. } => {
                 self.events.lock().unwrap().push("grant");
                 Ok(Reply::Done)
@@ -87,9 +108,15 @@ impl Fixture {
                 release: wait,
             })),
             events: Mutex::new(vec![]),
+            subscriptions: Mutex::new(BTreeSet::new()),
         });
+        let runtime = Runtime::spawn(host.clone(), || Ok(())).unwrap();
+        // Most tests need a retired worker, not a race with its immediate exit.
+        runtime.join().unwrap();
         *service.selected.lock().unwrap() = Some(Selection {
-            runtime: Runtime::spawn(host.clone(), || Ok(())).unwrap(),
+            runtime,
+            lease: None,
+            subscriptions: Default::default(),
             config: Configuration {
                 state: root.clone(),
                 role: Role::Importer { peer },
@@ -216,4 +243,331 @@ fn unpaired_application_grants_are_denied_before_runtime_dispatch() {
         );
     }
     assert!(fixture.host.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn import_lease_validates_limits_and_exact_owner() {
+    for (token, ttl) in [
+        ("0", 1),
+        ("-1", 1),
+        ("1", 0),
+        ("1", host::MAX_IMPORT_LEASE_MS + 1),
+    ] {
+        assert!(ImportLease::new(token, ttl, 0).is_err());
+    }
+    let lease = ImportLease::new("18446744073709551615", host::MAX_IMPORT_LEASE_MS, 7).unwrap();
+    assert_eq!(lease.expires, host::MAX_IMPORT_LEASE_MS + 7);
+    assert_eq!(lease.owns("18446744073709551615"), Ok(()));
+    assert_eq!(lease.owns("1"), Err(Error::Denied));
+}
+
+#[test]
+fn importer_activity_never_adopts_standalone_selection() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    for request in [
+        host::Request::RenewImport {
+            token: "1".into(),
+            ttl_ms: 1000,
+        },
+        host::Request::ReleaseImport { token: "1".into() },
+    ] {
+        assert_eq!(
+            fixture
+                .service
+                .execute(ADMIN, Command::Host(request), u64::MAX),
+            Err(Error::Denied)
+        );
+    }
+    assert!(fixture.host.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn expired_importer_activity_rejects_renewal_and_admission_and_retires() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lease = Some(ImportLease {
+        token: 1,
+        expires: 0,
+    });
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::RenewImport {
+                token: "1".into(),
+                ttl_ms: 1000
+            }),
+            u64::MAX
+        ),
+        Err(Error::State)
+    );
+    assert_eq!(
+        fixture
+            .service
+            .execute(ADMIN, Command::Attach(vec![DEVICE]), u64::MAX),
+        Err(Error::State)
+    );
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+    assert!(!fixture.host.events.lock().unwrap().contains(&"attach"));
+}
+
+#[test]
+fn releasing_another_applications_importer_is_denied() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lease = Some(ImportLease {
+        token: 1,
+        expires: u64::MAX,
+    });
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::ReleaseImport { token: "2".into() }),
+            u64::MAX
+        ),
+        Err(Error::Denied)
+    );
+    assert!(fixture.host.events.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::ReleaseImport { token: "1".into() }),
+            u64::MAX
+        ),
+        Ok(Reply::Done)
+    );
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+}
+
+#[test]
+fn importer_activity_renewal_preserves_owner_and_extends_only_a_live_runtime() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    let (finish, finished) = mpsc::channel();
+    {
+        let mut selected = fixture.service.selected.lock().unwrap();
+        let selection = selected.as_mut().unwrap();
+        selection.runtime = Runtime::spawn(fixture.host.clone(), move || {
+            finished
+                .recv_timeout(TIMEOUT)
+                .map_err(|_| Error::Deadline)?;
+            Ok(())
+        })
+        .unwrap();
+        selection.lease = Some(ImportLease {
+            token: 17,
+            expires: u64::MAX,
+        });
+    }
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::RenewImport {
+                token: "18".into(),
+                ttl_ms: 1000,
+            }),
+            u64::MAX
+        ),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        fixture.service.execute(
+            ADMIN,
+            Command::Host(host::Request::RenewImport {
+                token: "17".into(),
+                ttl_ms: host::MAX_IMPORT_LEASE_MS,
+            }),
+            u64::MAX
+        ),
+        Ok(Reply::Done)
+    );
+    let selected = fixture.service.selected.lock().unwrap().clone().unwrap();
+    assert_eq!(selected.lease.as_ref().unwrap().token, 17);
+    assert!(selected.lease.unwrap().expires >= host::MAX_IMPORT_LEASE_MS);
+    finish.send(()).unwrap();
+}
+
+#[test]
+fn leased_import_refuses_to_replace_an_existing_runtime() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    let request = host::Request::LeaseImport {
+        fingerprint: security::display_fingerprint(fixture.peer),
+        usb: "127.0.0.1:3337".into(),
+        control: "127.0.0.1:3338".into(),
+        token: "42".into(),
+        ttl_ms: host::MAX_IMPORT_LEASE_MS,
+    };
+    let encoded = serde_json::to_vec(&serde_json::json!({"kind":"host","value":request})).unwrap();
+    let command = crate::json::command(&encoded).unwrap();
+    assert_eq!(
+        fixture.service.execute(ADMIN, command, u64::MAX),
+        Err(Error::State)
+    );
+    assert!(
+        fixture
+            .service
+            .selected
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .lease
+            .is_none()
+    );
+}
+
+#[test]
+fn stale_connection_cannot_poll_or_remove_replacement_subscriptions() {
+    use crate::ipc::local::Client;
+
+    fn connect(
+        path: &Path,
+        listener: &Listener,
+        service: Arc<Service>,
+    ) -> (Client, std::thread::JoinHandle<Result<()>>) {
+        let client = Client::connect(path).unwrap();
+        let end = Instant::now() + TIMEOUT;
+        let connection = loop {
+            if let Some(connection) = listener.accept().unwrap() {
+                break connection;
+            }
+            assert!(Instant::now() < end);
+        };
+        let worker = std::thread::spawn(move || {
+            connection.serve(&service.stop, |caller, command, deadline| {
+                service.execute(caller, command, deadline)
+            })
+        });
+        (client, worker)
+    }
+
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    #[cfg(unix)]
+    let path = fixture.root.join("sock");
+    #[cfg(windows)]
+    let path = PathBuf::from(format!(
+        r"\\.\pipe\kb-subscriptions-{}",
+        security::epoch().unwrap()
+    ));
+    let listener = Listener::bind(&path).unwrap();
+    let (mut old, old_worker) = connect(&path, &listener, fixture.service.clone());
+    let Reply::Subscription(old_id) = old.call(Command::Subscribe, u64::MAX).unwrap() else {
+        panic!("expected a subscription");
+    };
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lease = Some(ImportLease {
+        token: 1,
+        expires: 0,
+    });
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+
+    let (replacement, _, _) = Fixture::new(Command::Version);
+    *fixture.service.selected.lock().unwrap() = replacement.service.selected.lock().unwrap().take();
+    let (mut current, current_worker) = connect(&path, &listener, fixture.service.clone());
+    let Reply::Subscription(current_id) = current.call(Command::Subscribe, u64::MAX).unwrap()
+    else {
+        panic!("expected a subscription");
+    };
+    // Both native hosts allocated the same ID; their service IDs must differ.
+    assert_eq!(
+        *fixture.host.subscriptions.lock().unwrap(),
+        *replacement.host.subscriptions.lock().unwrap()
+    );
+    assert_ne!(old_id, current_id);
+    assert_eq!(
+        old.call(Command::Poll(old_id), u64::MAX),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        old.call(Command::Poll(current_id), u64::MAX),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        old.call(Command::Unsubscribe(old_id), u64::MAX),
+        Err(Error::Denied)
+    );
+    drop(old);
+    assert_eq!(old_worker.join().unwrap(), Err(Error::Unavailable));
+    assert_eq!(
+        current.call(Command::Poll(current_id), u64::MAX),
+        Ok(Reply::Event(None))
+    );
+    drop(current);
+    assert_eq!(current_worker.join().unwrap(), Err(Error::Unavailable));
+    assert!(replacement.host.subscriptions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn exhausted_service_subscription_ids_do_not_allocate_native_subscriptions() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    *fixture.service.subscription.lock().unwrap() = u64::MAX;
+    assert_eq!(
+        fixture.service.execute(ADMIN, Command::Subscribe, u64::MAX),
+        Err(Error::Exhausted)
+    );
+    assert!(fixture.host.subscriptions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn expired_importer_retirement_waits_for_worker_without_blocking() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    let (finish, finished) = mpsc::channel();
+    let runtime = Runtime::spawn(fixture.host.clone(), move || {
+        finished.recv_timeout(TIMEOUT).map_err(|_| Error::Deadline)
+    })
+    .unwrap();
+    {
+        let mut selected = fixture.service.selected.lock().unwrap();
+        let selection = selected.as_mut().unwrap();
+        selection.runtime = runtime.clone();
+        selection.lease = Some(ImportLease {
+            token: 1,
+            expires: 0,
+        });
+    }
+    let (done, completed) = mpsc::channel();
+    let service = fixture.service.clone();
+    let retiring = std::thread::spawn(move || {
+        done.send(service.retire_import()).unwrap();
+    });
+    let result = completed.recv_timeout(BLOCKED_WINDOW);
+    let retained = fixture.service.selected.lock().unwrap().is_some();
+    let responsive = fixture.service.selection_changes.try_lock().is_ok();
+    let stopped = runtime.stopped();
+    // Always release the worker before assertions, including on regression.
+    finish.send(()).unwrap();
+    retiring.join().unwrap();
+    assert_eq!(result, Ok(Ok(())), "retirement waited for the worker");
+    assert!(
+        retained,
+        "selection must stay occupied until the worker exits"
+    );
+    assert!(responsive, "retirement held the selection change lock");
+    assert!(stopped, "retirement must still request shutdown");
+    let end = Instant::now() + TIMEOUT;
+    while !runtime.finished().unwrap() {
+        assert!(Instant::now() < end, "worker did not finish");
+        std::thread::yield_now();
+    }
+    fixture.service.retire_import().unwrap();
+    assert!(fixture.service.selected.lock().unwrap().is_none());
 }

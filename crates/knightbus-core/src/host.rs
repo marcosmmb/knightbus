@@ -4,6 +4,9 @@
 pub const PAIRING_PORT: u16 = 3339;
 use serde::{Deserialize, Serialize};
 
+/// Maximum application importer ownership lifetime without renewal.
+pub const MAX_IMPORT_LEASE_MS: u64 = 15_000;
+
 /// Maximum number of local physical devices in a host inventory.
 pub const MAX_PHYSICAL_DEVICES: usize = 128;
 /// Maximum UTF-8 bytes in an OS product name, keeping inventory frames bounded.
@@ -74,6 +77,31 @@ pub enum Request {
         usb: String,
         /// Control destination.
         control: String,
+    },
+    /// Select an idle importer for an application-owned activity. Never adopts a runtime.
+    LeaseImport {
+        /// Paired exporter fingerprint.
+        fingerprint: String,
+        /// USB destination.
+        usb: String,
+        /// Control destination.
+        control: String,
+        /// Nonzero random decimal ownership token, not an authentication credential.
+        token: String,
+        /// Relative lifetime bounded by MAX_IMPORT_LEASE_MS.
+        ttl_ms: u64,
+    },
+    /// Extend an unexpired importer activity owned by this token.
+    RenewImport {
+        /// Original decimal ownership token.
+        token: String,
+        /// Relative lifetime bounded by MAX_IMPORT_LEASE_MS.
+        ttl_ms: u64,
+    },
+    /// Cancel this application's importer; native retirement remains asynchronous.
+    ReleaseImport {
+        /// Original decimal ownership token.
+        token: String,
     },
     /// Retire a selected runtime, after all sessions are closed.
     Clear,
