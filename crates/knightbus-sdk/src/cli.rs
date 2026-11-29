@@ -10,7 +10,7 @@ use std::path::Path;
 const MAX_WATCH_SECONDS: u64 = 3_600;
 
 /// Command help for the unified KnightBus CLI.
-pub const HELP: &str = "KnightBus version: --version\nUsage: knightbus COMMAND [ARGUMENTS]\n\nlocal-list | local-inspect REGISTRY_ID\nidentity STATE | fingerprint STATE | pair STATE CERT.der CONFIRMED_FINGERPRINT | unpair STATE FINGERPRINT\nmanage ENDPOINT version|info|list|sessions|inspect ID GENERATION|permissions ID GENERATION|share ID GENERATION PEER|grant ID GENERATION PEER|deny ID GENERATION PEER|unshare ID GENERATION|attach ID GENERATION|status EPOCH SERIAL|detach EPOCH SERIAL|forget EPOCH SERIAL|watch SECONDS|diagnostics OUTPUT|shutdown\ndiscover IMPORTER_CONFIG | browse SECONDS (mdns feature)\nHost setup (manage ENDPOINT): host-status | physical | physical-inspect GENERATION | enroll CERT_HEX FINGERPRINT | revoke FINGERPRINT | clear | browse\nIDs accept decimal or 0x-prefixed hex.";
+pub const HELP: &str = "KnightBus version: --version\nUsage: knightbus COMMAND [ARGUMENTS]\n\nlocal-list | local-inspect REGISTRY_ID\nidentity STATE | fingerprint STATE | pair STATE CERT.der CONFIRMED_FINGERPRINT | unpair STATE FINGERPRINT\nmanage ENDPOINT version|info|list|sessions|inspect ID GENERATION|permissions ID GENERATION|share ID GENERATION PEER|grant ID GENERATION PEER|deny ID GENERATION PEER|unshare ID GENERATION|attach ID GENERATION|status EPOCH SERIAL|detach EPOCH SERIAL|forget EPOCH SERIAL|watch SECONDS|diagnostics OUTPUT|shutdown\ndiscover IMPORTER_CONFIG | browse SECONDS (mdns feature)\nHost setup (manage ENDPOINT): host-status | physical | physical-inspect GENERATION | enroll CERT_HEX FINGERPRINT | revoke FINGERPRINT | clear | browse\nApplication grants (manage ENDPOINT): lease-grant ID GENERATION PEER TOKEN TTL_MS | renew-grant ID GENERATION PEER TOKEN TTL_MS | release-grant ID GENERATION PEER TOKEN\nIDs accept decimal or 0x-prefixed hex.";
 /// Parse one management operation before opening an endpoint.
 pub fn command(args: &[String]) -> Result<Command> {
     let key = |id: &str, generation: &str| -> Result<DeviceKey> {
@@ -26,6 +26,35 @@ pub fn command(args: &[String]) -> Result<Command> {
         })
     };
     Ok(match args {
+        [c] if c == "subscribe" => Command::Subscribe,
+        [c, id] if c == "poll" => Command::Poll(number(id)?),
+        [c, id] if c == "unsubscribe" => Command::Unsubscribe(number(id)?),
+        [c, id, generation, peer, token, ttl] if c == "lease-grant" || c == "renew-grant" => {
+            let device = key(id, generation)?;
+            let peer = knightbus_transport::security::parse_fingerprint(peer)?;
+            let token = number(token)?;
+            let ttl_ms = number(ttl)?;
+            if c == "lease-grant" {
+                Command::LeaseGrant {
+                    device,
+                    peer,
+                    token,
+                    ttl_ms,
+                }
+            } else {
+                Command::RenewGrant {
+                    device,
+                    peer,
+                    token,
+                    ttl_ms,
+                }
+            }
+        }
+        [c, id, generation, peer, token] if c == "release-grant" => Command::ReleaseGrant {
+            device: key(id, generation)?,
+            peer: knightbus_transport::security::parse_fingerprint(peer)?,
+            token: number(token)?,
+        },
         [c] if c == "version" => Command::Version,
         [c] if c == "host-status" => Command::Host(host::Request::Status),
         [c] if c == "physical" => Command::Host(host::Request::Physical),

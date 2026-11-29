@@ -134,16 +134,26 @@ impl Service {
         }
         // Admission and permission changes must finish before a selection can
         // be cleared or a peer revoked. Keep read-only queries independent.
-        let _change = matches!(command, Command::Authorize { .. } | Command::Attach(_))
-            .then(|| self.selection_changes.lock())
-            .transpose()
-            .map_err(|_| Error::Internal)?;
+        let _change = matches!(
+            command,
+            Command::Authorize { .. }
+                | Command::LeaseGrant { .. }
+                | Command::RenewGrant { .. }
+                | Command::ReleaseGrant { .. }
+                | Command::Unshare(_)
+                | Command::Attach(_)
+        )
+        .then(|| self.selection_changes.lock())
+        .transpose()
+        .map_err(|_| Error::Internal)?;
         if self.clock.elapsed().as_millis() as u64 >= deadline {
             return Err(Error::Deadline);
         }
         if let Command::Authorize {
             peer, allow: true, ..
-        } = &command
+        }
+        | Command::LeaseGrant { peer, .. }
+        | Command::RenewGrant { peer, .. } = &command
             && !Store::open_enrollment(&self.state)?
                 .peers()?
                 .contains(*peer)
@@ -208,6 +218,7 @@ impl Service {
                     importer: cfg!(windows),
                     discovery: cfg!(feature = "mdns"),
                     pin_pairing: true,
+                    grant_leases: true,
                     process_id: std::process::id(),
                     capture_ready: capture_ready(),
                     storage_consent_ready: capture_ready() && self.app_context,

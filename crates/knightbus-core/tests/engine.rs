@@ -2012,3 +2012,289 @@ fn wrapping_jumps_cannot_reuse_a_queued_reply() {
         Err(knightbus_core::Error::Invalid)
     );
 }
+
+#[test]
+fn application_grant_expires_without_client_cleanup_and_drains_import() {
+    let (mut e, native, time) = fixture(Config::default());
+    let lease = Command::LeaseGrant {
+        device: KEY,
+        peer: PEER,
+        token: 41,
+        ttl_ms: 100,
+    };
+    assert_eq!(
+        e.execute(USER, lease.clone(), END),
+        Err(knightbus_core::Error::Denied)
+    );
+    e.execute(ADMIN, lease.clone(), END).unwrap();
+    assert_eq!(
+        e.execute(ADMIN, lease, END),
+        Err(knightbus_core::Error::State)
+    );
+    let id = attach(&mut e, vec![KEY]);
+    e.tick();
+    assert_eq!(status(&mut e, id).state, SessionState::Active);
+    time.0.set(100);
+    e.tick();
+    assert_eq!(status(&mut e, id).state, SessionState::Closed);
+    assert!(native.0.borrow().released.contains(&KEY));
+    assert_eq!(
+        e.execute(ADMIN, Command::Permissions(KEY), END),
+        Ok(Reply::Peers(vec![]))
+    );
+    assert_eq!(
+        e.execute(
+            ADMIN,
+            Command::RenewGrant {
+                device: KEY,
+                peer: PEER,
+                token: 41,
+                ttl_ms: 100
+            },
+            END
+        ),
+        Err(knightbus_core::Error::NotFound)
+    );
+}
+
+#[test]
+fn application_grants_cannot_adopt_persistent_or_other_owners_grants() {
+    let (mut e, _, time) = fixture(Config::default());
+    let lease = Command::LeaseGrant {
+        device: KEY,
+        peer: PEER,
+        token: 41,
+        ttl_ms: 100,
+    };
+    grant(&mut e, KEY, PEER);
+    assert_eq!(
+        e.execute(ADMIN, lease.clone(), END),
+        Err(knightbus_core::Error::State)
+    );
+    assert_eq!(
+        e.execute(
+            ADMIN,
+            Command::ReleaseGrant {
+                device: KEY,
+                peer: PEER,
+                token: 41
+            },
+            END
+        ),
+        Err(knightbus_core::Error::Denied)
+    );
+    e.execute(
+        ADMIN,
+        Command::Authorize {
+            device: KEY,
+            peer: PEER,
+            allow: false,
+        },
+        END,
+    )
+    .unwrap();
+    e.execute(ADMIN, lease, END).unwrap();
+    for token in [40, 42] {
+        assert_eq!(
+            e.execute(
+                ADMIN,
+                Command::RenewGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token,
+                    ttl_ms: 100
+                },
+                END
+            ),
+            Err(knightbus_core::Error::Denied)
+        );
+        assert_eq!(
+            e.execute(
+                ADMIN,
+                Command::ReleaseGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token
+                },
+                END
+            ),
+            Err(knightbus_core::Error::Denied)
+        );
+    }
+    assert_eq!(
+        e.execute(
+            ADMIN,
+            Command::Authorize {
+                device: KEY,
+                peer: PEER,
+                allow: true
+            },
+            END
+        ),
+        Err(knightbus_core::Error::State)
+    );
+    time.0.set(50);
+    e.execute(
+        ADMIN,
+        Command::RenewGrant {
+            device: KEY,
+            peer: PEER,
+            token: 41,
+            ttl_ms: 100,
+        },
+        END,
+    )
+    .unwrap();
+    time.0.set(100);
+    e.tick();
+    assert_eq!(
+        e.execute(ADMIN, Command::Permissions(KEY), END),
+        Ok(Reply::Peers(vec![PEER]))
+    );
+    e.execute(
+        ADMIN,
+        Command::ReleaseGrant {
+            device: KEY,
+            peer: PEER,
+            token: 41,
+        },
+        END,
+    )
+    .unwrap();
+    assert_eq!(
+        e.execute(ADMIN, Command::Permissions(KEY), END),
+        Ok(Reply::Peers(vec![]))
+    );
+    for ttl_ms in [0, MAX_GRANT_LEASE_MS + 1] {
+        assert_eq!(
+            e.execute(
+                ADMIN,
+                Command::LeaseGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: 41,
+                    ttl_ms
+                },
+                END
+            ),
+            Err(knightbus_core::Error::Invalid)
+        );
+    }
+}
+
+#[test]
+fn grant_renewal_rejects_expiry_between_sweep_and_renewal() {
+    const TTL_MS: u64 = 100;
+    const TOKEN: u64 = 41;
+
+    #[derive(Clone, Default)]
+    struct RenewalClock {
+        current: Time,
+        reads: Rc<RefCell<VecDeque<u64>>>,
+    }
+    impl Clock for RenewalClock {
+        fn now(&self) -> u64 {
+            if let Some(now) = self.reads.borrow_mut().pop_front() {
+                self.current.0.set(now);
+            }
+            self.current.now()
+        }
+    }
+
+    for renewal_time in [TTL_MS, TTL_MS + 1] {
+        let clock = RenewalClock::default();
+        let mut engine =
+            Engine::new(clock.clone(), Config::default(), 7, |_| Ok(Mock::default())).unwrap();
+        engine.register(device(KEY)).unwrap();
+        engine
+            .execute(
+                ADMIN,
+                Command::LeaseGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: TOKEN,
+                    ttl_ms: TTL_MS,
+                },
+                END,
+            )
+            .unwrap();
+
+        // The command deadline check and expiry sweep see a live grant;
+        // the renewal's clock read reaches or crosses its expiry.
+        clock
+            .reads
+            .borrow_mut()
+            .extend([TTL_MS - 1, TTL_MS - 1, renewal_time]);
+        assert_eq!(
+            engine.execute(
+                ADMIN,
+                Command::RenewGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: TOKEN,
+                    ttl_ms: TTL_MS,
+                },
+                END,
+            ),
+            Err(knightbus_core::Error::NotFound)
+        );
+        assert!(clock.reads.borrow().is_empty());
+        assert_eq!(
+            engine.execute(ADMIN, Command::Permissions(KEY), END),
+            Ok(Reply::Peers(vec![]))
+        );
+    }
+}
+
+#[test]
+fn expired_grant_is_denied_before_the_next_tick_and_all_lease_commands_roundtrip() {
+    let (mut e, _, time) = fixture(Config::default());
+    let commands = [
+        Command::LeaseGrant {
+            device: KEY,
+            peer: PEER,
+            token: u64::MAX,
+            ttl_ms: 100,
+        },
+        Command::RenewGrant {
+            device: KEY,
+            peer: PEER,
+            token: u64::MAX,
+            ttl_ms: 100,
+        },
+        Command::ReleaseGrant {
+            device: KEY,
+            peer: PEER,
+            token: u64::MAX,
+        },
+    ];
+    for command in &commands {
+        let request = Request {
+            version: CONTROL_VERSION,
+            id: 1,
+            deadline: END,
+            command: command.clone(),
+        };
+        assert_eq!(
+            decode_request(&encode_request(&request).unwrap()).unwrap(),
+            request
+        );
+    }
+    e.execute(ADMIN, commands[0].clone(), END).unwrap();
+    time.0.set(100);
+    assert!(matches!(e.execute(USER, Command::List, END), Ok(Reply::Devices(d)) if d.is_empty()));
+    assert_eq!(
+        e.execute(ADMIN, commands[1].clone(), END),
+        Err(knightbus_core::Error::NotFound)
+    );
+    e.remove(KEY).unwrap();
+    let new_key = DeviceKey {
+        generation: KEY.generation + 1,
+        ..KEY
+    };
+    e.register(device(new_key)).unwrap();
+    assert_eq!(
+        e.execute(ADMIN, commands[0].clone(), END),
+        Err(knightbus_core::Error::NotFound)
+    );
+}

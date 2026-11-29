@@ -433,6 +433,8 @@ dependencies = [
  "knightbus-windows-importer",
  "mdns-sd",
  "rustix",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

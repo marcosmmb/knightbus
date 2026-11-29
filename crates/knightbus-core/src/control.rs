@@ -1,7 +1,9 @@
 use crate::{Caller, DeviceKey, Error, PeerId, Result, Session, SessionId};
 
 /// Major version of the control contract (independent of USB/IP).
-pub const CONTROL_VERSION: u16 = 4;
+pub const CONTROL_VERSION: u16 = 5;
+/// Maximum application grant lifetime; clients must renew before this deadline.
+pub const MAX_GRANT_LEASE_MS: u64 = 15_000;
 /// Maximum peers granted one device; fits a complete control response.
 pub const MAX_DEVICE_GRANTS: usize = 255;
 /// Maximum simultaneous attachments admitted by one importer host.
@@ -33,6 +35,37 @@ pub enum Command {
         peer: PeerId,
         /// Enable or revoke the grant.
         allow: bool,
+    },
+    /// Create an exclusive, expiring grant. Existing grants are never adopted.
+    LeaseGrant {
+        /// Exact physical incarnation.
+        device: DeviceKey,
+        /// Paired importer identity.
+        peer: PeerId,
+        /// Nonzero application-generated ownership token (not a credential).
+        token: u64,
+        /// Relative lifetime, bounded by MAX_GRANT_LEASE_MS.
+        ttl_ms: u64,
+    },
+    /// Renew only an existing, unexpired application grant.
+    RenewGrant {
+        /// Exact physical incarnation.
+        device: DeviceKey,
+        /// Paired importer identity.
+        peer: PeerId,
+        /// Original ownership token.
+        token: u64,
+        /// Relative lifetime, bounded by MAX_GRANT_LEASE_MS.
+        ttl_ms: u64,
+    },
+    /// Revoke only the matching application grant and drain its attachments.
+    ReleaseGrant {
+        /// Exact physical incarnation.
+        device: DeviceKey,
+        /// Paired importer identity.
+        peer: PeerId,
+        /// Original ownership token.
+        token: u64,
     },
     /// Exporter administrator inspects the explicit grants for a device.
     Permissions(DeviceKey),
