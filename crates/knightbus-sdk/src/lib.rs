@@ -5,6 +5,7 @@ pub mod config;
 #[cfg(feature = "mdns")]
 pub mod discovery;
 mod importer;
+pub mod json;
 mod pairing;
 pub mod physical;
 mod policy;

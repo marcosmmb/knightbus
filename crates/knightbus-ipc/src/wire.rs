@@ -39,6 +39,9 @@ const CMD_SESSIONS: u8 = 14;
 const CMD_UNSHARE: u8 = 15;
 const CMD_HOST: u8 = 16;
 const CMD_VERSION: u8 = 17;
+const CMD_LEASE_GRANT: u8 = 18;
+const CMD_RENEW_GRANT: u8 = 19;
+const CMD_RELEASE_GRANT: u8 = 20;
 
 const REPLY_DONE: u8 = 0;
 const REPLY_DEVICES: u8 = 1;
@@ -113,6 +116,38 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>> {
             key(&mut b, *device);
             b.extend_from_slice(&peer.0);
             b.push(u8::from(*allow));
+        }
+        Command::LeaseGrant {
+            device,
+            peer,
+            token,
+            ttl_ms,
+        }
+        | Command::RenewGrant {
+            device,
+            peer,
+            token,
+            ttl_ms,
+        } => {
+            put(if matches!(&request.command, Command::LeaseGrant { .. }) {
+                CMD_LEASE_GRANT
+            } else {
+                CMD_RENEW_GRANT
+            });
+            key(&mut b, *device);
+            b.extend_from_slice(&peer.0);
+            b.extend_from_slice(&token.to_le_bytes());
+            b.extend_from_slice(&ttl_ms.to_le_bytes());
+        }
+        Command::ReleaseGrant {
+            device,
+            peer,
+            token,
+        } => {
+            put(CMD_RELEASE_GRANT);
+            key(&mut b, *device);
+            b.extend_from_slice(&peer.0);
+            b.extend_from_slice(&token.to_le_bytes());
         }
         Command::Attach(keys) => {
             if keys.is_empty() || keys.len() > MAX_ITEMS {
@@ -234,6 +269,32 @@ pub fn decode_request(frame: &[u8]) -> Result<Request> {
                 allow,
             }
         }
+        tag @ (CMD_LEASE_GRANT | CMD_RENEW_GRANT) => {
+            let device = r.key()?;
+            let peer = PeerId(r.take()?);
+            let token = r.u64()?;
+            let ttl_ms = r.u64()?;
+            if tag == CMD_LEASE_GRANT {
+                Command::LeaseGrant {
+                    device,
+                    peer,
+                    token,
+                    ttl_ms,
+                }
+            } else {
+                Command::RenewGrant {
+                    device,
+                    peer,
+                    token,
+                    ttl_ms,
+                }
+            }
+        }
+        CMD_RELEASE_GRANT => Command::ReleaseGrant {
+            device: r.key()?,
+            peer: PeerId(r.take()?),
+            token: r.u64()?,
+        },
         CMD_ATTACH => {
             let count = u16::from_le_bytes(r.take()?) as usize;
             if count == 0 || count > MAX_ITEMS || r.0.len() != count * DEVICE_KEY_BYTES {

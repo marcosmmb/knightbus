@@ -23,7 +23,9 @@ extern "C" {
 typedef struct KbHandle KbHandle;
 typedef struct KbBuffer KbBuffer;
 #define KB_ABI_VERSION 1u
-#define KB_CONTROL_VERSION 4u
+#define KB_JSON_VERSION 1u
+#define KB_MAX_JSON 262144u
+#define KB_CONTROL_VERSION 5u
 #define KB_MAX_FRAME 65536u
 #define KB_MAX_CONFIG_BYTES 16384u
 /* Return codes: 0 success, 1 invalid, 2 state, 3 unsupported, 4 unavailable,
@@ -45,6 +47,14 @@ KB_API uint16_t kb_service_open(uint32_t abi, const uint8_t *path, size_t len, K
  * no thread-local or borrowed error string exists.
  */
 KB_API uint16_t kb_call(KbHandle *, const uint8_t *frame, size_t len, uint64_t timeout_ms, KbBuffer **out);
+/* Optional JSON facade over the same control contract. See docs/control-api.md.
+ * On success, out owns UTF-8 JSON (not NUL-terminated); on any failure out is NULL.
+ * Unlike kb_call, operation errors are returned directly. No automatic retries.
+ * Serialize calls per handle. Service close leaves grants to expire unless the
+ * application explicitly releases them first. */
+KB_API uint32_t kb_json_version(void);
+KB_API uint16_t kb_call_json(KbHandle *, uint32_t json_version, const uint8_t *json,
+                             size_t len, uint64_t timeout_ms, KbBuffer **out);
 KB_API const uint8_t *kb_buffer_data(const KbBuffer *);
 KB_API size_t kb_buffer_len(const KbBuffer *);
 KB_API void kb_buffer_free(KbBuffer *);

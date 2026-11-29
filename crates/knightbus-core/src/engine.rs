@@ -92,8 +92,12 @@ struct Subscription {
     reserved: bool,
     _credit: Credit,
 }
-/// Deterministic, single-owner engine. Hosts serialize calls and drive
-/// ticks; they must retain the engine/backend while shutdown is still draining.
+struct Grant {
+    _credit: Credit,
+    lease: Option<(u64, u64)>, // ownership token and host-clock expiry
+}
+/// Deterministic, single-owner engine. Hosts serialize calls and drive ticks,
+/// retaining the engine/backend while shutdown is still draining.
 pub struct Engine<B, C> {
     backend: B,
     clock: C,
@@ -101,7 +105,7 @@ pub struct Engine<B, C> {
     epoch: u64,
     serial: u64,
     inventory: BTreeMap<DeviceId, Inventory>,
-    grants: BTreeMap<(DeviceId, PeerId), Credit>,
+    grants: BTreeMap<(DeviceId, PeerId), Grant>,
     sessions: BTreeMap<SessionId, Lease>,
     pending: BTreeMap<TransferId, Pending>,
     replies: ReplyPool,
@@ -336,7 +340,11 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         self.inventory.get(&key.id).is_some_and(|d| {
             d.present
                 && d.device.key == key
-                && (caller.administrator || self.grants.contains_key(&(key.id, caller.peer)))
+                && (caller.administrator
+                    || self
+                        .grants
+                        .get(&(key.id, caller.peer))
+                        .is_some_and(|g| g.lease.is_none_or(|(_, end)| self.clock.now() < end)))
         })
     }
     fn busy(&self, key: DeviceKey) -> bool {
@@ -621,6 +629,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             self.shutdown();
         }
         self.last_now = now;
+        self.expire_grants(now);
 
         for _ in 0..self.config.devices {
             let Some(key) = self.backend.poll_removed() else {
@@ -801,7 +810,9 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     }
     /// Whether an enrolled peer has any current device grant.
     pub fn has_grants(&self, peer: PeerId) -> bool {
-        self.grants.keys().any(|(_, grantee)| *grantee == peer)
+        self.grants.iter().any(|((_, grantee), g)| {
+            *grantee == peer && g.lease.is_none_or(|(_, end)| self.clock.now() < end)
+        })
     }
     /// Remove all grants and drain all leases for a revoked authenticated peer.
     /// Only trusted host composition calls this after changing its trust store.

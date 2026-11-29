@@ -197,6 +197,68 @@ pub unsafe extern "C" fn kb_call(
         }
     }
 }
+/// JSON codec version; not the daemon control version.
+#[unsafe(no_mangle)]
+pub extern "C" fn kb_json_version() -> u32 {
+    knightbus_sdk::json::VERSION
+}
+/// Execute a JSON command over either host adapter. A successful response is an
+/// owned UTF-8 JSON buffer. Errors return the same stable numeric codes as kb_call.
+/// # Safety
+/// Same exclusive handle and buffer ownership rules as kb_call. Input must be
+/// readable for len bytes; out must be aligned and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_call_json(
+    handle: *mut KbHandle,
+    version: u32,
+    data: *const u8,
+    len: usize,
+    timeout_ms: u64,
+    out: *mut *mut KbBuffer,
+) -> u16 {
+    if out.is_null() {
+        return Error::Invalid as u16;
+    }
+    // SAFETY: The caller supplies writable aligned output storage.
+    unsafe {
+        *out = std::ptr::null_mut();
+    }
+    if handle.is_null() {
+        return Error::Invalid as u16;
+    }
+    // SAFETY: The caller guarantees a live exclusively borrowed handle.
+    let handle = unsafe { &mut *handle };
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        if handle.poisoned {
+            return Err(Error::State);
+        }
+        if version != knightbus_sdk::json::VERSION {
+            return Err(Error::Version);
+        }
+        // SAFETY: The caller guarantees the readable input range.
+        let command = knightbus_sdk::json::command(unsafe {
+            bytes(data, len, knightbus_sdk::json::MAX_BYTES)?
+        })?;
+        let reply = match &mut handle.mode {
+            Mode::Embedded { control, .. } => control.request(command, timeout_ms),
+            Mode::Service(control) => control.request(command, timeout_ms),
+        }?;
+        let bytes = knightbus_sdk::json::reply(reply)?;
+        // SAFETY: The caller supplies writable aligned output storage.
+        unsafe {
+            *out = Box::into_raw(Box::new(KbBuffer(bytes)));
+        }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => e as u16,
+        Err(_) => {
+            handle.poisoned = true;
+            Error::Internal as u16
+        }
+    }
+}
 /// Borrow immutable response bytes; NULL is returned for a NULL buffer.
 /// # Safety
 /// The buffer must be live. Returned bytes expire at kb_buffer_free.
@@ -269,6 +331,8 @@ mod tests {
         let header = include_str!("../include/knightbus.h");
         for (name, value) in [
             ("KB_ABI_VERSION", ABI_VERSION as usize),
+            ("KB_JSON_VERSION", knightbus_sdk::json::VERSION as usize),
+            ("KB_MAX_JSON", knightbus_sdk::json::MAX_BYTES),
             ("KB_CONTROL_VERSION", CONTROL_VERSION as usize),
             ("KB_MAX_FRAME", ipc::MAX_FRAME),
             ("KB_MAX_CONFIG_BYTES", MAX_CONFIG_BYTES),
@@ -412,6 +476,62 @@ mod tests {
             })
         );
         let owned = output;
+        let json = br#"{"kind":"control","value":["list"]}"#;
+        let mut json_output = std::ptr::null_mut();
+        assert_eq!(
+            // SAFETY: Inputs and handle remain live, output storage is writable.
+            unsafe {
+                kb_call_json(
+                    handle,
+                    knightbus_sdk::json::VERSION,
+                    json.as_ptr(),
+                    json.len(),
+                    5000,
+                    &mut json_output,
+                )
+            },
+            0
+        );
+        // SAFETY: Buffer was returned above and remains owned until freed below.
+        let value = unsafe {
+            std::slice::from_raw_parts(kb_buffer_data(json_output), kb_buffer_len(json_output))
+        };
+        assert_eq!(value, br#"{"devices":[]}"#);
+        // SAFETY: Free the only owned reference once.
+        unsafe {
+            kb_buffer_free(json_output);
+        }
+        assert_eq!(
+            // SAFETY: Valid input, deliberately incompatible JSON version.
+            unsafe {
+                kb_call_json(
+                    handle,
+                    knightbus_sdk::json::VERSION + 1,
+                    json.as_ptr(),
+                    json.len(),
+                    5000,
+                    &mut json_output,
+                )
+            },
+            Error::Version as u16
+        );
+        assert!(json_output.is_null());
+        let denied = br#"{"kind":"control","value":["shutdown"]}"#;
+        assert_eq!(
+            // SAFETY: Valid request and writable output; target rejects this operation.
+            unsafe {
+                kb_call_json(
+                    handle,
+                    knightbus_sdk::json::VERSION,
+                    denied.as_ptr(),
+                    denied.len(),
+                    5000,
+                    &mut json_output,
+                )
+            },
+            Error::Denied as u16
+        );
+        assert!(json_output.is_null());
         assert_eq!(
             // SAFETY: The test owns the input slices and live handles; null cases are explicitly supported by the ABI.
             unsafe { kb_call(handle, request.as_ptr(), request.len(), 5000, &mut output) },

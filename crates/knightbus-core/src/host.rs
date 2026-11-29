@@ -232,6 +232,9 @@ pub struct Status {
     /// Whether short-lived PIN pairing is supported by the service.
     #[serde(default)]
     pub pin_pairing: bool,
+    /// Application-owned expiring grants are supported by this service.
+    #[serde(default)]
+    pub grant_leases: bool,
     /// Host process, used to wait for complete service shutdown.
     #[serde(default)]
     pub process_id: u32,

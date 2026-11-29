@@ -279,6 +279,79 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn expiring_application_grants_have_mode_parity_and_survive_client_crash_safely() {
+        const TTL_MS: u64 = 300;
+        const REQUEST_MS: u64 = 5000;
+        const TOKEN: u64 = 42;
+        let grant = || Command::LeaseGrant {
+            device: KEY,
+            peer: PEER,
+            token: TOKEN,
+            ttl_ms: TTL_MS,
+        };
+        let host = runtime();
+        let mut embedded = Embedded::connect(&host).unwrap();
+        embedded.request(grant(), REQUEST_MS).unwrap();
+        let Reply::Session(first) = embedded
+            .request(Command::Attach(vec![KEY]), REQUEST_MS)
+            .unwrap()
+        else {
+            panic!()
+        };
+        wait(
+            &mut |c| embedded.request(c, REQUEST_MS),
+            first.id,
+            SessionState::Closed,
+        );
+        assert_eq!(
+            embedded.request(Command::Permissions(KEY), REQUEST_MS),
+            Ok(Reply::Peers(vec![]))
+        );
+        assert_eq!(
+            embedded.request(
+                Command::RenewGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: TOKEN,
+                    ttl_ms: TTL_MS
+                },
+                REQUEST_MS
+            ),
+            Err(Error::NotFound)
+        );
+        host.shutdown();
+        host.join().unwrap();
+
+        let host = runtime();
+        let (root, endpoint) = location();
+        let listener = Listener::bind(&endpoint).unwrap();
+        let runner = host.clone();
+        let worker = std::thread::spawn(move || runner.serve(&listener));
+        let mut client = Client::connect(&endpoint).unwrap();
+        client.request(grant(), REQUEST_MS).unwrap();
+        let Reply::Session(second) = client
+            .request(Command::Attach(vec![KEY]), REQUEST_MS)
+            .unwrap()
+        else {
+            panic!()
+        };
+        // Drop without release or detach, exactly as when an application dies.
+        drop(client);
+        let mut observer = Client::connect(&endpoint).unwrap();
+        wait(
+            &mut |c| observer.request(c, REQUEST_MS),
+            second.id,
+            SessionState::Closed,
+        );
+        assert_eq!(
+            observer.request(Command::Permissions(KEY), REQUEST_MS),
+            Ok(Reply::Peers(vec![]))
+        );
+        observer.request(Command::Shutdown, REQUEST_MS).unwrap();
+        worker.join().unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn descriptor_codec_and_new_commands_are_bounded_and_round_trip() {
         let response = Response {
             id: 9,

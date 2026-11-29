@@ -287,7 +287,13 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
                 | Command::Poll(_)
                 | Command::Permissions(_)
         );
-        let permission = matches!(command, Command::Authorize { .. } | Command::Unshare(_));
+        let permission = matches!(
+            command,
+            Command::Authorize { .. }
+                | Command::LeaseGrant { .. }
+                | Command::ReleaseGrant { .. }
+                | Command::Unshare(_)
+        );
         let shutdown = matches!(command, Command::Shutdown);
         let result = self
             .engine

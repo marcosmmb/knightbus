@@ -18,6 +18,13 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             if self.stopped {
                 return Err(Error::State);
             }
+            if self
+                .grants
+                .get(&(device.id, peer))
+                .is_some_and(|g| g.lease.is_some())
+            {
+                return Err(Error::State);
+            }
             let existing = self.grants.contains_key(&(device.id, peer));
             let device_grants = self
                 .grants
@@ -34,8 +41,11 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             {
                 let credit = self
                     .budget
-                    .reserve(std::mem::size_of::<((DeviceId, PeerId), Credit)>(), 0)?;
-                entry.insert(credit);
+                    .reserve(std::mem::size_of::<((DeviceId, PeerId), Grant)>(), 0)?;
+                entry.insert(Grant {
+                    _credit: credit,
+                    lease: None,
+                });
             }
         } else {
             self.grants.remove(&(device.id, peer));
@@ -50,6 +60,95 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         }
         self.emit_inventory(device.id, Some(peer));
         Ok(Reply::Done)
+    }
+    fn lease_grant(
+        &mut self,
+        caller: Caller,
+        device: DeviceKey,
+        peer: PeerId,
+        token: u64,
+        ttl_ms: u64,
+        renew: bool,
+    ) -> Result<Reply> {
+        if !caller.administrator {
+            return Err(Error::Denied);
+        }
+        if token == 0 || ttl_ms == 0 || ttl_ms > MAX_GRANT_LEASE_MS {
+            return Err(Error::Invalid);
+        }
+        if self.stopped {
+            return Err(Error::State);
+        }
+        if !self.allowed(caller, device) {
+            return Err(Error::NotFound);
+        }
+        let expires = self.clock.now().checked_add(ttl_ms).ok_or(Error::Invalid)?;
+        if renew {
+            let grant = self
+                .grants
+                .get_mut(&(device.id, peer))
+                .ok_or(Error::NotFound)?;
+            if grant.lease.is_none_or(|(owner, _)| owner != token) {
+                return Err(Error::Denied);
+            }
+            grant.lease = Some((token, expires));
+        } else {
+            if self.grants.contains_key(&(device.id, peer)) {
+                return Err(Error::State);
+            }
+            self.authorize(caller, device, peer, true)?;
+            self.grants.get_mut(&(device.id, peer)).unwrap().lease = Some((token, expires));
+        }
+        Ok(Reply::Done)
+    }
+    fn release_grant(
+        &mut self,
+        caller: Caller,
+        device: DeviceKey,
+        peer: PeerId,
+        token: u64,
+    ) -> Result<Reply> {
+        if !caller.administrator {
+            return Err(Error::Denied);
+        }
+        if token == 0 {
+            return Err(Error::Invalid);
+        }
+        if !self.allowed(caller, device) {
+            return Err(Error::NotFound);
+        }
+        let Some(grant) = self.grants.get(&(device.id, peer)) else {
+            return Ok(Reply::Done);
+        };
+        if grant.lease.is_none_or(|(owner, _)| owner != token) {
+            return Err(Error::Denied);
+        }
+        self.authorize(caller, device, peer, false)
+    }
+    // No allocation on the tick path. Revocation uses the same drain path as an
+    // explicit administrator denial, including native cleanup/quarantine.
+    pub(super) fn expire_grants(&mut self, now: u64) {
+        loop {
+            let expired = self.grants.iter().find_map(|((id, peer), grant)| {
+                grant
+                    .lease
+                    .filter(|(_, end)| now >= *end)
+                    .map(|_| (*id, *peer))
+            });
+            let Some((device, peer)) = expired else {
+                break;
+            };
+            self.grants.remove(&(device, peer));
+            let mut cursor = None;
+            while let Some(id) = self.next_session(cursor) {
+                cursor = Some(id);
+                let view = &self.sessions[&id].view;
+                if view.peer == peer && view.devices.iter().any(|key| key.id == device) {
+                    self.drain(id, Error::Deadline);
+                }
+            }
+            self.emit_inventory(device, Some(peer));
+        }
     }
     fn subscribe(&mut self, caller: Caller) -> Result<Reply> {
         let reserved = caller.administrator
@@ -152,6 +251,7 @@ impl<B: ExporterBackend, C: Clock> ControlTarget for Engine<B, C> {
         if self.clock.now() >= deadline {
             return Err(Error::Deadline);
         }
+        self.expire_grants(self.clock.now());
         match command {
             Command::Version => Ok(Reply::Version(crate::VERSION.into())),
             Command::Host(_) => Err(if caller.administrator {
@@ -219,6 +319,23 @@ impl<B: ExporterBackend, C: Clock> ControlTarget for Engine<B, C> {
                 peer,
                 allow,
             } => self.authorize(caller, device, peer, allow),
+            Command::LeaseGrant {
+                device,
+                peer,
+                token,
+                ttl_ms,
+            } => self.lease_grant(caller, device, peer, token, ttl_ms, false),
+            Command::RenewGrant {
+                device,
+                peer,
+                token,
+                ttl_ms,
+            } => self.lease_grant(caller, device, peer, token, ttl_ms, true),
+            Command::ReleaseGrant {
+                device,
+                peer,
+                token,
+            } => self.release_grant(caller, device, peer, token),
             Command::Permissions(key) => self.permissions(caller, key),
             Command::Attach(keys) => self.attach(caller, keys, deadline),
             Command::Detach(id) => {

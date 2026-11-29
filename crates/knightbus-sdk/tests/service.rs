@@ -208,6 +208,7 @@ fn host_frames_fit_the_existing_credential_and_pairing_limits() {
             importer: false,
             discovery: false,
             pin_pairing: true,
+            grant_leases: true,
             process_id: 1,
             capture_ready: false,
             storage_consent_ready: false,

@@ -191,3 +191,29 @@ fn attachment_waits_for_clear_and_cannot_enter_the_old_runtime() {
     assert!(!fixture.host.events.lock().unwrap().contains(&"attach"));
     assert!(fixture.service.selected.lock().unwrap().is_none());
 }
+
+#[test]
+fn unpaired_application_grants_are_denied_before_runtime_dispatch() {
+    let (fixture, _, _) = Fixture::new(Command::Sessions);
+    let unpaired = PeerId([42; 32]);
+    for command in [
+        Command::LeaseGrant {
+            device: DEVICE,
+            peer: unpaired,
+            token: 1,
+            ttl_ms: 100,
+        },
+        Command::RenewGrant {
+            device: DEVICE,
+            peer: unpaired,
+            token: 1,
+            ttl_ms: 100,
+        },
+    ] {
+        assert_eq!(
+            fixture.service.execute(ADMIN, command, u64::MAX),
+            Err(Error::Denied)
+        );
+    }
+    assert!(fixture.host.events.lock().unwrap().is_empty());
+}

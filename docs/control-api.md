@@ -6,7 +6,7 @@ use its `Command`, `Reply`, stable `Error`, session state and bounded events.
 OS-authenticated `knightbus-ipc`. `Runtime::exporter` also accepts an application
 provided engine/backend without introducing a second forwarding implementation.
 
-The current control schema is version 4; the independently versioned C ABI is 1.
+The current control schema is version 5; the independently versioned C ABI is 1.
 `Info` returns the control version, restart epoch and monotonic milliseconds.
 `Version` returns the product build, such as `v0.1.0-512514d`; it does not change
 the control or ABI version. Older hosts can reject this optional metadata command.
@@ -89,6 +89,9 @@ a session ID is `(u64 epoch, u64 serial)`; a peer fingerprint is 32 bytes.
 | 11 | Permissions | device key |
 | 12 | Info | none |
 | 17 | Version | none |
+| 18 | LeaseGrant | device key, peer, u64 ownership token, u64 TTL milliseconds |
+| 19 | RenewGrant | device key, peer, u64 ownership token, u64 TTL milliseconds |
+| 20 | ReleaseGrant | device key, peer, u64 ownership token |
 | 13 | Inspect | device key |
 | 14 | Sessions | none |
 | 15 | Unshare | device key |
@@ -143,8 +146,8 @@ Device-list records append a u16 byte length and UTF-8 product name, limited to
 128 bytes; zero means no name is available. Names are display metadata and use
 the same grant filtering as device IDs. Authenticated network control handshakes
 include this filtered inventory before USB discovery. Both computers and their
-local app/service must use version 4; older peers fail version negotiation.
-The C calling ABI remains 1; `KB_CONTROL_VERSION` is 4.
+local app/service must use the current control version; older peers fail version negotiation.
+The C calling ABI remains 1; `KB_CONTROL_VERSION` is 5.
 
 ## Host setup (introduced in control version 2)
 
@@ -212,3 +215,103 @@ read-only SetupAPI information set; it never creates a controller. The `staged`
 value means a USB/IP UDE controller is present, not successful device attachment. Restart the
 service after changing driver packages. Physical host inventory excludes USB hubs
 and billboard devices; raw CLI enumeration remains available for inspection.
+
+## Application grant lifetimes (control version 5)
+
+Applications that share only during an activity should use `LeaseGrant`,
+`RenewGrant`, and `ReleaseGrant` instead of persistent `Authorize` grants. Host
+status reports `grant_leases=true`. Version 5 negotiates these semantics and the
+status capability explicitly: update both network peers, local services, SDKs,
+and other management clients together. The C calling ABI remains 1. There are no
+changes to USB/IP framing or to native backends.
+
+`LeaseGrant` takes an exact device key, paired importer fingerprint, nonzero
+application-generated 64-bit ownership token, and relative TTL from 1 through
+`MAX_GRANT_LEASE_MS` (15,000 milliseconds). Use a fresh cryptographically random
+token per activity, retained only in memory. The token distinguishes application
+ownership; it is not an authentication credential. Only administrators can manage
+these grants. Service hosts check persistent peer enrollment before creation and
+renewal, just as they check ordinary authorization.
+
+Creation refuses any existing grant for that device/peer, including one with the
+same token. It does not adopt standalone permissions. Renewal requires the
+original token and an unexpired grant; an expired/revoked grant cannot be revived
+by renewal. `Authorize(allow=true)` cannot silently convert an application grant
+into a persistent one. An explicit administrator deny, unshare, peer revocation,
+physical removal, or generation change can still invalidate a grant.
+
+`ReleaseGrant` revokes only a matching device/peer/token and uses the existing
+native drain path. An absent grant is an idempotent success; a stale device key
+is NotFound, and a different owner or persistent grant is Denied. Release success
+acknowledges revocation, not completed native release. Observe session status:
+Draining and Quarantined never mean that native resources have retired.
+
+Expiry uses the exporter's monotonic clock. It denies new admission immediately
+and drains existing imports on the next engine tick, independent of control
+connection lifetime and importer heartbeats. Hosts must keep ticking without a
+management client; the shipped host also ticks during idle housekeeping. Restart
+never restores these grants. Renew well before expiry, stop renewing as soon as
+an activity ends, and explicitly release on normal completion. On an ambiguous
+mutation failure, inspect state or release the original token; never automatically
+replay creation with a new token. These operations have identical semantics in
+Embedded and Service modes. Existing persistent grants keep their original
+connection-independent semantics.
+
+The CLI exposes `lease-grant ID GENERATION PEER TOKEN TTL_MS`,
+`renew-grant ID GENERATION PEER TOKEN TTL_MS`, and
+`release-grant ID GENERATION PEER TOKEN` through `manage ENDPOINT`.
+
+## JSON C facade
+
+`kb_json_version()` reports `KB_JSON_VERSION` (currently 1). The optional
+`kb_call_json(handle, json_version, bytes, length, timeout_ms, &out)` entry point
+parses and presents the same control commands, avoiding a binary management codec
+in every C/C++ consumer. It works on handles from either `kb_service_open` or
+`kb_embedded_open`; host setup remains supported only by an idle-capable service.
+It uses the same thread, timeout, authentication and panic-containment rules as
+`kb_call`. It never forwards USB data or starts an extra process.
+
+Requests are UTF-8 JSON without a trailing NUL, at most `KB_MAX_JSON` (256 KiB):
+
+```json
+{"kind":"control","value":["list"]}
+```
+
+The `control` array uses the shared CLI command vocabulary, with at most six
+string arguments of at most 256 bytes each. It also exposes `subscribe`,
+`poll SUBSCRIPTION`, and `unsubscribe SUBSCRIPTION`. Every 64-bit identifier and
+token is a decimal string, preserving values above JavaScript's safe integer
+range. The host request form uses the existing typed host schema:
+
+```json
+{"kind":"host","value":{"operation":"status"}}
+```
+
+Successful calls return zero and an owned, non-NUL-terminated JSON `KbBuffer`;
+release it with `kb_buffer_free`. Unlike `kb_call`, operation errors are returned
+directly as the stable numeric error code, with `out=NULL`. There are no implicit
+retries. Responses remain valid after the handle closes. The binary frame request
+ID counter and the JSON facade may be used on the same serialized handle; SDK
+transport correlation is internal.
+
+Successful reply objects contain one of these fields:
+
+- `done`: true for an accepted mutation.
+- `host`: the existing `{kind,value}` typed host reply.
+- `devices`: records with `key:{id,generation}`, `name`, `busy`, `shared`,
+  `vendor`, `product`, `speed`, and `class`.
+- `peers`: lowercase full hexadecimal fingerprints.
+- `sessions`: `{epoch,serial}` identifiers.
+- `session`: `id`, `peer`, lowercase `state`, optional numeric `error` (null on
+  success), and `devices` keys.
+- `subscription`: a decimal string; `event`: null or `{sequence,kind,session}`
+  where kind is `inventory`, `session`, or `resync`.
+- `key`, `text`, `storage`, `speed` for descriptor inspection. Readable descriptors
+  do not establish native capture permission.
+- `version`, `epoch`, `now` for Info; `buildVersion` for Version.
+
+JSON presentation is implemented in the reusable `knightbus_sdk::json` module.
+Unknown fields and trailing JSON are rejected. The management frame remains
+bounded independently by the existing binary transport limit. A response that
+cannot fit returns Exhausted. Raw transport credentials and USB payloads never
+appear in this facade.
