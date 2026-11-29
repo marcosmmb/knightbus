@@ -29,7 +29,7 @@ pub fn list() -> Result<Vec<PhysicalDevice>> {
         .collect())
 }
 /// Enumerate physical devices; unsupported exporter platforms fail explicitly.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn list() -> Result<Vec<PhysicalDevice>> {
     Err(Error::Unsupported)
 }
@@ -48,7 +48,7 @@ pub fn inspect(registry: u64) -> Result<Device> {
     Ok(native::inspect(id, id.device_key())?.device)
 }
 /// Physical descriptor inspection requires an implemented exporter adapter.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn inspect(_: u64) -> Result<Device> {
     Err(Error::Unsupported)
 }
@@ -71,8 +71,43 @@ pub fn shareable() -> Result<Vec<PhysicalDevice>> {
             })
             .collect())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_list(true)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Err(Error::Unsupported)
     }
+}
+
+/// Enumerate Linux USB devices from kernel-cached sysfs metadata.
+#[cfg(target_os = "linux")]
+pub fn list() -> Result<Vec<PhysicalDevice>> {
+    linux_list(false)
+}
+#[cfg(target_os = "linux")]
+fn linux_list(shareable: bool) -> Result<Vec<PhysicalDevice>> {
+    Ok(knightbus_linux_exporter::inventory::enumerate()?
+        .into_iter()
+        .filter(|d| !shareable || knightbus_core::topology::shareable_class(d.class))
+        .map(|d| PhysicalDevice {
+            id: d.device_key().id,
+            registry: d.registry_id,
+            vendor: d.vendor,
+            product: d.product,
+            name: d.name,
+        })
+        .collect())
+}
+/// Inspect a Linux physical incarnation without capturing any interfaces.
+#[cfg(target_os = "linux")]
+pub fn inspect(registry: u64) -> Result<Device> {
+    use knightbus_linux_exporter::inventory;
+    let id = inventory::enumerate()?
+        .into_iter()
+        .find(|d| d.registry_id == registry)
+        .ok_or(Error::NotFound)?;
+    let key = id.device_key();
+    Ok(inventory::inspect(id, key)?.device)
 }

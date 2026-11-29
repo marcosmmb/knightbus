@@ -14,12 +14,12 @@ use std::{
 
 const MAX_CONTROL_CONNECTIONS: usize = 16;
 const CONNECTION_CAPACITY_POLL: std::time::Duration = std::time::Duration::from_millis(20);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const EXPORTER_RESOURCES: ResourceLimits = ResourceLimits {
     bytes: 32 * 1024 * 1024,
     requests: 64,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const EXPORTER_LEASE_MS: u64 = 60_000;
 
 pub(crate) const ADMIN: Caller = Caller {
@@ -272,14 +272,14 @@ impl Runtime {
         Ok(())
     }
 }
-#[cfg(target_os = "macos")]
-struct MacExporter {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct PhysicalExporter {
     generation: std::sync::atomic::AtomicU64,
     host: Arc<Host<knightbus_core::exporter::Group, Mono>>,
     budget: Budget,
 }
-#[cfg(target_os = "macos")]
-impl Managed for MacExporter {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Managed for PhysicalExporter {
     fn execute(&self, caller: Caller, command: Command, deadline: u64) -> Result<Reply> {
         self.host.execute(caller, command, deadline)
     }
@@ -293,6 +293,9 @@ impl Managed for MacExporter {
         self.host.audit()
     }
     fn add_exporter(&self, config: &Configuration) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        use knightbus_linux_exporter::{inventory as native, native::Native};
+        #[cfg(target_os = "macos")]
         use knightbus_macos_exporter::native::{self, Native};
         let Role::Exporter {
             registry,
@@ -318,7 +321,16 @@ impl Managed for MacExporter {
                 devices
                     .into_iter()
                     .find(|id| id.registry_id == *registry)
-                    .and_then(native::display_name)
+                    .and_then(|id| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            native::display_name(id)
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            id.name
+                        }
+                    })
             });
             self.host.register_backend(device.clone(), name, |group| {
                 group.insert(&device, Box::new(backend), &self.budget)
@@ -340,9 +352,14 @@ impl Managed for MacExporter {
             .into_iter()
             .find(|d| d.registry_id == *registry)
             .ok_or(Error::NotFound)?;
+        #[cfg(target_os = "macos")]
         if *storage_unmounted {
             native::request_storage_access(id.registry_id)?;
         }
+        #[cfg(target_os = "macos")]
+        let name = native::display_name(id);
+        #[cfg(target_os = "linux")]
+        let name = id.name.clone();
         // Capture generations advance even when the physical device was not replugged.
         // Rust 1.88 does not yet support try_update; retain its compatible alias.
         #[allow(deprecated)]
@@ -354,13 +371,11 @@ impl Managed for MacExporter {
                 |current| current.checked_add(1),
             )
             .map_err(|_| Error::Exhausted)?;
-        let snapshot = native::inspect(
-            id,
-            DeviceKey {
-                id: id.device_key().id,
-                generation,
-            },
-        )?;
+        let key = DeviceKey {
+            id: id.device_key().id,
+            generation,
+        };
+        let snapshot = native::inspect(id, key)?;
         if !storage_unmounted
             && snapshot
                 .device
@@ -374,14 +389,22 @@ impl Managed for MacExporter {
         let device = snapshot.device.clone();
         let key = device.key;
         let budget = self.budget.clone();
+        #[cfg(target_os = "linux")]
+        let storage_unmounted = *storage_unmounted;
         let backend =
             knightbus_core::exporter::Backend::new(device.clone(), &self.budget, move || {
-                Native::open(snapshot, true, budget)
+                #[cfg(target_os = "macos")]
+                {
+                    Native::open(snapshot, true, budget)
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    Native::open(snapshot, true, storage_unmounted, budget)
+                }
             })?;
-        self.host
-            .register_backend(device.clone(), native::display_name(id), |group| {
-                group.insert(&device, Box::new(backend), &self.budget)
-            })?;
+        self.host.register_backend(device.clone(), name, |group| {
+            group.insert(&device, Box::new(backend), &self.budget)
+        })?;
         for peer in grants {
             self.host.execute(
                 ADMIN,
@@ -396,7 +419,7 @@ impl Managed for MacExporter {
         Ok(())
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn exporter(config: &Configuration) -> Result<Runtime> {
     let store = Store::open(&config.state)?;
     let usb = TcpListener::bind(config.usb).map_err(|_| Error::Unavailable)?;
@@ -413,7 +436,7 @@ fn exporter(config: &Configuration) -> Result<Runtime> {
     )?;
     let budget = engine.budget();
     let host = Arc::new(Host::new(engine, store.identity()?, store.peers()?));
-    let managed = Arc::new(MacExporter {
+    let managed = Arc::new(PhysicalExporter {
         generation: std::sync::atomic::AtomicU64::new(1),
         host: host.clone(),
         budget,
@@ -421,7 +444,7 @@ fn exporter(config: &Configuration) -> Result<Runtime> {
     managed.add_exporter(config)?;
     Runtime::spawn(managed, move || host.run(usb, control, None, Some(&store)))
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn exporter(_: &Configuration) -> Result<Runtime> {
     Err(Error::Unsupported)
 }

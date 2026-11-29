@@ -381,8 +381,8 @@ impl Service {
                         .identities()
                         .map(security::display_fingerprint)
                         .collect(),
-                    exporter: cfg!(target_os = "macos"),
-                    importer: cfg!(windows),
+                    exporter: cfg!(any(target_os = "macos", target_os = "linux")),
+                    importer: cfg!(any(windows, target_os = "linux")),
                     discovery: cfg!(feature = "mdns"),
                     pin_pairing: true,
                     grant_leases: true,
@@ -931,11 +931,11 @@ fn unhex(value: &str) -> Result<Vec<u8>> {
 }
 
 fn capture_ready() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         knightbus_broker::client::inherited().is_some()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         false
     }
@@ -950,7 +950,15 @@ fn driver_status() -> Option<host::DriverStatus> {
             Err(_) => host::DriverStatus::Unavailable,
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Some(match knightbus_linux_importer::native::available() {
+            Ok(true) => host::DriverStatus::Staged,
+            Ok(false) => host::DriverStatus::Missing,
+            Err(_) => host::DriverStatus::Unavailable,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
@@ -975,6 +983,8 @@ fn prerequisites(driver: Option<host::DriverStatus>) -> &'static str {
                 "The Windows driver store could not be checked. Repair the installed service and retry."
             }
         }
+    } else if cfg!(target_os = "linux") {
+        "Linux export requires write access to the selected /dev/bus/usb device and consent to detach its interface drivers. Unmount storage first. Import requires loading vhci_hcd and write access to its sysfs attach attribute; the service does not load modules or elevate privileges."
     } else {
         "No native exporter or importer is available in this build."
     }

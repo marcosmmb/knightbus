@@ -13,6 +13,7 @@ The workflow below applies to either role wherever a suitable backend is availab
 Backend availability, device capabilities and installation requirements depend on
 the operating system and build; see [native adapters](architecture.md#native-adapters)
 for implementation-specific details.
+Linux users should first follow the [native permissions and controller setup](platforms.md#build-and-run-on-linux).
 
 The daemon runs in the foreground. Its local endpoint and credentials belong to
 its OS account. Normal same-account management requires no elevation. Both hosting

@@ -1912,6 +1912,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "knightbus-linux-exporter"
+version = "0.1.0"
+dependencies = [
+ "knightbus-core",
+ "knightbus-usb",
+ "libc",
+ "libusb1-sys",
+]
+
+[[package]]
+name = "knightbus-linux-importer"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "knightbus-core",
+ "mio",
+]
+
+[[package]]
 name = "knightbus-macos-exporter"
 version = "0.1.0"
 dependencies = [
@@ -1932,6 +1951,8 @@ dependencies = [
  "knightbus-broker",
  "knightbus-core",
  "knightbus-ipc",
+ "knightbus-linux-exporter",
+ "knightbus-linux-importer",
  "knightbus-macos-exporter",
  "knightbus-transport",
  "knightbus-windows-importer",
@@ -2043,6 +2064,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "libusb1-sys"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da050ade7ac4ff1ba5379af847a10a10a8e284181e060105bf8d86960ce9ce0f"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2134,6 +2167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "30d65c71f1ce40ab09135ce117d742b9f8a19ff91a41a8b57ed50bc2de59c427"
 dependencies = [
  "libc",
+ "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -4277,6 +4311,12 @@ dependencies = [
  "serde_core",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"

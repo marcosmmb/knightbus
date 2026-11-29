@@ -1,6 +1,6 @@
 //! Importer hosting. Only lifecycle metadata crosses control IPC; the existing
 //! transport Forwarder and native backend own every USB request.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::policy::ATTACH_TIMEOUT_MS;
 use crate::{
     config::{Configuration, Role},
@@ -87,14 +87,14 @@ fn inventory(
     )?
     .list_until(operation)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn start(_: &Configuration) -> Result<crate::Runtime> {
     Err(Error::Unsupported)
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) use host::start;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod host;
 
 #[cfg(test)]

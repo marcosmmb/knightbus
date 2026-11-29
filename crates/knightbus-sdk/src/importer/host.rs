@@ -1,8 +1,8 @@
 use super::*;
 use crate::runtime::Managed;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::runtime::Runtime;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -182,7 +182,7 @@ impl Host {
         let peers = self.peers.lock().map_err(|_| Error::Internal)?.clone();
         connect_with_trust(&self.config, &self.identity, &peers, operation)
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn run(&self) -> Result<()> {
         self.run_jobs(|id, key, deadline| self.forward(id, key, deadline))
     }
@@ -263,7 +263,7 @@ impl Host {
             }
         })
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn forward(&self, id: SessionId, key: DeviceKey, deadline: u64) -> Result<()> {
         let cancelled = || self.cancelled(id);
         let operation = Operation::new(
@@ -274,6 +274,7 @@ impl Host {
         );
         let (stream, remote) = self.connect(&operation)?;
         let budget = self.budget.clone();
+        #[cfg(windows)]
         let mut forwarding = knightbus_transport::importer::connect_backend_until(
             stream,
             key.id.bus_id(),
@@ -293,6 +294,16 @@ impl Host {
                     )?))
                 }
             },
+        )?;
+        #[cfg(target_os = "linux")]
+        let mut forwarding = knightbus_transport::importer::connect_until(
+            stream,
+            key.id.bus_id(),
+            id,
+            budget,
+            Duration::from_millis(deadline.saturating_sub(self.now()).min(ATTACH_TIMEOUT_MS)),
+            &operation,
+            knightbus_linux_importer::native::Controller::new,
         )?;
         loop {
             let expired = self.now() >= deadline && forwarding.state() == ImporterState::Attaching;
@@ -530,7 +541,7 @@ impl Managed for Host {
         }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn start(config: &Configuration) -> Result<Runtime> {
     let Role::Importer { peer } = config.role else {
         return Err(Error::Invalid);

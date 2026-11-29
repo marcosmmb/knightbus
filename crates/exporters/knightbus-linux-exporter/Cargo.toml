@@ -1,0 +1,18 @@
+[package]
+name = "knightbus-linux-exporter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Linux physical USB exporter using sysfs and asynchronous libusb"
+
+[dependencies]
+knightbus-core = { path = "../../knightbus-core" }
+knightbus-usb = { path = "../../knightbus-usb" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libusb1-sys = { version = "=0.7.0", features = ["vendored"] }
+libc = "=0.2.191"
+
+[lints]
+workspace = true

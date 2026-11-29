@@ -1,0 +1,17 @@
+[package]
+name = "knightbus-linux-importer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Linux vhci_hcd attachment through the shared KnightBus importer"
+
+[dependencies]
+knightbus-core = { path = "../../knightbus-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mio = { version = "=1.2.2", features = ["net", "os-poll"] }
+getrandom = "=0.2.17"
+
+[lints]
+workspace = true
