@@ -10,10 +10,7 @@ use knightbus_transport::security::{self, Store};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -70,7 +67,7 @@ pub struct Service {
     epoch: u64,
     selected: Mutex<Option<Selection>>,
     selection_changes: Mutex<()>,
-    subscription: AtomicU64,
+    subscription: Mutex<u64>,
     stop: Cancellation,
     #[cfg(feature = "mdns")]
     presence: Mutex<Option<Presence>>,
@@ -91,7 +88,7 @@ impl Service {
             epoch: security::epoch()?,
             selected: Mutex::new(None),
             selection_changes: Mutex::new(()),
-            subscription: AtomicU64::new(0),
+            subscription: Mutex::new(0),
             stop: Cancellation::default(),
             #[cfg(feature = "mdns")]
             presence: Mutex::new(None),
@@ -221,11 +218,11 @@ impl Service {
         match command {
             Command::Subscribe => {
                 // Never reuse an ID, even after the originating runtime is retired.
-                let id = self
-                    .subscription
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                    .map_err(|_| Error::Exhausted)?
-                    + 1;
+                let id = {
+                    let mut last = self.subscription.lock().map_err(|_| Error::Internal)?;
+                    *last = last.checked_add(1).ok_or(Error::Exhausted)?;
+                    *last
+                };
                 let mut subscriptions = selection
                     .subscriptions
                     .lock()

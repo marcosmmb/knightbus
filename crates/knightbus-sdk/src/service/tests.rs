@@ -519,10 +519,7 @@ fn stale_connection_cannot_poll_or_remove_replacement_subscriptions() {
 #[test]
 fn exhausted_service_subscription_ids_do_not_allocate_native_subscriptions() {
     let (fixture, _, _) = Fixture::new(Command::Version);
-    fixture
-        .service
-        .subscription
-        .store(u64::MAX, Ordering::Relaxed);
+    *fixture.service.subscription.lock().unwrap() = u64::MAX;
     assert_eq!(
         fixture.service.execute(ADMIN, Command::Subscribe, u64::MAX),
         Err(Error::Exhausted)
