@@ -20,6 +20,7 @@ pub struct KbHandle {
     mode: Mode,
     next: u64,
     poisoned: bool,
+    activity: knightbus_sdk::activity::Activity,
 }
 enum Mode {
     Embedded { control: Embedded, runtime: Runtime },
@@ -85,6 +86,7 @@ pub unsafe extern "C" fn kb_embedded_open(
             mode: Mode::Embedded { control, runtime },
             next: 0,
             poisoned: false,
+            activity: Default::default(),
         };
         // SAFETY: The caller supplies aligned writable output storage; null was rejected above.
         unsafe {
@@ -121,6 +123,7 @@ pub unsafe extern "C" fn kb_service_open(
             mode: Mode::Service(knightbus_sdk::connect_local(Path::new(path))?),
             next: 0,
             poisoned: false,
+            activity: Default::default(),
         };
         // SAFETY: The caller supplies aligned writable output storage; null was rejected above.
         unsafe {
@@ -259,6 +262,95 @@ pub unsafe extern "C" fn kb_call_json(
         }
     }
 }
+/// Version of the optional application-activity facade.
+#[unsafe(no_mangle)]
+pub extern "C" fn kb_activity_version() -> u32 {
+    knightbus_sdk::activity::VERSION
+}
+/// Validate a public identity without opening a service or granting access.
+/// # Safety
+/// Input must be readable for len bytes. No pointer is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_identity_validate(data: *const u8, len: usize) -> u16 {
+    guard(|| {
+        // SAFETY: The caller guarantees the readable input range.
+        knightbus_sdk::activity::validate_identity(unsafe {
+            bytes(data, len, knightbus_sdk::json::MAX_BYTES)?
+        })
+    })
+}
+/// Synchronous cancellation probe; nonzero cancels between management calls.
+/// The callback must not throw, unwind or reenter this handle.
+pub type KbCancelled = Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> u8>;
+/// Execute an application-owned activity using the same local control handle.
+/// Failures release only this activity. Stop is explicit; close also attempts
+/// release. Expiring daemon leases remain the crash/failed-cleanup fallback.
+/// # Safety
+/// Same pointer/serialization contract as kb_call_json. The cancellation context
+/// must remain live for this call; the callback is synchronous and never retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_activity_json(
+    handle: *mut KbHandle,
+    version: u32,
+    data: *const u8,
+    len: usize,
+    timeout_ms: u64,
+    cancelled: KbCancelled,
+    context: *mut std::ffi::c_void,
+    out: *mut *mut KbBuffer,
+) -> u16 {
+    if out.is_null() {
+        return Error::Invalid as u16;
+    }
+    // SAFETY: Caller provides aligned writable output storage.
+    unsafe {
+        *out = std::ptr::null_mut();
+    }
+    if handle.is_null() {
+        return Error::Invalid as u16;
+    }
+    // SAFETY: Caller exclusively owns this live handle for the call.
+    let handle = unsafe { &mut *handle };
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        if handle.poisoned {
+            return Err(Error::State);
+        }
+        if version != knightbus_sdk::activity::VERSION {
+            return Err(Error::Version);
+        }
+        // SAFETY: Caller guarantees the input allocation.
+        let request = knightbus_sdk::activity::request(unsafe {
+            bytes(data, len, knightbus_sdk::json::MAX_BYTES)?
+        })?;
+        let mode = &mut handle.mode;
+        let bytes = handle.activity.execute(
+            request,
+            timeout_ms,
+            &mut |command, timeout| match mode {
+                Mode::Embedded { control, .. } => control.request(command, timeout),
+                Mode::Service(control) => control.request(command, timeout),
+            },
+            &|| {
+                cancelled.is_some_and(|probe| {
+                    // SAFETY: Caller guarantees the callback/context lifetime and no unwind.
+                    unsafe { probe(context) != 0 }
+                })
+            },
+        )?;
+        // SAFETY: Caller provides aligned writable output storage.
+        unsafe {
+            *out = Box::into_raw(Box::new(KbBuffer(bytes)));
+        }
+        Ok(())
+    }));
+    match result {
+        Ok(result) => result.map_or_else(|e| e as u16, |()| 0),
+        Err(_) => {
+            handle.poisoned = true;
+            Error::Internal as u16
+        }
+    }
+}
 /// Borrow immutable response bytes; NULL is returned for a NULL buffer.
 /// # Safety
 /// The buffer must be live. Returned bytes expire at kb_buffer_free.
@@ -305,13 +397,23 @@ pub unsafe extern "C" fn kb_close(handle: *mut KbHandle) -> u16 {
             return Ok(());
         }
         // SAFETY: The ABI contract transfers this uniquely owned, live allocation back exactly once.
-        let handle = unsafe { Box::from_raw(handle) };
+        let mut handle = unsafe { Box::from_raw(handle) };
+        let mode = &mut handle.mode;
+        let cleanup = handle.activity.execute(
+            knightbus_sdk::activity::Request::Stop {},
+            knightbus_sdk::activity::MAX_TIMEOUT_MS,
+            &mut |command, timeout| match mode {
+                Mode::Embedded { control, .. } => control.request(command, timeout),
+                Mode::Service(control) => control.request(command, timeout),
+            },
+            &|| false,
+        );
         if let Mode::Embedded { runtime, .. } = &handle.mode {
             runtime.shutdown();
             runtime.join()?;
         }
         drop(handle);
-        Ok(())
+        cleanup.map(|_| ())
     })
 }
 
@@ -332,6 +434,11 @@ mod tests {
         for (name, value) in [
             ("KB_ABI_VERSION", ABI_VERSION as usize),
             ("KB_JSON_VERSION", knightbus_sdk::json::VERSION as usize),
+            (
+                "KB_ACTIVITY_VERSION",
+                knightbus_sdk::activity::VERSION as usize,
+            ),
+            ("KB_MAX_ACTIVITY_DEVICES", MAX_IMPORT_ATTACHMENTS),
             ("KB_MAX_JSON", knightbus_sdk::json::MAX_BYTES),
             ("KB_CONTROL_VERSION", CONTROL_VERSION as usize),
             ("KB_MAX_FRAME", ipc::MAX_FRAME),
@@ -411,6 +518,185 @@ mod tests {
         assert_eq!(unsafe { kb_close(handle) }, 0);
         // SAFETY: Response storage has independent ownership and has not yet been freed.
         unsafe { kb_buffer_free(output) };
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn activity_facade_cancels_rolls_back_and_closes_owned_resources() {
+        use knightbus_transport::security;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root = std::env::temp_dir().join(format!("kb-activity-{}", security::epoch().unwrap()));
+        let _directory = ipc::private::Directory::open(&root).unwrap();
+        let service = knightbus_sdk::service::Service::open(&root.join("state")).unwrap();
+        let Reply::Host(host::Reply::Status(mut status)) = service
+            .execute(
+                Caller {
+                    peer: PeerId([0; PEER_ID_BYTES]),
+                    administrator: true,
+                },
+                Command::Host(host::Request::Status),
+                u64::MAX,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        status.importer = true; // Model only the control contract; no driver or device is opened.
+        let request = format!(
+            r#"{{"operation":"begin_import","peer":{{"certificate":"{}","fingerprint":"{}"}},"usb":"127.0.0.1:3337","control":"127.0.0.1:3338"}}"#,
+            status.certificate, status.fingerprint
+        );
+        let identity = format!(
+            r#"{{"certificate":"{}","fingerprint":"{}"}}"#,
+            status.certificate, status.fingerprint
+        );
+        #[cfg(unix)]
+        let endpoint = root.join("socket");
+        #[cfg(windows)]
+        let endpoint = std::path::PathBuf::from(format!(
+            r"\\.\pipe\kb-activity-{}",
+            security::epoch().unwrap()
+        ));
+        let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let captured = tokens.clone();
+        let worker =
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(5);
+                let connection = loop {
+                    if let Some(connection) = listener.accept().unwrap() {
+                        break connection;
+                    }
+                    assert!(Instant::now() < end);
+                };
+                let _ = connection.serve(&ipc::local::Cancellation::default(), |_, command, _| {
+                    match command {
+                        Command::Info => Ok(Reply::Info {
+                            version: CONTROL_VERSION,
+                            epoch: 1,
+                            now: 0,
+                        }),
+                        Command::Host(host::Request::Status) => {
+                            Ok(Reply::Host(host::Reply::Status(status.clone())))
+                        }
+                        Command::Host(host::Request::Pair { .. }) => Ok(Reply::Done),
+                        Command::Host(host::Request::LeaseImport { token, .. })
+                        | Command::Host(host::Request::ReleaseImport { token }) => {
+                            captured.lock().unwrap().push(token);
+                            Ok(Reply::Done)
+                        }
+                        _ => Err(Error::Invalid),
+                    }
+                });
+            });
+        unsafe extern "C" fn cancelled(context: *mut std::ffi::c_void) -> u8 {
+            // SAFETY: This test passes a live AtomicBool for every callback invocation.
+            unsafe { &*context.cast::<AtomicBool>() }.load(Ordering::Relaxed) as u8
+        }
+        let mut flag = AtomicBool::new(false);
+        let context = (&mut flag as *mut AtomicBool).cast();
+        let mut handle = std::ptr::null_mut();
+        let mut output = std::ptr::null_mut();
+        let endpoint = endpoint.to_str().unwrap().as_bytes();
+        // SAFETY: All pointers refer to live local allocations; handles/buffers are consumed once.
+        unsafe {
+            assert_eq!(kb_activity_version(), knightbus_sdk::activity::VERSION);
+            assert_eq!(kb_identity_validate(identity.as_ptr(), identity.len()), 0);
+            assert_eq!(
+                kb_identity_validate(std::ptr::null(), 0),
+                Error::Invalid as u16
+            );
+            assert_eq!(
+                kb_activity_json(
+                    std::ptr::null_mut(),
+                    1,
+                    request.as_ptr(),
+                    request.len(),
+                    2000,
+                    None,
+                    std::ptr::null_mut(),
+                    &mut output
+                ),
+                Error::Invalid as u16
+            );
+            assert_eq!(
+                kb_service_open(ABI_VERSION, endpoint.as_ptr(), endpoint.len(), &mut handle),
+                0
+            );
+            assert_eq!(
+                kb_activity_json(
+                    handle,
+                    99,
+                    request.as_ptr(),
+                    request.len(),
+                    2000,
+                    Some(cancelled),
+                    context,
+                    &mut output
+                ),
+                Error::Version as u16
+            );
+            assert!(output.is_null());
+            assert_eq!(
+                kb_activity_json(
+                    handle,
+                    1,
+                    request.as_ptr(),
+                    request.len(),
+                    2000,
+                    Some(cancelled),
+                    context,
+                    &mut output
+                ),
+                0
+            );
+            kb_buffer_free(output);
+            flag.store(true, Ordering::Relaxed);
+            let poll = br#"{"operation":"poll"}"#;
+            assert_eq!(
+                kb_activity_json(
+                    handle,
+                    1,
+                    poll.as_ptr(),
+                    poll.len(),
+                    2000,
+                    Some(cancelled),
+                    context,
+                    &mut output
+                ),
+                Error::Cancelled as u16
+            );
+            assert!(output.is_null());
+            flag.store(false, Ordering::Relaxed);
+            assert_eq!(
+                kb_activity_json(
+                    handle,
+                    1,
+                    request.as_ptr(),
+                    request.len(),
+                    2000,
+                    Some(cancelled),
+                    context,
+                    &mut output
+                ),
+                0
+            );
+            assert_eq!(kb_close(handle), 0);
+            let response =
+                std::slice::from_raw_parts(kb_buffer_data(output), kb_buffer_len(output));
+            assert!(std::str::from_utf8(response).unwrap().contains("identity"));
+            kb_buffer_free(output);
+        }
+        worker.join().unwrap();
+        let tokens = tokens.lock().unwrap();
+        assert_eq!(tokens.len(), 4);
+        assert_eq!(tokens[0], tokens[1]);
+        assert_eq!(tokens[2], tokens[3]);
+        assert_ne!(tokens[0], tokens[2]);
+        drop(service);
         std::fs::remove_dir_all(root).unwrap();
     }
 

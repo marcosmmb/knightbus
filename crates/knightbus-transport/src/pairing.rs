@@ -435,6 +435,50 @@ mod tests {
         (joined, accepted, authenticated, host, client)
     }
     #[test]
+    fn pake_messages_and_secret_match_the_previous_pairing_protocol() {
+        // Fixed entropy is test-only. These vectors were produced by spake2 0.4.0
+        // with our existing PIN and role identities; no legacy crypto ships.
+        struct Fixed(u8);
+        impl spake2::rand_core::TryRng for Fixed {
+            type Error = std::convert::Infallible;
+            fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+                Ok(u32::from_le_bytes([self.0; size_of::<u32>()]))
+            }
+            fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+                Ok(u64::from_le_bytes([self.0; size_of::<u64>()]))
+            }
+            fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> std::result::Result<(), Self::Error> {
+                bytes.fill(self.0);
+                Ok(())
+            }
+        }
+        impl spake2::rand_core::TryCryptoRng for Fixed {}
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        let password = Password::new(b"123456");
+        let client_id = PakeIdentity::new(CLIENT_ID);
+        let server_id = PakeIdentity::new(SERVER_ID);
+        let (client, client_message) =
+            Spake2::<Ed25519Group>::start_a_with_rng(&password, &client_id, &server_id, Fixed(1));
+        let (server, server_message) =
+            Spake2::<Ed25519Group>::start_b_with_rng(&password, &client_id, &server_id, Fixed(2));
+        assert_eq!(
+            hex(&client_message),
+            "4184e9372ffa14b4c3a5d8b1dbb86da69dbd72888b7c39dac0f69d5bc7042cba67"
+        );
+        assert_eq!(
+            hex(&server_message),
+            "4201ec92963795d4563e7a5e071185fb20b1b8b3e855d5c79cf0518e40797a80a3"
+        );
+        let secret = client.finish(&server_message).unwrap();
+        assert_eq!(secret, server.finish(&client_message).unwrap());
+        assert_eq!(
+            hex(&secret),
+            "1615426b21e0bd9703205a0c7352c4f75f3400d49319f19e173e6b58b6362b4f"
+        );
+    }
+    #[test]
     fn one_pin_enrolls_both_certificates_with_authenticated_metadata() {
         let (joined, accepted, authenticated, host, client) = exchange("123456");
         assert_eq!(joined.unwrap(), host.contact("Host"));

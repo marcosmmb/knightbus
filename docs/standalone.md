@@ -213,3 +213,10 @@ or `kb_service_open`. Both adapters expose the [same control contract](control-a
 Keep the embedded runtime alive for the whole forwarding session; its last owner
 requests shutdown and waits for native cleanup. Unlike a Service client exit,
 closing an embedded host ends forwarding.
+
+For application-owned forwarding, use the [activity facade](control-api.md#application-activities)
+and optional [C++17 wrapper](../crates/knightbus-ffi/include/knightbus.hpp).
+The SDK owns grant/import tokens, rollback, attachment reconciliation and renewal.
+Your application supplies authenticated peers and device consent, polls while its
+activity is alive, and stops on completion. Native drivers and service installation
+remain independent of loading the SDK.

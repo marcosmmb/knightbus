@@ -187,3 +187,17 @@ Release packaging supports Developer ID signing with `--sign`, `--team-id`, and
 `--timestamp-url` on Windows. The macOS Team ID is compiled into the helpers;
 unsigned development builds cannot install privileged capture helpers.
 Publish the generated ZIP checksum file through your trusted release channel.
+
+### C++ SDK client checks
+
+The C++17 wrapper regression test uses an isolated real daemon without selecting
+or capturing USB devices. Build the SDK and service, then run:
+
+```sh
+cargo build -p knightbus -p knightbusd -p knightbus-ffi --locked
+python3 tests/sdk-client/run.py
+```
+
+Set `CXX` to select a C++17 compiler or pass `--binaries PATH` for another build
+directory. Rust tests cover activity cancellation, ambiguous mutations, ownership,
+renewal, and the C ABI; the C++ test covers dynamic loading and response ownership.

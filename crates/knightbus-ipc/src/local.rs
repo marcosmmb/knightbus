@@ -21,6 +21,9 @@ const GROUP_OTHER_WRITE: u32 = 0o022;
 const ACCEPT_TIMEOUT: Duration = Duration::from_millis(100);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const REQUESTS_PER_WINDOW: u32 = 32;
+/// Conservative client spacing, rounded up to stay below the service window limit.
+pub const REQUEST_SPACING: Duration =
+    Duration::from_millis((RATE_WINDOW.as_millis() as u64).div_ceil(REQUESTS_PER_WINDOW as u64));
 const IO_WORKERS: usize = 1;
 #[cfg(windows)]
 const PIPE_PREFIX: &str = r"\\.\pipe\";
@@ -353,8 +356,19 @@ impl Client {
         })
     }
 }
-impl KnightBusControl for Client {
-    fn call(&mut self, command: Command, deadline: u64) -> Result<Reply> {
+impl Client {
+    /// Bound the entire exchange by the caller's remaining local budget.
+    /// An interrupted exchange poisons the connection: mutations are not replayed.
+    pub fn call_with_timeout(
+        &mut self,
+        command: Command,
+        deadline: u64,
+        timeout: Duration,
+    ) -> Result<Reply> {
+        if timeout.is_zero() {
+            return Err(Error::Deadline);
+        }
+        let end = tokio::time::Instant::now() + timeout.min(IO_TIMEOUT);
         if self.failed {
             return Err(Error::State);
         }
@@ -365,21 +379,31 @@ impl KnightBusControl for Client {
             deadline,
             command,
         })?;
+        if tokio::time::Instant::now() >= end {
+            return Err(Error::Deadline);
+        }
         // After ambiguous I/O failure, never append another mutation to this stream.
         // The caller must reconnect and inspect state before deciding to retry.
-        let response = (|| {
-            self.runtime
-                .block_on(write_frame(&mut self.stream, &bytes))?;
-            let response = crate::decode_response(
-                &self
-                    .runtime
-                    .block_on(read_frame(&mut self.stream, IO_TIMEOUT))?,
-            )?;
-            if response.id != self.next {
-                return Err(Error::Invalid);
-            }
-            Ok(response)
-        })();
+        let response = self.runtime.block_on(async {
+            tokio::time::timeout_at(end, async {
+                write_frame(&mut self.stream, &bytes).await?;
+                let response =
+                    crate::decode_response(&read_frame(&mut self.stream, IO_TIMEOUT).await?)?;
+                if response.id != self.next {
+                    return Err(Error::Invalid);
+                }
+                Ok(response)
+            })
+            .await
+            .map_err(|_| Error::Deadline)
+            .and_then(|result| result)
+        });
+        // A ready response or synchronous decode can complete after the timer.
+        let response = if tokio::time::Instant::now() >= end {
+            Err(Error::Deadline)
+        } else {
+            response
+        };
         match response {
             Ok(response) => response.result,
             Err(error) => {
@@ -387,6 +411,11 @@ impl KnightBusControl for Client {
                 Err(error)
             }
         }
+    }
+}
+impl KnightBusControl for Client {
+    fn call(&mut self, command: Command, deadline: u64) -> Result<Reply> {
+        self.call_with_timeout(command, deadline, IO_TIMEOUT)
     }
 }
 #[cfg(windows)]
@@ -524,5 +553,67 @@ mod rate_tests {
         rate.window = Instant::now() - RATE_WINDOW;
         rate.admit().unwrap();
         assert_eq!(rate.count, 1);
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use std::sync::mpsc;
+    const CALL_TIMEOUT: Duration = Duration::from_millis(200);
+    const UPPER_BOUND: Duration = Duration::from_secs(1);
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn partial_response_does_not_restart_the_client_deadline() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        #[cfg(unix)]
+        let root = std::env::temp_dir().join(format!("kb-partial-{}-{nonce}", std::process::id()));
+        #[cfg(unix)]
+        let directory = crate::private::Directory::open(&root).unwrap();
+        #[cfg(unix)]
+        let path = root.join("socket");
+        #[cfg(windows)]
+        let path = std::path::PathBuf::from(format!(
+            r"\\.\pipe\kb-partial-{}-{nonce}",
+            std::process::id()
+        ));
+        let listener = Listener::bind(&path).unwrap();
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let end = Instant::now() + WORKER_TIMEOUT;
+            let mut connection = loop {
+                if let Some(connection) = listener.accept().unwrap() {
+                    break connection;
+                }
+                assert!(Instant::now() < end);
+            };
+            connection.runtime.block_on(async {
+                read_frame(&mut connection.stream, WORKER_TIMEOUT)
+                    .await
+                    .unwrap();
+                // A prefix byte used to replace the short budget with IO_TIMEOUT.
+                connection.stream.write_all(&[1]).await.unwrap();
+            });
+            wait.recv_timeout(WORKER_TIMEOUT).unwrap();
+        });
+        let mut client = Client::connect(&path).unwrap();
+        let started = Instant::now();
+        let result = client.call_with_timeout(Command::List, u64::MAX, CALL_TIMEOUT);
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        assert_eq!(result, Err(Error::Deadline));
+        assert!(elapsed < UPPER_BOUND, "partial response took {elapsed:?}");
+        assert_eq!(client.call(Command::List, u64::MAX), Err(Error::State));
+        drop(client);
+        worker.join().unwrap();
+        #[cfg(unix)]
+        {
+            drop(directory);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }

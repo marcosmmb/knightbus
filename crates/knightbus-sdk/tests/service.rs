@@ -348,3 +348,116 @@ fn pin_pairing_is_local_only_cancelable_and_never_selects_a_usb_role() {
     assert_eq!(status.role, host::Role::Idle);
     assert!(status.pin_pairing);
 }
+
+#[test]
+fn sdk_paces_bursts_and_expired_deadlines_never_reach_the_service() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    let root = Fixture::new();
+    #[cfg(unix)]
+    let endpoint = root.0.join("socket");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\kb-pacing-{}",
+        knightbus_transport::security::epoch().unwrap()
+    ));
+    let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let worker = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let connection = loop {
+            if let Some(connection) = listener.accept().unwrap() {
+                break connection;
+            }
+            assert!(std::time::Instant::now() < end);
+        };
+        let _ = connection.serve(
+            &ipc::local::Cancellation::default(),
+            |_, command, _| match command {
+                Command::Info => Ok(Reply::Info {
+                    version: CONTROL_VERSION,
+                    epoch: 1,
+                    now: 0,
+                }),
+                Command::List => {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Ok(Reply::Devices(vec![]))
+                }
+                _ => Err(Error::Invalid),
+            },
+        );
+    });
+    let mut client = Client::connect(&endpoint).unwrap();
+    assert_eq!(client.request(Command::List, 0), Err(Error::Deadline));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    // More than a complete daemon rate window, with no application sleeps.
+    for _ in 0..40 {
+        assert_eq!(
+            client.request(Command::List, TIMEOUT_MS),
+            Ok(Reply::Devices(vec![]))
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 40);
+    drop(client);
+    worker.join().unwrap();
+}
+
+#[test]
+fn stalled_response_respects_sdk_budget_and_poisoned_stream_is_not_reused() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    const BUDGET_MS: u64 = 200;
+    const UPPER_BOUND: Duration = Duration::from_secs(1);
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
+    #[cfg(unix)]
+    let root = Fixture::new();
+    #[cfg(unix)]
+    let endpoint = root.0.join("socket");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\kb-deadline-{}",
+        knightbus_transport::security::epoch().unwrap()
+    ));
+    let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+    let (release, wait) = mpsc::channel();
+    let (entered, seen) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let end = Instant::now() + WORKER_TIMEOUT;
+        let connection = loop {
+            if let Some(connection) = listener.accept().unwrap() {
+                break connection;
+            }
+            assert!(Instant::now() < end);
+        };
+        let _ = connection.serve(
+            &ipc::local::Cancellation::default(),
+            |_, command, _| match command {
+                Command::Info => Ok(Reply::Info {
+                    version: CONTROL_VERSION,
+                    epoch: 1,
+                    now: 0,
+                }),
+                Command::List => {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(WORKER_TIMEOUT).unwrap();
+                    Ok(Reply::Devices(vec![]))
+                }
+                _ => panic!("unexpected request"),
+            },
+        );
+    });
+    let mut client = Client::connect(&endpoint).unwrap();
+    let started = Instant::now();
+    let result = client.request(Command::List, BUDGET_MS);
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    assert_eq!(result, Err(Error::Deadline));
+    assert!(elapsed < UPPER_BOUND, "request took {elapsed:?}");
+    seen.recv_timeout(WORKER_TIMEOUT).unwrap();
+    assert_eq!(client.request(Command::List, BUDGET_MS), Err(Error::State));
+    drop(client);
+    worker.join().unwrap();
+}

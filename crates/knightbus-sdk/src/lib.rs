@@ -1,5 +1,6 @@
 //! Standalone and embedded hosting of the existing KnightBus engine and native
 //! backends. Management clients carry metadata only; USB streams stay in the host.
+pub mod activity;
 pub mod cli;
 pub mod config;
 #[cfg(feature = "mdns")]
@@ -22,6 +23,7 @@ use std::{path::Path, time::Instant};
 pub struct Client {
     control: knightbus_ipc::local::Client,
     clock: HostClock,
+    next_request: Instant,
 }
 /// A direct connection owns subscriptions and retains its host until closed.
 pub struct Embedded {
@@ -60,17 +62,25 @@ impl Client {
     pub fn connect_system(path: &Path) -> Result<Self> {
         let mut control = knightbus_ipc::local::Client::connect_system(path)?;
         let clock = HostClock::negotiate(&mut control)?;
-        Ok(Self { control, clock })
+        Ok(Self {
+            control,
+            clock,
+            next_request: Instant::now() + ipc::local::REQUEST_SPACING,
+        })
     }
     /// Connect and negotiate before exposing mutations. There is no automatic replay.
     pub fn connect(path: &Path) -> Result<Self> {
         let mut control = knightbus_ipc::local::Client::connect(path)?;
         let clock = HostClock::negotiate(&mut control)?;
-        Ok(Self { control, clock })
+        Ok(Self {
+            control,
+            clock,
+            next_request: Instant::now() + ipc::local::REQUEST_SPACING,
+        })
     }
     /// Call with a relative timeout in milliseconds; detach cancels an accepted attach.
     pub fn request(&mut self, command: Command, timeout_ms: u64) -> Result<Reply> {
-        self.control.call(command, self.clock.deadline(timeout_ms))
+        self.paced_call(command, self.clock.deadline(timeout_ms))
     }
 }
 impl Embedded {
@@ -87,9 +97,29 @@ impl Embedded {
         self.control.call(command, self.clock.deadline(timeout_ms))
     }
 }
+impl Client {
+    fn paced_call(&mut self, command: Command, deadline: u64) -> Result<Reply> {
+        let delay = self.next_request.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_sub(self.clock.deadline(0));
+        if remaining == 0 || delay.as_millis() >= u128::from(remaining) {
+            return Err(Error::Deadline);
+        }
+        std::thread::sleep(delay);
+        let remaining = deadline.saturating_sub(self.clock.deadline(0));
+        let result = self.control.call_with_timeout(
+            command,
+            deadline,
+            std::time::Duration::from_millis(remaining),
+        );
+        // Space from completion: a delayed server response must not compress
+        // the next arrival into the same service rate window.
+        self.next_request = Instant::now() + ipc::local::REQUEST_SPACING;
+        result
+    }
+}
 impl KnightBusControl for Client {
     fn call(&mut self, command: Command, deadline: u64) -> Result<Reply> {
-        self.control.call(command, deadline)
+        self.paced_call(command, deadline)
     }
 }
 impl KnightBusControl for Embedded {
