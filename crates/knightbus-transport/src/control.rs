@@ -267,6 +267,11 @@ pub(crate) struct Rate {
     tokens: u32,
     updated: Instant,
 }
+impl Default for Rate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Rate {
     const BURST: u32 = 32;
     const REFILL: Duration = Duration::from_millis(100);
@@ -277,13 +282,17 @@ impl Rate {
         }
     }
     pub fn admit(&mut self) -> Result<()> {
-        let elapsed = self.updated.elapsed().as_millis() / Self::REFILL.as_millis();
+        self.admit_at(Instant::now())
+    }
+    pub(crate) fn admit_at(&mut self, now: Instant) -> Result<()> {
+        let elapsed =
+            now.saturating_duration_since(self.updated).as_millis() / Self::REFILL.as_millis();
         if elapsed > 0 {
             self.tokens = self
                 .tokens
                 .saturating_add(elapsed.min(u32::MAX as u128) as u32)
                 .min(Self::BURST);
-            self.updated = Instant::now();
+            self.updated = now;
         }
         if self.tokens == 0 {
             return Err(Error::Exhausted);

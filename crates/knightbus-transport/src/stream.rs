@@ -127,14 +127,14 @@ impl Stream {
             caller: None,
         })
     }
-    pub(crate) fn authenticate(&mut self, peers: &Peers, channel: Channel) -> Result<bool> {
-        self.pump().map_err(handshake_error)?;
+    pub(crate) fn authenticate(&mut self, peers: &Peers, channel: Channel) -> Result<(bool, bool)> {
+        let progress = self.pump().map_err(handshake_error)?;
         let tls = self.tls.as_ref().ok_or(Error::Internal)?;
         if tls.is_handshaking() || self.pending_write() {
-            return Ok(false);
+            return Ok((false, progress));
         }
         self.caller = Some(peers.verify(tls, channel)?);
-        Ok(true)
+        Ok((true, progress))
     }
     fn handshake(
         stream: TcpStream,
