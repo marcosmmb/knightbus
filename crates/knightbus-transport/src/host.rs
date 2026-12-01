@@ -172,7 +172,7 @@ pub struct Audit {
     pub error: Option<Error>,
 }
 /// One authoritative engine shared by management and USB connections.
-/// Native callbacks wake the housekeeping owner, which notifies affected sessions.
+/// Native callbacks wake a dedicated engine scheduler, which notifies affected sessions.
 pub struct Host<B, C> {
     engine: Mutex<Engine<B, C>>,
     peer_budgets: Mutex<BTreeMap<PeerId, Budget>>,
@@ -493,11 +493,6 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
         store: Option<&crate::security::Store>,
     ) -> Result<()> {
         let mut listeners = Listeners::new(usb, control)?;
-        const ENGINE_WAKE: mio::Token = mio::Token(3);
-        *self.wakes.0.lock().map_err(|_| Error::Internal)? = Some(Arc::new(
-            mio::Waker::new(listeners.poll.registry(), ENGINE_WAKE)
-                .map_err(|_| Error::Unavailable)?,
-        ));
         let result = std::thread::scope(|scope| -> Result<()> {
             struct StopOnExit<'a, B: ExporterBackend, C: Clock>(&'a Host<B, C>);
             impl<B: ExporterBackend, C: Clock> Drop for StopOnExit<'_, B, C> {
@@ -506,6 +501,16 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                 }
             }
             let _stop = StopOnExit(self);
+            let scheduler = std::thread::Builder::new()
+                .name("usb-engine".into())
+                .spawn_scoped(scope, || {
+                    let result = self.drive_engine();
+                    if result.is_err() {
+                        self.shutdown();
+                    }
+                    result
+                })
+                .map_err(|_| Error::Unavailable)?;
             let mut workers = Vec::new();
             let mut handshakes = crate::admission::Handshakes::default();
             let mut refreshed = None::<Instant>;
@@ -532,8 +537,6 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                         });
                     }));
                 }
-                // Tick leases even when no socket is active.
-                self.engine.lock().map_err(|_| Error::Internal)?.tick();
                 let capacity = (MAX_CONNECTIONS - MANAGEMENT_RESERVE).saturating_sub(workers.len());
                 let peers = self
                     .state
@@ -564,10 +567,48 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                 }
             }
             self.shutdown();
-            Ok(())
+            scheduler.join().map_err(|_| Error::Cleanup)?
         });
         self.drain()?;
         result
+    }
+
+    fn drive_engine(&self) -> Result<()> {
+        const ENGINE_WAKE: mio::Token = mio::Token(0);
+        const ENGINE_EVENTS: usize = 1;
+        let mut poll = mio::Poll::new().map_err(|_| Error::Unavailable)?;
+        *self.wakes.0.lock().map_err(|_| Error::Internal)? = Some(Arc::new(
+            mio::Waker::new(poll.registry(), ENGINE_WAKE).map_err(|_| Error::Unavailable)?,
+        ));
+        let mut events = mio::Events::with_capacity(ENGINE_EVENTS);
+        let mut cleanup = None;
+        loop {
+            if self.stop.is_cancelled() {
+                cleanup.get_or_insert_with(|| Instant::now() + CLEANUP_TIMEOUT);
+            }
+            let mut engine = self.engine.lock().map_err(|_| Error::Internal)?;
+            engine.tick();
+            if cleanup.is_some() && engine.shutdown_complete() {
+                return Ok(());
+            }
+            let mut wait = engine
+                .next_wakeup()
+                .unwrap_or(HOUSEKEEPING)
+                .min(HOUSEKEEPING);
+            drop(engine);
+            if let Some(end) = cleanup {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::Cleanup);
+                }
+                wait = wait.min(remaining);
+            }
+            if let Err(error) = poll.poll(&mut events, Some(wait)) {
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(Error::Unavailable);
+                }
+            }
+        }
     }
 
     fn drain(&self) -> Result<()> {

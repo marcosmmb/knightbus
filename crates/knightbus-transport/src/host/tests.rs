@@ -226,3 +226,64 @@ fn an_expired_heartbeat_cannot_resurrect_a_lease() {
     lease.close();
     assert_eq!(lease.renew(), Err(Error::Unavailable));
 }
+
+#[test]
+fn completion_scheduler_progresses_while_admission_state_is_locked() {
+    use std::{sync::mpsc, task::Poll};
+    struct Backend {
+        progress: mpsc::Sender<()>,
+        ready: Arc<AtomicBool>,
+    }
+    impl ExporterBackend for Backend {
+        fn set_waker(&mut self, _: Option<Waker>) {}
+        fn manages_topology(&self) -> bool {
+            false
+        }
+        fn poll_removed(&mut self) -> Option<DeviceKey> {
+            None
+        }
+        fn claim(&mut self, _: SessionId, _: &Device) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn submit(
+            &mut self,
+            _: TransferId,
+            transfer: Transfer,
+        ) -> std::result::Result<(), (Error, Transfer)> {
+            Err((Error::Unsupported, transfer))
+        }
+        fn cancel(&mut self, _: TransferId) {}
+        fn poll_completion(&mut self) -> Option<(TransferId, Completion)> {
+            if self.ready.swap(false, Ordering::AcqRel) {
+                self.progress.send(()).unwrap();
+            }
+            None
+        }
+        fn release(&mut self, _: SessionId, _: DeviceKey) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    const WAIT: Duration = Duration::from_secs(3);
+    let (progress, observed) = mpsc::channel();
+    let ready = Arc::new(AtomicBool::new(true));
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(Backend {
+            progress,
+            ready: ready.clone(),
+        })
+    })
+    .unwrap();
+    let host = Host::new(engine, Identity::generate().unwrap(), Peers::default());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| host.drive_engine());
+        observed.recv_timeout(WAIT).unwrap();
+        // Admission/trust work requires this lock; the engine must not.
+        let admission = host.state.lock().unwrap();
+        ready.store(true, Ordering::Release);
+        host.wakes.signal();
+        observed.recv_timeout(WAIT).unwrap();
+        drop(admission);
+        host.shutdown();
+        worker.join().unwrap().unwrap();
+    });
+}

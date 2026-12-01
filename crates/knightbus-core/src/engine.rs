@@ -116,6 +116,7 @@ pub struct Engine<B, C> {
     subscription: u64,
     stopped: bool,
     last_now: u64,
+    scheduler: Option<std::task::Waker>,
 }
 /// UNLINK resolution. Pending is not wire success until native retirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +185,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             subscription: 0,
             stopped: false,
             last_now: now,
+            scheduler: None,
         })
     }
     /// Shared data admission authority for parsers, native storage and transport.
@@ -196,7 +198,43 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     }
     /// Bind a host scheduler to native progress.
     pub fn set_waker(&mut self, waker: Option<std::task::Waker>) {
+        self.scheduler = waker.clone();
         self.backend.set_waker(waker)
+    }
+    fn schedule(&self) {
+        if let Some(waker) = &self.scheduler {
+            waker.wake_by_ref();
+        }
+    }
+    /// Time until the next engine deadline. Native progress wakes the registered
+    /// scheduler independently; None means no deadline is currently armed.
+    pub fn next_wakeup(&self) -> Option<std::time::Duration> {
+        let sessions = self
+            .sessions
+            .values()
+            .filter_map(|lease| match lease.view.state {
+                SessionState::Active | SessionState::Acquiring => Some(lease.expires),
+                SessionState::Draining => Some(lease.cleanup),
+                _ => None,
+            });
+        let requests = self.pending.values().filter_map(|pending| {
+            if pending.cancel.is_none() {
+                Some(pending.deadline)
+            } else {
+                pending
+                    .retirement_deadline
+                    .filter(|end| *end > self.clock.now())
+            }
+        });
+        let grants = self
+            .grants
+            .values()
+            .filter_map(|grant| grant.lease.map(|(_, end)| end));
+        sessions
+            .chain(requests)
+            .chain(grants)
+            .min()
+            .map(|end| std::time::Duration::from_millis(end.saturating_sub(self.clock.now())))
     }
     /// Wake only this session when its completions or lifecycle change.
     pub fn set_session_waker(
@@ -431,6 +469,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             },
         );
         self.emit_session(id);
+        self.schedule();
         Ok(Reply::Session(view))
     }
     fn drain(&mut self, id: SessionId, reason: Error) {
@@ -453,6 +492,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             self.backend.cancel(*token);
         }
         self.emit_session(id);
+        self.schedule();
     }
     /// Connection loss affects this generation only. A reconnect must attach anew.
     pub fn disconnect(&mut self, id: SessionId) -> Result<()> {
@@ -558,6 +598,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                         unlink: None,
                     },
                 );
+                self.schedule();
                 Ok(())
             }
             Err((error, _transfer)) => Err(error),
@@ -606,6 +647,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         p.cancel = Some(Error::Cancelled);
         p.retirement_deadline = Some(self.clock.now().saturating_add(self.config.cleanup_ms));
         self.backend.cancel(token);
+        self.schedule();
         Ok(UnlinkState::Pending)
     }
     /// Take one retired result; its owned byte charge persists until it is dropped.
@@ -761,6 +803,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                     lease.view.state = SessionState::Active;
                     lease.expires = now.saturating_add(self.config.lease_ms);
                     self.emit_session(id);
+                } else {
+                    self.schedule();
                 }
             }
         }
@@ -795,6 +839,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         if self.sessions[&id].attempted == 0 {
             self.sessions.get_mut(&id).unwrap().view.state = SessionState::Closed;
             self.emit_session(id);
+        } else {
+            self.schedule();
         }
     }
 

@@ -2298,3 +2298,29 @@ fn expired_grant_is_denied_before_the_next_tick_and_all_lease_commands_roundtrip
         Err(knightbus_core::Error::NotFound)
     );
 }
+
+#[test]
+fn scheduler_deadlines_follow_transfer_cancellation_and_native_retirement() {
+    use std::time::Duration;
+    let (mut engine, native, clock) = fixture(Config::default());
+    assert_eq!(engine.next_wakeup(), None);
+    let session = active(&mut engine);
+    let request = transfer(&engine, 1, 0);
+    engine.submit(USER, session, request, 100).unwrap();
+    assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(100)));
+    clock.0.set(100);
+    engine.tick();
+    assert_eq!(
+        engine.next_wakeup(),
+        Some(Duration::from_millis(Config::default().cleanup_ms))
+    );
+    ready(&native, session, 1);
+    engine.tick();
+    assert_eq!(
+        engine.next_wakeup(),
+        Some(Duration::from_millis(Config::default().lease_ms - 100))
+    );
+    engine.disconnect(session).unwrap();
+    engine.tick();
+    assert_eq!(engine.next_wakeup(), None);
+}
