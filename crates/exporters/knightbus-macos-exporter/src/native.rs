@@ -255,8 +255,7 @@ fn string_property(entry: u32, name: &std::ffi::CStr) -> Option<String> {
 }
 
 mod storage;
-use storage::media_names;
-pub use storage::{request_storage_access, request_storage_consent};
+pub use storage::{StorageClaim, request_storage_access, request_storage_consent};
 
 /// Physical descriptors and validated inventory, without any native handles.
 #[derive(Clone, Debug)]
@@ -572,18 +571,20 @@ pub struct Native {
     wake: Arc<NativeWake>,
     active: u8,
     released: bool,
+    storage_claim: Option<StorageClaim>,
 }
 impl Native {
     /// Claim every interface of the selected configuration transactionally.
     /// `capture` explicitly opts into displacing the OS owner. The hosting engine
     /// must authorize this exact generation first; this function never elevates.
     pub fn open(snapshot: Snapshot, capture: bool, budget: Budget) -> Result<Self> {
-        if capture {
-            match media_names(snapshot.identity, true) {
-                Ok(_) | Err(Error::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
+        let storage = snapshot.device.wire.class == usb::CLASS_MASS_STORAGE
+            || snapshot
+                .device
+                .configurations
+                .iter()
+                .flat_map(|c| &c.interfaces)
+                .any(|interface| interface.class.class == usb::CLASS_MASS_STORAGE);
         let bytes = limits::NATIVE_METADATA_MULTIPLIER
             * (snapshot.descriptor.capacity()
                 + snapshot.configurations.capacity() * std::mem::size_of::<Vec<u8>>()
@@ -596,6 +597,15 @@ impl Native {
             + std::mem::size_of::<Self>()
             + limits::NATIVE_METADATA_ALLOWANCE;
         let metadata = budget.reserve_memory(bytes)?;
+        let storage_claim = if capture {
+            match storage::media_names(snapshot.identity, false) {
+                Ok(_) => Some(StorageClaim::acquire(snapshot.identity, &budget)?),
+                Err(Error::NotFound) if !storage => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let gone = Arc::new(AtomicBool::new(false));
         let wake = Arc::default();
         let device = open_device(snapshot.identity, capture, gone.clone(), Arc::clone(&wake))?;
@@ -610,6 +620,7 @@ impl Native {
             gone,
             wake,
             released: false,
+            storage_claim,
         };
         let actual = read_snapshot(
             &result.device,
@@ -1084,6 +1095,7 @@ impl Driver for Native {
                 self.device.destroy();
             }
             self.released = true;
+            self.storage_claim.take();
         }
         Ok(())
     }

@@ -268,3 +268,13 @@ causes records to be dropped while the pipe continues draining; aggregate droppe
 bytes are reported through the OS log at most once per minute, with a final report
 on shutdown. The launcher imposes no regular-file size limit on identity or other
 daemon writes.
+
+Mass-storage capture holds a scoped Disk Arbitration claim and mount-approval
+callback from before the final unmounted-state check until the USB device and its
+native operations are released. Claims use the physical USB incarnation and exact
+IOMedia registry identities, so a reused BSD disk name does not authorize a
+replacement drive. Every volume must already be cleanly unmounted; capture never
+force-unmounts it. Mount and competing-claim attempts are rejected while the guard
+is held. Synthesized APFS layouts currently fail closed as Unsupported pending
+validation of their complete physical-store mapping; a consent flag cannot bypass
+that check.

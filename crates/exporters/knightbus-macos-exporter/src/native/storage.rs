@@ -1,4 +1,13 @@
 use super::*;
+mod claim;
+pub use claim::StorageClaim;
+const MAX_MEDIA_ENTRIES: usize = 1024;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Media {
+    name: String,
+    registry: u64,
+    content: String,
+}
 
 /// Ask macOS for removable-volume access without reading, writing or claiming a drive.
 /// The helper must inherit the app's user-session identity at startup.
@@ -49,7 +58,18 @@ fn storage_media(id: Identity) -> Result<Vec<String>> {
     media_names(id, false)
 }
 pub(super) fn media_names(id: Identity, require_closed: bool) -> Result<Vec<String>> {
-    const MAX_MEDIA_ENTRIES: usize = 1024;
+    let names: Vec<_> = media_records(id, require_closed)?
+        .into_iter()
+        .filter(|media| whole_disk_name(&media.name))
+        .map(|media| media.name)
+        .collect();
+    if names.is_empty() {
+        Err(Error::NotFound)
+    } else {
+        Ok(names)
+    }
+}
+fn media_records(id: Identity, require_closed: bool) -> Result<Vec<Media>> {
     let entry = find(id)?;
     let mut iterator = 0;
     // SAFETY: the retained USB entry anchors a recursive iterator to this device only.
@@ -90,11 +110,17 @@ pub(super) fn media_names(id: Identity, require_closed: bool) -> Result<Vec<Stri
         let Some(name) = string_property(media.0, c"BSD Name") else {
             continue;
         };
-        if !whole_disk_name(&name) {
-            continue;
+        let mut registry = 0;
+        // SAFETY: The retained IOMedia reference and writable ID output are valid.
+        if unsafe { IORegistryEntryGetRegistryEntryID(media.0, &mut registry) } != 0 {
+            return Err(Error::Unavailable);
         }
-        // The kernel supplies the name. Never accept a path from an IPC caller.
-        names.push(name);
+        // Kernel-only records: no IPC-provided path can select a disk.
+        names.push(Media {
+            name,
+            registry,
+            content: string_property(media.0, c"Content").unwrap_or_default(),
+        });
     }
     Err(Error::Exhausted)
 }
