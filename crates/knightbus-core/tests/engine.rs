@@ -2544,3 +2544,141 @@ fn subscription_wakes_are_owned_visible_and_cover_registration_and_overflow() {
     assert_eq!(count.0.load(Ordering::SeqCst), before);
     assert_eq!(Arc::strong_count(&count), 1);
 }
+
+#[test]
+fn grant_expiry_renewal_replaces_deadlines_without_retained_growth() {
+    use std::time::Duration;
+    let (mut engine, _, time) = fixture(Config::default());
+    let baseline = engine.budget().usage();
+    let lease = |renew, ttl_ms, token| {
+        if renew {
+            Command::RenewGrant {
+                device: KEY,
+                peer: PEER,
+                token,
+                ttl_ms,
+            }
+        } else {
+            Command::LeaseGrant {
+                device: KEY,
+                peer: PEER,
+                token,
+                ttl_ms,
+            }
+        }
+    };
+    engine.execute(ADMIN, lease(false, 10, 1), END).unwrap();
+    let charged = engine.budget().usage();
+    for ttl in 11..1000 {
+        engine.execute(ADMIN, lease(true, ttl, 1), END).unwrap();
+        assert_eq!(engine.budget().usage(), charged);
+        assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(ttl)));
+    }
+    assert_eq!(
+        engine.execute(ADMIN, lease(true, 1, 2), END),
+        Err(knightbus_core::Error::Denied)
+    );
+    time.0.set(10);
+    engine.tick();
+    assert!(engine.has_grants(PEER));
+    assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(989)));
+    // Renewal to an earlier deadline replaces the future entry too.
+    engine.execute(ADMIN, lease(true, 1, 1), END).unwrap();
+    time.0.set(11);
+    engine.tick();
+    assert!(!engine.has_grants(PEER));
+    assert_eq!(engine.next_wakeup(), None);
+    assert_eq!(engine.budget().usage(), baseline);
+}
+
+#[test]
+fn same_deadline_grants_expire_together_and_every_removal_clears_the_index() {
+    use std::time::Duration;
+    let (mut engine, _, time) = fixture(Config::default());
+    let second = DeviceKey {
+        id: DeviceId(2),
+        generation: 1,
+    };
+    engine.register(device(second)).unwrap();
+    grant(&mut engine, second, OTHER); // Persistent grants have no deadline.
+    let baseline = engine.budget().usage();
+    for value in 1..=16 {
+        engine
+            .execute(
+                ADMIN,
+                Command::LeaseGrant {
+                    device: KEY,
+                    peer: PeerId([value; PEER_ID_BYTES]),
+                    token: 1,
+                    ttl_ms: 10,
+                },
+                END,
+            )
+            .unwrap();
+    }
+    assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(10)));
+    time.0.set(10);
+    engine.tick();
+    assert_eq!(engine.next_wakeup(), None);
+    assert_eq!(engine.budget().usage(), baseline);
+    assert!(engine.has_grants(OTHER));
+    for removal in 0..5 {
+        engine
+            .execute(
+                ADMIN,
+                Command::LeaseGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: 1,
+                    ttl_ms: 100,
+                },
+                END,
+            )
+            .unwrap();
+        match removal {
+            0 => {
+                engine
+                    .execute(
+                        ADMIN,
+                        Command::ReleaseGrant {
+                            device: KEY,
+                            peer: PEER,
+                            token: 1,
+                        },
+                        END,
+                    )
+                    .unwrap();
+            }
+            1 => {
+                engine
+                    .execute(
+                        ADMIN,
+                        Command::Authorize {
+                            device: KEY,
+                            peer: PEER,
+                            allow: false,
+                        },
+                        END,
+                    )
+                    .unwrap();
+            }
+            2 => {
+                engine.execute(ADMIN, Command::Unshare(KEY), END).unwrap();
+            }
+            3 => engine.revoke_peer(PEER),
+            4 => {
+                engine.remove(KEY).unwrap();
+                engine
+                    .register(device(DeviceKey {
+                        generation: KEY.generation + 1,
+                        ..KEY
+                    }))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(engine.next_wakeup(), None);
+        assert_eq!(engine.budget().usage(), baseline);
+        assert!(engine.has_grants(OTHER));
+    }
+}

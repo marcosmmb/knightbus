@@ -93,6 +93,10 @@ struct Subscription {
     reserved: bool,
     _credit: Credit,
 }
+type GrantExpiry = (u64, DeviceId, PeerId);
+// Reserve one expiry entry with each grant so renewal never grows retained metadata.
+const GRANT_STORAGE_BYTES: usize =
+    size_of::<((DeviceId, PeerId), Grant)>() + size_of::<GrantExpiry>();
 struct Grant {
     _credit: Credit,
     lease: Option<(u64, u64)>, // ownership token and host-clock expiry
@@ -107,6 +111,7 @@ pub struct Engine<B, C> {
     serial: u64,
     inventory: BTreeMap<DeviceId, Inventory>,
     grants: BTreeMap<(DeviceId, PeerId), Grant>,
+    grant_expiries: BTreeSet<GrantExpiry>,
     sessions: BTreeMap<SessionId, Lease>,
     pending: BTreeMap<TransferId, Pending>,
     replies: ReplyPool,
@@ -176,6 +181,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             serial: 0,
             inventory: BTreeMap::new(),
             grants: BTreeMap::new(),
+            grant_expiries: BTreeSet::new(),
             sessions: BTreeMap::new(),
             pending: BTreeMap::new(),
             budget,
@@ -228,10 +234,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                     .filter(|end| *end > self.clock.now())
             }
         });
-        let grants = self
-            .grants
-            .values()
-            .filter_map(|grant| grant.lease.map(|(_, end)| end));
+        let grants = self.grant_expiries.first().map(|&(end, _, _)| end);
         sessions
             .chain(requests)
             .chain(grants)
@@ -323,7 +326,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             0,
         )?;
         install(&mut self.backend)?;
-        self.grants.retain(|(id, _), _| *id != device.key.id);
+        self.retain_grants(|id, _| id != device.key.id);
         let device_id = device.key.id;
         self.inventory.insert(
             device.key.id,
@@ -955,7 +958,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     /// Remove all grants and drain all leases for a revoked authenticated peer.
     /// Only trusted host composition calls this after changing its trust store.
     pub fn revoke_peer(&mut self, peer: PeerId) {
-        self.grants.retain(|(_, grantee), _| *grantee != peer);
+        self.retain_grants(|_, grantee| grantee != peer);
         while let Some((&id, sub)) = self.subscribers.iter().find(|(_, s)| s.caller.peer == peer) {
             let caller = sub.caller;
             let _ = self.unsubscribe(caller, id);

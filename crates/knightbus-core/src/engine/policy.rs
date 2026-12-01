@@ -1,6 +1,24 @@
 use super::*;
 
 impl<B: ExporterBackend, C: Clock> Engine<B, C> {
+    fn remove_grant(&mut self, device: DeviceId, peer: PeerId) {
+        if let Some(grant) = self.grants.remove(&(device, peer))
+            && let Some((_, expires)) = grant.lease
+        {
+            self.grant_expiries.remove(&(expires, device, peer));
+        }
+    }
+    pub(super) fn retain_grants(&mut self, mut keep: impl FnMut(DeviceId, PeerId) -> bool) {
+        self.grants.retain(|&(device, peer), grant| {
+            if keep(device, peer) {
+                return true;
+            }
+            if let Some((_, expires)) = grant.lease {
+                self.grant_expiries.remove(&(expires, device, peer));
+            }
+            false
+        });
+    }
     fn authorize(
         &mut self,
         caller: Caller,
@@ -39,16 +57,14 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 self.grants.entry((device.id, peer))
             {
-                let credit = self
-                    .budget
-                    .reserve(std::mem::size_of::<((DeviceId, PeerId), Grant)>(), 0)?;
+                let credit = self.budget.reserve(GRANT_STORAGE_BYTES, 0)?;
                 entry.insert(Grant {
                     _credit: credit,
                     lease: None,
                 });
             }
         } else {
-            self.grants.remove(&(device.id, peer));
+            self.remove_grant(device.id, peer);
             let mut cursor = None;
             while let Some(id) = self.next_session(cursor) {
                 cursor = Some(id);
@@ -98,6 +114,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             if now >= previous_expires {
                 return Err(Error::NotFound);
             }
+            self.grant_expiries
+                .remove(&(previous_expires, device.id, peer));
             grant.lease = Some((token, expires));
         } else {
             if self.grants.contains_key(&(device.id, peer)) {
@@ -106,6 +124,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             self.authorize(caller, device, peer, true)?;
             self.grants.get_mut(&(device.id, peer)).unwrap().lease = Some((token, expires));
         }
+        self.grant_expiries.insert((expires, device.id, peer));
+        self.schedule();
         Ok(Reply::Done)
     }
     fn release_grant(
@@ -135,17 +155,11 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     // No allocation on the tick path. Revocation uses the same drain path as an
     // explicit administrator denial, including native cleanup/quarantine.
     pub(super) fn expire_grants(&mut self, now: u64) {
-        loop {
-            let expired = self.grants.iter().find_map(|((id, peer), grant)| {
-                grant
-                    .lease
-                    .filter(|(_, end)| now >= *end)
-                    .map(|_| (*id, *peer))
-            });
-            let Some((device, peer)) = expired else {
+        while let Some(&(expires, device, peer)) = self.grant_expiries.first() {
+            if expires > now {
                 break;
-            };
-            self.grants.remove(&(device, peer));
+            }
+            self.remove_grant(device, peer);
             let mut cursor = None;
             while let Some(id) = self.next_session(cursor) {
                 cursor = Some(id);
@@ -298,7 +312,7 @@ impl<B: ExporterBackend, C: Clock> ControlTarget for Engine<B, C> {
                 }
                 // Evaluate visibility before removing the former grantees.
                 self.emit_inventory(key.id, None);
-                self.grants.retain(|(id, _), _| *id != key.id);
+                self.retain_grants(|id, _| id != key.id);
                 let mut cursor = None;
                 while let Some(id) = self.next_session(cursor) {
                     cursor = Some(id);
