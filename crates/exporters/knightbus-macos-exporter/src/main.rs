@@ -21,7 +21,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [command] if command == "list" => list(),
         [command, registry] if command == "inspect" => {
             let registry = u64::from_str_radix(registry.trim_start_matches("0x"), 16)?;
-            let id = native::enumerate()?.into_iter().find(|d| d.registry_id == registry)
+            let id = native::enumerate()?
+                .into_iter()
+                .find(|d| d.registry_id == registry)
                 .ok_or("physical generation absent")?;
             let snapshot = native::inspect(id, id.device_key())?;
             println!("device_descriptor={:02x?}", snapshot.descriptor);
@@ -31,7 +33,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         [command, ..] if command == "serve" => standalone::run(&args),
-        _ => Err("usage: list | inspect REGISTRY_ID | serve REGISTRY_ID USB_PORT --capture (--insecure-loopback | --state DIR --peer FINGERPRINT --control-port PORT) [--storage-unmounted]".into()),
+        _ => Err(standalone::USAGE.into()),
     }
 }
 

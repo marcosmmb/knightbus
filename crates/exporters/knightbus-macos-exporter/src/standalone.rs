@@ -256,7 +256,7 @@ impl SecureHost {
     }
 }
 
-const USAGE: &str = "usage: serve REGISTRY_ID USB_ADDRESS:PORT CONTROL_ADDRESS:PORT STATE_DIR PEER_FINGERPRINT --capture MANAGEMENT_SOCKET [--storage-unmounted]; raw compatibility: serve REGISTRY_ID PORT --capture --insecure-loopback [--storage-unmounted]";
+pub(crate) const USAGE: &str = "usage: list | inspect REGISTRY_ID | serve REGISTRY_ID USB_ADDRESS:PORT CONTROL_ADDRESS:PORT STATE_DIR PEER_FINGERPRINT --capture MANAGEMENT_SOCKET [--storage-unmounted]; raw compatibility: serve REGISTRY_ID PORT --capture --insecure-loopback [--storage-unmounted]";
 
 #[cfg(test)]
 mod tests {

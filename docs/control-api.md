@@ -88,6 +88,7 @@ a session ID is `(u64 epoch, u64 serial)`; a peer fingerprint is 32 bytes.
 | 10 | Shutdown | none |
 | 11 | Permissions | device key |
 | 12 | Info | none |
+| 16 | Host | remaining payload: one UTF-8 host request JSON object |
 | 17 | Version | none |
 | 18 | LeaseGrant | device key, peer, u64 ownership token, u64 TTL milliseconds |
 | 19 | RenewGrant | device key, peer, u64 ownership token, u64 TTL milliseconds |
@@ -111,6 +112,7 @@ the frame. A successful response then contains `u8 reply_tag` and its value.
 | 10 | Version | remaining payload: 1–64 ASCII alphanumeric, dot, hyphen or plus bytes |
 | 7 | Inspection | device key and descriptor topology (below) |
 | 8 | Sessions | u16 count, session IDs |
+| 9 | Host | remaining payload: one UTF-8 `{kind,value}` host reply JSON object |
 
 States: 0 Acquiring, 1 Active, 2 Draining, 3 Quarantined, 4 Closed. Event kinds:
 0 Inventory, 1 Session, 2 Resync. Errors: 1 Invalid, 2 State, 3 Unsupported,
@@ -173,9 +175,30 @@ configured USB/control addresses, excluding the service's own identity. Names ar
 bounded to 192 UTF-8 bytes. No advertised address implies a listening exporter or
 a trusted peer. Browse retains its active-exporter address-hint behavior.
 
-Host requests provide Status, Physical, Inspect, Pair, Revoke, Export, Import,
-Clear, Browse, Advertise, Discover, PairingStart, PairingJoin, PairingStatus and
-PairingCancel. Only trusted local administrators may use them. The standalone
+Host request objects use `operation` with a snake-case operation name. Supported
+operations and their remaining fields are:
+
+| Operation | Fields |
+| --- | --- |
+| `status`, `physical`, `clear`, `browse`, `discover`, `pairing_status`, `pairing_cancel` | none |
+| `inspect` | `registry`: decimal-string OS incarnation |
+| `pair` | `certificate`: hex DER, `fingerprint`: full lowercase SHA-256 hex |
+| `revoke` | `fingerprint` |
+| `export` | `registry`, `usb`, `control`, `capture`: bool, `storage_unmounted`: bool, optional `announce`: bool (default false) |
+| `check_export` | `usb`, `control`; validate an already prepared export without capture |
+| `import` | `fingerprint`, `usb`, `control` |
+| `lease_import` | `fingerprint`, `usb`, `control`, `token`: nonzero decimal string, `ttl_ms`: integer |
+| `renew_import` | `token`, `ttl_ms` |
+| `release_import` | `token` |
+| `advertise` | `enabled`: bool, `name`, `usb`, `control` |
+| `pairing_start` | `name`, `usb`, `control` |
+| `pairing_join` | `address`: pairing listener, `pin`: six-digit string, `name`, `usb`, `control` |
+
+Unless annotated otherwise, fields are strings. `usb` and `control` are socket
+addresses; importer tokens and TTL bounds are described below. Host replies use
+`kind` (`status`, `physical`, `hints`, `nearby`, `pairing_offer`, or
+`pairing_progress`) and the typed `value`. Mutations without a returned host value
+use the ordinary Done reply. Only trusted local administrators may use them. The standalone
 idle-capable service handles setup; raw engine hosts reject unsupported host
 operations. Remote TLS peers cannot invoke administrative host operations.
 Pairing persists public certificates after exact fingerprint confirmation; it
@@ -203,16 +226,36 @@ the local attempt and joins its worker. Host shutdown also cancels pending pairi
 The secret type redacts Debug output. Discovery includes an optional `pairing_port`
 while an explicit offer is open; it never includes the PIN or certificate.
 
-The protocol uses RustCrypto SPAKE2 0.4 with Ed25519, then ring HKDF-SHA256 and
+The protocol pins RustCrypto `spake2 = 0.5.0-pre.0` with Ed25519 and its
+`getrandom` feature, then uses ring HKDF-SHA256 and
 ChaCha20-Poly1305 with separate directional keys and sequence nonces. Encrypted
 certificates must match their full fingerprints and existing store limits. Both
 sides confirm the exchange before reporting success; an interrupted commit can
 leave one-sided trust and must not be reported as completed. A valid PIN proof
-consumes the offer even when later confirmation fails. Every accepted connection
-counts toward the five-attempt limit; all reads, writes and connection setup share
+consumes the offer even when later confirmation fails. Failed encrypted PIN proofs count toward the five-attempt limit. Bare connects,
+truncated exchanges and malformed group elements do not consume guesses, but
+remain bounded by the offer and per-attempt deadlines. All reads, writes and connection setup share
 absolute deadlines and cancellation checks. The underlying SPAKE2 crate has not
 had an independent security audit; these protocol tests are not a security audit.
 Pairing never selects a backend, shares a device or starts a USB session.
+
+Both declared USB and control addresses must use the same concrete IP. After
+proof authentication, that IP must match the pairing TCP peer address observed
+by the other computer; a mismatch returns Denied before enrollment. Use the
+interface selected by the actual pairing route. Advertising one interface while
+connecting through another, NAT that translates the declared address, proxies,
+and mismatched IPv4/IPv6 addresses are unsupported by this pairing protocol.
+A correct PIN with Denied can therefore indicate an address mismatch; reopening
+the consumed offer requires an explicit PairingStart.
+
+The exact prerelease pin preserves the currently tested PAKE implementation and
+its `rand_core::TryRng` integration. It uses the newer curve25519-dalek/digest
+family selected by the lockfiles. Fixed-entropy transcript and shared-secret
+vectors check compatibility with the preceding 0.4.0 protocol. These facts do not
+establish a security audit or a need to track future prereleases. Before replacing
+the pin, review the candidate release and advisories, update all three lockfiles,
+and run transcript/domain-separation, wrong-PIN, malformed-proof, source-binding
+and cross-version enrollment tests. Keep an exact version after that review.
 
 Host status includes `process_id` for waiting for complete service exit,
 `capture_ready` for macOS administrator capture, and an optional Windows `driver`
