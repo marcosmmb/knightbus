@@ -65,6 +65,16 @@ connection. Configure repository variables `TS_CLIENT_ID` and `TS_AUDIENCE`
 for a Tailscale OIDC trust credential with Auth Keys write access and
 `tag:knightbus-ci`. Grant tagged peers TCP access to ports 39472 (test
 coordination), 39473 (KnightBus data), and 39474 (KnightBus control).
+Keep this CI tag isolated from unrelated tailnet nodes in the tailnet policy.
+Configure the Actions secret `KNIGHTBUS_NATIVE_TEST_SEED` as 32 random bytes
+encoded as 64 hexadecimal characters. The harness derives an authorization token
+bound to repository, run ID and attempt; both runner jobs receive the seed through
+Actions secrets, and remove it from the environment before launching native hosts.
+Tokens are not included in endpoint artifacts or logs. Every coordination endpoint
+requires this token and an overlay source address; the first authenticated peer
+is pinned for the run, with one enrollment and one result submission permitted.
+The workflow fails before hardware setup if the secret is missing. Repository
+configuration does not itself verify the tailnet's external ACL policy.
 The credential's subject must match GitHub's actual repository identity and the
 workflow event. Inspect the repository's subject prefix with:
 
