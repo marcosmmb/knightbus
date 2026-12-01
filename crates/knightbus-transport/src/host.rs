@@ -95,7 +95,7 @@ struct Link {
     lease: Arc<Lease>,
 }
 struct State {
-    peers: Peers,
+    peers: Arc<Peers>,
     waiting_usb: BTreeMap<PeerId, usize>,
     links: BTreeMap<u64, Link>,
     next: u64,
@@ -242,7 +242,7 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             peer_budgets: Mutex::new(BTreeMap::new()),
             identity,
             state: Mutex::new(State {
-                peers,
+                peers: Arc::new(peers),
                 waiting_usb: BTreeMap::new(),
                 links: BTreeMap::new(),
                 next: 0,
@@ -282,18 +282,16 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
     }
     /// Enroll an explicitly confirmed public certificate. Device access stays denied.
     pub fn pair(&self, certificate: Vec<u8>, confirmed: PeerId) -> Result<()> {
-        self.state
-            .lock()
-            .map_err(|_| Error::Internal)?
-            .peers
-            .pair(certificate, confirmed)?;
+        let mut state = self.state.lock().map_err(|_| Error::Internal)?;
+        Arc::make_mut(&mut state.peers).pair(certificate, confirmed)?;
+        drop(state);
         self.record(AuditKind::Paired, Some(confirmed), None);
         Ok(())
     }
     /// Revoke trust and end every live control/data connection for this peer.
     pub fn revoke(&self, peer: PeerId) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Internal)?;
-        state.peers.revoke(peer);
+        Arc::make_mut(&mut state.peers).revoke(peer);
         self.peer_budgets
             .lock()
             .map_err(|_| Error::Internal)?
@@ -386,7 +384,9 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         for peer in peers.identities().filter(|p| !state.peers.contains(*p)) {
             self.record(AuditKind::Paired, Some(peer), None);
         }
-        state.peers = peers;
+        if *state.peers != peers {
+            state.peers = Arc::new(peers);
+        }
         Ok(())
     }
     /// Stop admission and drain all native ownership. Idempotent.

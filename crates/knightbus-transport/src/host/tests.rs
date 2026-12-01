@@ -25,6 +25,9 @@ fn failed_trust_reload_keeps_live_leases_and_a_later_revocation_closes_them() {
         .unwrap()
         .open_link(peer.peer(), [42; TICKET_BYTES], lease.clone())
         .unwrap();
+    let snapshot = host.state.lock().unwrap().peers.clone();
+    host.refresh(&store).unwrap();
+    assert!(Arc::ptr_eq(&snapshot, &host.state.lock().unwrap().peers));
     let record = root.join(format!("peer-{}", display_fingerprint(peer.peer())));
     // Corrupt an existing protected record; refresh must finish reading and
     // validating the complete snapshot before changing in-memory enrollment.
@@ -111,7 +114,7 @@ fn links_require_pairing_and_respect_the_per_peer_limit() {
     let identity = Identity::generate().unwrap();
     let peer = identity.peer();
     let mut state = State {
-        peers: Peers::default(),
+        peers: Arc::new(Peers::default()),
         waiting_usb: BTreeMap::new(),
         links: BTreeMap::new(),
         next: 0,
@@ -119,8 +122,7 @@ fn links_require_pairing_and_respect_the_per_peer_limit() {
     let open =
         |state: &mut State| state.open_link(peer, [42; TICKET_BYTES], Arc::new(Lease::new()));
     assert_eq!(open(&mut state), Err(Error::Denied));
-    state
-        .peers
+    Arc::make_mut(&mut state.peers)
         .pair(identity.certificate().to_vec(), peer)
         .unwrap();
     for _ in 0..MAX_LINKS_PER_PEER {
@@ -179,7 +181,7 @@ fn tickets_are_peer_bound_expiring_and_consumed_once() {
             .unwrap();
     }
     let mut state = State {
-        peers,
+        peers: Arc::new(peers),
         waiting_usb: BTreeMap::new(),
         links: BTreeMap::new(),
         next: 1,
@@ -211,7 +213,7 @@ fn tickets_are_peer_bound_expiring_and_consumed_once() {
         state.consume_ticket(first.peer(), &[43; TICKET_BYTES]),
         Err(Error::Deadline)
     ));
-    state.peers.revoke(first.peer());
+    Arc::make_mut(&mut state.peers).revoke(first.peer());
     assert!(matches!(
         state.consume_ticket(first.peer(), &[43; TICKET_BYTES]),
         Err(Error::Denied)

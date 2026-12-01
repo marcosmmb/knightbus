@@ -35,12 +35,16 @@ pub(crate) struct Handshakes {
     pending: VecDeque<Pending>,
     sources: BTreeMap<IpAddr, (Rate, Instant)>,
     global_rate: Rate,
-    peers: Option<Peers>,
+    peers: Option<Arc<Peers>>,
     configs: Option<[Arc<rustls::ServerConfig>; 2]>,
 }
 impl Handshakes {
-    pub fn refresh(&mut self, identity: &Identity, peers: &Peers) -> Result<()> {
-        if self.peers.as_ref() == Some(peers) {
+    pub fn refresh(&mut self, identity: &Identity, peers: &Arc<Peers>) -> Result<()> {
+        if self
+            .peers
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, peers))
+        {
             return Ok(());
         }
         self.configs = if peers.identities().next().is_none() {
@@ -160,6 +164,30 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn unchanged_peer_snapshot_reuses_tls_configs_and_new_snapshots_rebuild() {
+        let identity = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let mut peers = Peers::default();
+        peers
+            .pair(peer.certificate().to_vec(), peer.peer())
+            .unwrap();
+        let peers = Arc::new(peers);
+        let mut handshakes = Handshakes::default();
+        handshakes.refresh(&identity, &peers).unwrap();
+        let config = handshakes.configs.as_ref().unwrap()[0].clone();
+        handshakes.refresh(&identity, &peers).unwrap();
+        assert!(Arc::ptr_eq(
+            &config,
+            &handshakes.configs.as_ref().unwrap()[0]
+        ));
+        assert!(Arc::ptr_eq(&peers, handshakes.peers.as_ref().unwrap()));
+        handshakes
+            .refresh(&identity, &Arc::new(Peers::default()))
+            .unwrap();
+        assert!(handshakes.configs.is_none());
+    }
+
+    #[test]
     fn full_handshake_pool_preserves_admitted_connections() {
         let identity = Identity::generate().unwrap();
         let peer = Identity::generate().unwrap();
@@ -168,7 +196,9 @@ mod tests {
             .pair(peer.certificate().to_vec(), peer.peer())
             .unwrap();
         let mut handshakes = Handshakes::default();
-        handshakes.refresh(&identity, &peers).unwrap();
+        handshakes
+            .refresh(&identity, &Arc::new(peers.clone()))
+            .unwrap();
         let poll = mio::Poll::new().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut clients = Vec::new();
@@ -240,7 +270,9 @@ mod tests {
             .pair(peer.certificate().to_vec(), peer.peer())
             .unwrap();
         let mut handshakes = Handshakes::default();
-        handshakes.refresh(&identity, &peers).unwrap();
+        handshakes
+            .refresh(&identity, &Arc::new(peers.clone()))
+            .unwrap();
         let poll = mio::Poll::new().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut clients = Vec::new();
