@@ -105,14 +105,19 @@ make package PACKAGE_OUTPUT=lab/packages/KnightBus-test
 ```
 
 Packaging needs Python 3 and the platform's native build tools. Windows also needs
-NSIS (`makensis`) and Windows SDK SignTool on PATH. Its signed usbip-win2 driver
+NSIS 3.08 or newer (`makensis`) and Windows SDK SignTool on PATH. Its signed usbip-win2 driver
 is downloaded and verified automatically, with its license and matching source.
 To use an already prepared driver package, pass
 `PACKAGE_ARGS="--driver-package /path/to/driver"`.
 
-macOS packages receive a local integrity signature; public distribution still
-needs Developer ID signing and notarization. The Windows driver is signed, but
-the generated KnightBus installer is not publisher-signed. Use a packaged app
+Development macOS packages receive a local integrity signature; development
+Windows packages are unsigned unless signing is requested. Official packaging
+(`--release-version`) requires `--sign` and `--team-id` on macOS, or
+`--windows-certificate` and an HTTPS `--timestamp-url` on Windows. Windows signing
+covers the applications, installer and embedded uninstaller. macOS notarization
+is a separate step selected with `--notary-profile`; public distribution requires
+it in addition to Developer ID signing. All application version stamps must agree
+with the selected release mode, including with `--skip-build`. Use a packaged app
 and the [installation guide](tools/install/INSTALL.md) for native USB setup;
 `make desktop` runs the development executable without installing it.
 

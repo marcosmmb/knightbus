@@ -13,6 +13,7 @@ import sys
 import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import windows_driver
+import windows_sign
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
@@ -70,6 +71,8 @@ def main():
             parser.error("Windows signing requires an HTTPS --timestamp-url")
     elif args.timestamp_url:
         parser.error("--timestamp-url requires --windows-certificate")
+    if args.release_version and not (args.sign if system == "Darwin" else args.windows_certificate):
+        parser.error("Official releases require publisher signing; omit --release-version for development packages")
     if args.driver_package:
         if system != "Windows": parser.error("--driver-package is only supported on Windows")
         verify_driver(args.driver_package.resolve())
@@ -81,22 +84,26 @@ def main():
     def sign(path):
         options = ["--options", "runtime", "--timestamp"] if args.sign else []
         run("codesign", "--force", "--sign", args.sign or "-", *options, str(path))
+        run("codesign", "--verify", "--strict", "--all-architectures", str(path))
     def sign_windows(path):
         if args.windows_certificate:
-            run("signtool", "sign", "/sha1", args.windows_certificate, "/fd", "SHA256",
-                "/tr", args.timestamp_url, "/td", "SHA256", str(path))
-            run("signtool", "verify", "/pa", "/all", str(path))
+            windows_sign.sign(path, args.windows_certificate, args.timestamp_url, command=run)
     if not args.skip_build:
         run("cargo", "build", "--release", "--locked", "-p", "knightbus", "-p", "knightbusd", "--features", "knightbus-sdk/mdns", env=env)
         run("cargo", "build", "--release", "--locked", "--manifest-path", "applications/knightbus-desktop/Cargo.toml", env=env)
         if system == "Darwin":
             run("clang", "-Wall", "-Wextra", "-Werror", "-O2", f"-mmacosx-version-min={MACOS_MINIMUM}", "applications/knightbusd/src/launcher.c", "-lbsm", "-o", str(target / "release/knightbus-launcher"))
-    output.mkdir(parents=True)
     release = target / "release"
     suffix = ".exe" if system == "Windows" else ""
     build_version = product_version(release / ("knightbus" + suffix))
     if build_version != "v" + VERSION and not build_version.startswith("v" + VERSION + "-"):
         raise ValueError("Built CLI and workspace package versions do not match")
+    if (build_version == "v" + VERSION) != args.release_version:
+        raise ValueError("Built product stamp disagrees with --release-version; rebuild with the intended release policy")
+    for name in ("knightbusd", "knightbus-desktop"):
+        if product_version(release / (name + suffix)) != build_version:
+            raise ValueError("All packaged applications must have the same build version")
+    output.mkdir(parents=True)
     (output / "BUILD_VERSION").write_text(build_version + "\n")
     for name in ("knightbus", "knightbusd"):
         shutil.copy2(release / (name + suffix), output)
@@ -155,8 +162,21 @@ def main():
         (output / "SHA256SUMS").write_text("\n".join(records) + "\n")
     checksums()
     if system == "Windows":
+        signing = []
+        if args.windows_certificate:
+            # NSIS 3.08+ signs the generated uninstaller before embedding it.
+            # Keep certificate/URL arguments out of the shell command template.
+            for key, value in (("PYTHON", sys.executable), ("SCRIPT", str(ROOT / "tools/windows_sign.py"))):
+                if any(c in value for c in '\"\'\r\n%$'):
+                    raise ValueError("NSIS signing paths contain unsupported command-template characters")
+                env["KNIGHTBUS_SIGN_" + key] = value
+            env["KNIGHTBUS_SIGN_CERTIFICATE"] = args.windows_certificate
+            env["KNIGHTBUS_SIGN_TIMESTAMP"] = args.timestamp_url
+            signing.append("/DSIGNED")
+        if args.release_version:
+            signing.append("/DOFFICIAL_RELEASE")
         run("makensis", f"/DVERSION={VERSION}", f"/DBUILD_VERSION={build_version}", f"/DPAYLOAD={output}", f"/DOUTPUT={output / 'KnightBus-Setup-x64.exe'}",
-            f"/DICON={ROOT / 'applications/knightbus-desktop/icons/icon.ico'}", str(ROOT / "tools/install/setup.nsi"))
+            f"/DICON={ROOT / 'applications/knightbus-desktop/icons/icon.ico'}", *signing, str(ROOT / "tools/install/setup.nsi"), env=env)
         sign_windows(output / "KnightBus-Setup-x64.exe")
         checksums()
     shutil.make_archive(str(output), "zip", output.parent, output.name)

@@ -2,6 +2,20 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !define PRODUCT "KnightBus"
+!ifdef SIGNED
+ ; Fail compilation if signing or verification of the embedded uninstaller fails.
+ !uninstfinalize '"$%KNIGHTBUS_SIGN_PYTHON%" "$%KNIGHTBUS_SIGN_SCRIPT%" "%1"' = 0
+ !ifdef OFFICIAL_RELEASE
+  !define SIGNING_TEXT "This release is publisher signed."
+ !else
+  !define SIGNING_TEXT "This development build is publisher signed."
+ !endif
+!else
+ !ifdef OFFICIAL_RELEASE
+  !error "Official releases require publisher signing"
+ !endif
+ !define SIGNING_TEXT "This development build is unsigned."
+!endif
 !ifndef VERSION
  !error "Pass /DVERSION from the workspace package version"
 !endif
@@ -24,7 +38,7 @@ VIAddVersionKey "FileDescription" "KnightBus setup"
 VIAddVersionKey "FileVersion" "${BUILD_VERSION}"
 VIAddVersionKey "ProductVersion" "${BUILD_VERSION}"
 VIAddVersionKey "LegalCopyright" "KnightBus contributors"
-!define MUI_WELCOMEPAGE_TEXT "Install or update KnightBus and its background service for this Windows account.$\r$\n$\r$\nDisconnect USB devices and choose Quit UI in the tray before upgrading. Pairing data is retained. The signed USB/IP driver is included.$\r$\n$\r$\nThis development build is unsigned."
+!define MUI_WELCOMEPAGE_TEXT "Install or update KnightBus and its background service for this Windows account.$\r$\n$\r$\nDisconnect USB devices and choose Quit UI in the tray before upgrading. Pairing data is retained. The signed USB/IP driver is included.$\r$\n$\r$\n${SIGNING_TEXT}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${PAYLOAD}\LICENSE"
 !insertmacro MUI_PAGE_INSTFILES
