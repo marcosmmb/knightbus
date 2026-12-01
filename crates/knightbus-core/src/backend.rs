@@ -191,6 +191,14 @@ impl<B: ImporterBackend, C: Clock> Importer<B, C> {
             self.deadline = self.clock.now().saturating_add(self.cleanup_ms);
         }
     }
+    /// Remaining lifecycle deadline; native readiness may wake the host sooner.
+    pub fn next_wakeup(&self) -> Option<std::time::Duration> {
+        matches!(
+            self.state,
+            ImporterState::Attaching | ImporterState::Draining
+        )
+        .then(|| std::time::Duration::from_millis(self.deadline.saturating_sub(self.clock.now())))
+    }
     /// Advance nonblocking native attachment/removal, retaining quarantined state
     /// on cleanup failure and retrying until the backend confirms retirement.
     pub fn tick(&mut self) {

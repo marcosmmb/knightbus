@@ -172,6 +172,14 @@ frames. Losing control liveness drains the associated device even if its USB
 socket stays open. Standard USB/IP compatibility connections use filtered
 DEVLIST requests to refresh discovery instead of the separate event channel.
 
+Control heartbeats wait for socket readiness, the next heartbeat, or an explicit
+close wake. Local management admission has its own cancellable accept task, so
+idle network listeners do not delay local commands. Native retirement uses wake
+notifications and lifecycle deadlines, with a bounded retry for incomplete OS
+notifications. Standalone forwarding retains a 10 ms host-check fallback when its
+caller supplies cancellation only as a predicate; this is separate from heartbeat
+and cleanup scheduling.
+
 Connection counts, handshakes, management frames, event queues and transfer
 storage have independent limits. Authentication and management limits do not
 throttle normal USB transfers. A restart uses a fresh host epoch and requires

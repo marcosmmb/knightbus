@@ -35,7 +35,6 @@ const MAX_EVENTS: usize = 64;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_UNGRANTED_LINKS: usize = 1;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
-const CLEANUP_INTERVAL: Duration = Duration::from_millis(1);
 const USB_LISTENER: mio::Token = mio::Token(0);
 const CONTROL_LISTENER: mio::Token = mio::Token(1);
 const LISTENER_COUNT: usize = 2;
@@ -637,6 +636,16 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                     result
                 })
                 .map_err(|_| Error::Unavailable)?;
+            if let Some(management) = management {
+                std::thread::Builder::new()
+                    .name("usb-management".into())
+                    .spawn_scoped(scope, || {
+                        if self.serve_management(management).is_err() {
+                            self.shutdown();
+                        }
+                    })
+                    .map_err(|_| Error::Unavailable)?;
+            }
             let mut workers = Vec::new();
             let mut handshakes = crate::admission::Handshakes::default();
             let mut refreshed = None::<Instant>;
@@ -660,16 +669,6 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                         .map_err(|_| Error::Internal)?
                         .enforce_link_limits(|peer| engine.has_grants(peer));
                     refreshed = Some(Instant::now());
-                }
-                if let Some(management) = management
-                    && workers.len() < MAX_CONNECTIONS
-                    && let Ok(Some(connection)) = management.try_accept()
-                {
-                    workers.push(scope.spawn(move || {
-                        let _ = connection.serve(&self.stop, |caller, command, deadline| {
-                            self.execute(caller, command, deadline)
-                        });
-                    }));
                 }
                 let peers = self
                     .state
@@ -771,20 +770,36 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
 
     fn drain(&self) -> Result<()> {
         self.shutdown();
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
-        loop {
-            let mut engine = self.engine.lock().map_err(|_| Error::Internal)?;
-            engine.tick();
-            if engine.shutdown_complete() {
-                break;
+        // The normal scheduler has retired before this fallback runs. Reuse its
+        // native wake registration and absolute cleanup bound instead of 1 ms sleeps.
+        self.drive_engine()
+    }
+    fn serve_management(&self, listener: &knightbus_ipc::local::Listener) -> Result<()> {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            while !self.stop.is_cancelled() {
+                workers
+                    .retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
+                let connection = match listener.accept_cancelled(&self.stop) {
+                    Ok(Some(connection)) => connection,
+                    Ok(None) => break,
+                    Err(Error::Denied) => continue,
+                    Err(error) => {
+                        self.shutdown();
+                        return Err(error);
+                    }
+                };
+                // Local clients retain reserved capacity independent of network admission.
+                if workers.len() < MANAGEMENT_RESERVE {
+                    workers.push(scope.spawn(move || {
+                        let _ = connection.serve(&self.stop, |caller, command, deadline| {
+                            self.execute(caller, command, deadline)
+                        });
+                    }));
+                }
             }
-            drop(engine);
-            if Instant::now() >= deadline {
-                return Err(Error::Cleanup);
-            }
-            std::thread::sleep(CLEANUP_INTERVAL);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

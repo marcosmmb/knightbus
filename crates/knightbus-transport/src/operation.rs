@@ -24,6 +24,15 @@ impl<'a> Operation<'a> {
             poll_cancellation: true,
         }
     }
+    /// The caller has registered a wake on the same poller before publishing
+    /// cancellation. Keep checking the signal without periodic timer sampling.
+    pub(crate) fn notified(deadline: Instant, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            deadline,
+            cancelled,
+            poll_cancellation: false,
+        }
+    }
     /// A deadline-only operation can wait for socket readiness without polling.
     pub fn until(deadline: Instant) -> Self {
         Self {
@@ -42,7 +51,7 @@ impl<'a> Operation<'a> {
         }
         Ok(())
     }
-    /// Cap socket waits at 10 ms so cancellation is checked promptly.
+    /// Arbitrary cancellation predicates retain a 10 ms sampling fallback.
     pub(crate) fn wait(&self) -> Result<Duration> {
         self.check()?;
         let remaining = self.deadline.saturating_duration_since(Instant::now());
@@ -100,6 +109,22 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     const TEST_TIMEOUT: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn notified_operations_do_not_sample_but_still_check_cancellation() {
+        let cancelled = Cell::new(false);
+        let predicate = || cancelled.get();
+        let operation = Operation::notified(Instant::now() + Duration::from_secs(2), &predicate);
+        assert!(operation.wait().unwrap() > Duration::from_secs(1));
+        assert_eq!(
+            operation.poll_with(|_| {
+                cancelled.set(true);
+                Ok(())
+            }),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(operation.wait(), Err(Error::Cancelled));
+    }
 
     #[test]
     fn interrupted_polls_retry_without_renewing_the_deadline() {

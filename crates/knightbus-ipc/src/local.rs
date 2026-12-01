@@ -162,6 +162,19 @@ impl Listener {
     pub fn try_accept(&self) -> Result<Option<Connection>> {
         self.accept_for(Duration::ZERO)
     }
+    /// Wait for a connection or host cancellation without timer polling.
+    pub fn accept_cancelled(&self, cancellation: &Cancellation) -> Result<Option<Connection>> {
+        let stream = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Ok(None),
+                accepted = self.listener.accept() => accepted.map(Some).map_err(|_| Error::Unavailable),
+            }
+        })?;
+        stream
+            .map(|stream| self.authorize_connection(stream))
+            .transpose()
+    }
     fn accept_for(&self, timeout: Duration) -> Result<Option<Connection>> {
         let stream = match self
             .runtime
@@ -171,6 +184,9 @@ impl Listener {
             Err(_) => return Ok(None),
             Ok(Err(_)) => return Err(Error::Unavailable),
         };
+        self.authorize_connection(stream).map(Some)
+    }
+    fn authorize_connection(&self, stream: Stream) -> Result<Connection> {
         #[cfg(unix)]
         {
             let credentials = stream.peer_creds().map_err(|_| Error::Denied)?;
@@ -183,13 +199,13 @@ impl Listener {
             peer: PeerId([0; 32]),
             administrator: true,
         };
-        Ok(Some(Connection {
+        Ok(Connection {
             stream,
             runtime: self.runtime.clone(),
             caller,
             last_id: 0,
             subscriptions: Default::default(),
-        }))
+        })
     }
 }
 /// OS-authorized management connection with strict request ordering and scoped subscriptions.

@@ -8,6 +8,10 @@ use knightbus_core::{
 };
 const MAX_TRANSFER: usize = 1024 * 1024;
 const SLOTS: usize = 31;
+// Standalone hosts may expose cancellation only as a predicate checked between ticks.
+const HOST_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+// Native callbacks normally wake sooner; retain a retry for incomplete OS notifications.
+const RETIREMENT_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum devices accepted in an authenticated discovery reply.
 pub const MAX_DISCOVERY_DEVICES: usize = 128;
 // Include every interface record permitted by the protocol's count field.
@@ -29,7 +33,6 @@ const USBIP_TRANSFER_HEADER_BYTES: usize = usbip::TRANSFER_HEADER_LEN;
 const USBIP_BUS_ID_BYTES: usize = usbip::BUS_ID_BYTES;
 const USBIP_RET_SUBMIT: u32 = 3;
 const USBIP_RET_UNLINK: u32 = 4;
-const EXCHANGE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 // Bootstrap request sequences; the forwarder starts after the last one.
 const SEQ_DEVICE_DESCRIPTOR: u32 = 1;
 const SEQ_CONFIG_HEADER: u32 = 2;
@@ -184,8 +187,7 @@ impl Wire {
             if self.connection.take_progress() {
                 std::thread::yield_now();
             } else {
-                self.connection
-                    .wait(EXCHANGE_POLL_INTERVAL.min(operation.wait()?))?;
+                self.connection.wait(operation.wait()?)?;
             }
         }
     }
@@ -549,8 +551,16 @@ impl<B: ImporterBackend> Forwarder<B> {
             self.backend.state(),
             knightbus_core::ImporterState::Draining | knightbus_core::ImporterState::Quarantined
         ) {
-            std::thread::sleep(Duration::from_millis(1));
-        } else if let Err(error) = self.wire.connection.wait(Duration::from_millis(10)) {
+            self.wire.connection.close();
+            let wait = self
+                .backend
+                .next_wakeup()
+                .unwrap_or(RETIREMENT_RECHECK_INTERVAL)
+                .min(RETIREMENT_RECHECK_INTERVAL);
+            if let Err(error) = self.wire.connection.wait_backend(wait) {
+                self.error = Some(error);
+            }
+        } else if let Err(error) = self.wire.connection.wait(HOST_CHECK_INTERVAL) {
             self.error = Some(error);
             self.disconnect();
         }

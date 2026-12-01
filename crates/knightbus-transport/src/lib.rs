@@ -191,6 +191,16 @@ impl Connection {
             }
         }
     }
+    /// Wait only for backend progress after socket shutdown, retaining a bounded
+    /// retry for native APIs that cannot signal final retirement.
+    pub fn wait_backend(&mut self, timeout: Duration) -> Result<()> {
+        match operation::Operation::until(Instant::now() + timeout)
+            .poll(&mut self.poll, &mut self.events)
+        {
+            Ok(()) | Err(Error::Deadline) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
     /// Whether another outbound message can be admitted without queue growth.
     pub fn writable(&self) -> bool {
         !self.failed && self.output.is_none() && !self.stream.pending_write()
@@ -318,6 +328,9 @@ impl Connection {
     }
     /// Close the socket and reject further I/O. Pending input charges remain until drop.
     pub fn close(&mut self) {
+        if !self.failed {
+            let _ = self.poll.registry().deregister(&mut self.stream.socket);
+        }
         self.failed = true;
         self.stream.close();
         self.output = None;
@@ -761,6 +774,23 @@ mod tests {
         drop(connection);
         assert_eq!(reader.join().unwrap(), sent);
         assert_eq!(budget.usage().bytes, 0);
+    }
+
+    #[test]
+    fn native_wakes_survive_socket_closure_without_readiness_spin() {
+        let (mut connection, peer, _) = test_connection();
+        connection.close();
+        drop(peer);
+        let wake = connection.waker();
+        wake.wake_by_ref(); // Notification may precede entering the wait.
+        let started = Instant::now();
+        connection.wait_backend(Duration::from_secs(2)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The closed socket must no longer make the poller continuously ready.
+        let quiet = Duration::from_millis(30);
+        let started = Instant::now();
+        connection.wait_backend(quiet).unwrap();
+        assert!(started.elapsed() >= quiet);
     }
 
     #[test]

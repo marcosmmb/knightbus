@@ -618,3 +618,40 @@ fn subscribed_control_events_arrive_without_ping_or_housekeeping() {
         ));
     });
 }
+
+#[test]
+fn standalone_management_does_not_wait_for_network_housekeeping() {
+    const RESPONSE_WINDOW: Duration = Duration::from_millis(750);
+    const LISTENER_SETTLE: Duration = Duration::from_millis(50);
+    let root =
+        std::env::temp_dir().join(format!("kb-accept-{}", crate::security::epoch().unwrap()));
+    knightbus_ipc::private::Directory::open(&root).unwrap();
+    #[cfg(unix)]
+    let endpoint = root.join("ipc");
+    #[cfg(windows)]
+    let endpoint = std::path::PathBuf::from(format!(
+        r"\\.\pipe\kb-accept-{}",
+        crate::security::epoch().unwrap()
+    ));
+    let management = knightbus_ipc::local::Listener::bind(&endpoint).unwrap();
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(knightbus_core::exporter::Group::default())
+    })
+    .unwrap();
+    let host = Host::new(engine, Identity::generate().unwrap(), Peers::default());
+    let usb = TcpListener::bind("127.0.0.1:0").unwrap();
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| host.run(usb, control, Some(&management), None));
+        std::thread::sleep(LISTENER_SETTLE);
+        let result = (|| {
+            let mut client = knightbus_ipc::local::Client::connect(&endpoint)?;
+            client.call_with_timeout(Command::Info, u64::MAX, RESPONSE_WINDOW)
+        })();
+        host.shutdown(); // Also cancels an idle local accept without a timer tick.
+        worker.join().unwrap().unwrap();
+        assert!(matches!(result, Ok(Reply::Info { .. })));
+    });
+    drop(management);
+    std::fs::remove_dir_all(root).unwrap();
+}
