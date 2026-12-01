@@ -142,6 +142,7 @@ struct State {
     grants: Vec<Grant>,
     attempted: Vec<DeviceId>,
     sessions: Vec<Session>,
+    observation_errors: Vec<Value>,
 }
 impl State {
     fn renew(&mut self, ctx: &mut Context<'_>) -> Result<()> {
@@ -218,25 +219,28 @@ impl State {
     fn poll(&mut self, ctx: &mut Context<'_>) -> Result<Value> {
         self.renew(ctx)?;
         if self.importer.is_some() {
+            self.observation_errors.clear();
             for index in 0..self.sessions.len() {
-                let Reply::Session(session) =
-                    self.request(ctx, Command::Status(self.sessions[index].id))?
-                else {
-                    return Err(Error::Invalid);
-                };
-                if let Some(error) = session.error {
-                    return Err(error);
+                let id = self.sessions[index].id;
+                match self.request(ctx, Command::Status(id)) {
+                    Ok(Reply::Session(session)) => self.sessions[index] = session,
+                    Err(error @ (Error::Unavailable | Error::NotFound)) => {
+                        // An observation failure does not establish that native
+                        // ownership ended. Preserve the last known session.
+                        self.observation_errors.push(json!({
+                            "operation":"status", "session":id.serial.to_string(),
+                            "error":error as u16
+                        }));
+                    }
+                    Err(error) => return Err(error),
+                    _ => return Err(Error::Invalid),
                 }
-                if session.state == SessionState::Quarantined {
-                    return Err(Error::Cleanup);
-                }
-                self.sessions[index] = session;
             }
             let inventory = match self.request(ctx, Command::List) {
                 Ok(Reply::Devices(devices)) => devices,
-                Err(Error::Unavailable | Error::Denied | Error::NotFound)
-                    if self.sessions.is_empty() =>
-                {
+                Err(error @ (Error::Unavailable | Error::Denied | Error::NotFound)) => {
+                    self.observation_errors
+                        .push(json!({"operation":"list", "error":error as u16}));
                     vec![]
                 }
                 Err(error) => return Err(error),
@@ -249,13 +253,23 @@ impl State {
                 {
                     continue;
                 }
-                self.attempted.push(device.key.id);
-                let Reply::Session(session) =
-                    self.request(ctx, Command::Attach(vec![device.key]))?
-                else {
-                    return Err(Error::Invalid);
-                };
-                self.sessions.push(session);
+                match self.request(ctx, Command::Attach(vec![device.key])) {
+                    Ok(Reply::Session(session)) => {
+                        self.attempted.push(device.key.id);
+                        self.sessions.push(session);
+                    }
+                    // These errors definitively reject admission. A later poll
+                    // refreshes the key and policy before trying again. Never
+                    // replay an ambiguous timeout or transport failure.
+                    Err(error @ (Error::NotFound | Error::Exhausted)) => {
+                        self.observation_errors.push(json!({
+                            "operation":"attach", "device":device.key.id.0.to_string(),
+                            "error":error as u16
+                        }));
+                    }
+                    Err(error) => return Err(error),
+                    _ => return Err(Error::Invalid),
+                }
             }
         }
         self.snapshot()
@@ -271,7 +285,9 @@ impl State {
                 Ok(value["session"].clone())
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"active":true, "identity":self.identity, "sessions":sessions}))
+        Ok(
+            json!({"active":true, "identity":self.identity, "sessions":sessions, "observation_errors":self.observation_errors}),
+        )
     }
 }
 fn export_budget(devices: usize, timeout: u64) -> Result<()> {
@@ -431,6 +447,7 @@ impl Activity {
             grants: vec![],
             attempted: vec![],
             sessions: vec![],
+            observation_errors: vec![],
         });
         let state = self.state.as_mut().ok_or(Error::Internal)?;
         if let Some(selections) = selections {
@@ -946,14 +963,19 @@ mod tests {
         fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(fake.count("attach"), MAX_IMPORT_ATTACHMENTS);
         fake.state = SessionState::Quarantined;
+        let snapshot = fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(
-            fake.run(&mut activity, Request::Poll {}),
-            Err(Error::Cleanup)
+            snapshot["sessions"].as_array().unwrap().len(),
+            MAX_IMPORT_ATTACHMENTS
         );
-        assert_eq!(fake.count("release_import"), 1);
+        assert_eq!(fake.count("release_import"), 0);
+        assert_eq!(
+            activity.state.as_ref().unwrap().attempted.len(),
+            MAX_IMPORT_ATTACHMENTS
+        );
     }
     #[test]
-    fn waiting_for_exporter_is_tolerated_only_before_attachments() {
+    fn discovery_failure_preserves_existing_attachments() {
         let mut fake = Fake::default();
         let mut activity = Activity::default();
         fake.run(&mut activity, import()).unwrap();
@@ -963,12 +985,87 @@ mod tests {
         fake.devices = vec![device(1)];
         fake.run(&mut activity, Request::Poll {}).unwrap();
         fake.fail = Some("list");
+        let snapshot = fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(
-            fake.run(&mut activity, Request::Poll {}),
-            Err(Error::Unavailable)
+            snapshot["observation_errors"][0]["error"],
+            Error::Unavailable as u16
         );
-        assert_eq!(fake.count("release_import"), 1);
+        assert_eq!(fake.count("release_import"), 0);
     }
+    #[test]
+    fn one_failed_session_preserves_seven_healthy_sessions() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, import()).unwrap();
+        fake.devices = (1..=8).map(device).collect();
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        let result = activity
+            .execute(
+                Request::Poll {},
+                2000,
+                &mut |command, timeout| {
+                    if let Command::Status(id) = command {
+                        return Ok(Reply::Session(Session {
+                            id,
+                            peer: PeerId([0; 32]),
+                            devices: vec![],
+                            state: if id.serial == 1 {
+                                SessionState::Quarantined
+                            } else {
+                                SessionState::Active
+                            },
+                            error: (id.serial == 1).then_some(Error::Cleanup),
+                        }));
+                    }
+                    fake.call(command, timeout)
+                },
+                &|| false,
+            )
+            .unwrap();
+        let snapshot: Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(snapshot["active"], true);
+        let state = activity.state.as_ref().unwrap();
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .filter(|s| s.state == SessionState::Active)
+                .count(),
+            7
+        );
+        assert_eq!(state.sessions[0].error, Some(Error::Cleanup));
+        assert_eq!(fake.count("release_import"), 0);
+    }
+
+    #[test]
+    fn stale_attach_rejection_does_not_consume_activity_capacity() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, import()).unwrap();
+        fake.devices = vec![device(1)];
+        activity
+            .execute(
+                Request::Poll {},
+                2000,
+                &mut |command, timeout| {
+                    if matches!(command, Command::Attach(_)) {
+                        return Err(Error::NotFound);
+                    }
+                    fake.call(command, timeout)
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert!(activity.state.as_ref().unwrap().attempted.is_empty());
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(activity.state.as_ref().unwrap().sessions.len(), 1);
+        fake.fail = Some("status");
+        let snapshot = fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(snapshot["observation_errors"][0]["operation"], "status");
+        assert_eq!(activity.state.as_ref().unwrap().sessions.len(), 1);
+        assert_eq!(fake.count("release_import"), 0);
+    }
+
     #[test]
     fn slow_eight_device_import_batches_renew_between_operations() {
         let mut fake = Fake::default();

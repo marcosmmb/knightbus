@@ -400,7 +400,13 @@ activity remains alive. The SDK renews ownership before slow operation batches,
 waits for initial exporter availability, attaches eligible authorized devices up
 to the importer capacity, and returns their current sessions. It never retries an
 ambiguous attach or reattaches the same device ID after a generation change within
-one activity. Failed renewal or native cleanup stops the activity. Tokens are
+one activity. Failed renewal stops the activity. Individual failed or quarantined
+sessions remain visible without stopping healthy sessions; quarantined ownership
+still consumes capacity. Transient discovery/status failures are reported in the
+additive `observation_errors` array with a stable numeric `error` and `operation`;
+status failures preserve the last known session. Definitive stale-key or resource
+admission rejection may be retried after discovery, without consuming a slot.
+Tokens are
 random, private to the SDK handle, and retained through ambiguous failures.
 
 Call `{"operation":"stop"}` on normal completion; success returns
