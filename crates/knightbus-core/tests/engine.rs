@@ -501,7 +501,9 @@ fn completion_wins_and_stale_sequences_are_rejected() {
     ));
     assert!(e.submit(USER, id, transfer(&e, u32::MAX, 1), END).is_err());
     e.submit(USER, id, transfer(&e, 3, 1), END).unwrap();
-    assert!(e.unlink(USER, id, 4, 5).is_err());
+    // Unknown and already-retired targets both have no live operation to cancel;
+    // their numeric position cannot distinguish them after wrapping.
+    assert_eq!(e.unlink(USER, id, 4, 5), Ok(UnlinkState::TooLate));
 }
 
 #[test]
@@ -1953,6 +1955,68 @@ fn sequences_wrap_without_reusing_pending_requests() {
         engine.next_transfer_event(USER, id).unwrap(),
         Some(TransferEvent::Unlinked { sequence: 2 })
     ));
+}
+
+#[test]
+fn unlink_accepts_old_live_targets_without_weakening_sequence_ownership() {
+    let (mut engine, mock, _) = fixture(Config::default());
+    let id = active(&mut engine);
+    // Each admission advances less than half the sequence space, but the oldest
+    // target remains live while the other endpoints advance beyond that window.
+    for sequence in [1, 0x7000_0000, 0xe000_0000] {
+        engine
+            .submit(USER, id, transfer(&engine, sequence, 8), END)
+            .unwrap();
+    }
+    let unlink = 0xe000_0001;
+    assert!(!sequence_after(unlink, 1));
+    assert_eq!(
+        engine.unlink(USER, id, 0, 1),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, unlink, 0),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, unlink, unlink),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, 1, 0x7000_0000),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, 0x7000_0001, 1),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(
+            Caller {
+                peer: OTHER,
+                administrator: false
+            },
+            id,
+            unlink,
+            1
+        ),
+        Err(knightbus_core::Error::Denied)
+    );
+    assert!(mock.0.borrow().cancelled.is_empty());
+    assert_eq!(engine.unlink(USER, id, unlink, 1), Ok(UnlinkState::Pending));
+    assert!(mock.0.borrow().cancelled.contains(&TransferId {
+        session: id,
+        sequence: 1
+    }));
+    ready(&mock, id, 1);
+    engine.tick();
+    assert!(
+        matches!(engine.next_transfer_event(USER, id).unwrap(), Some(TransferEvent::Unlinked { sequence }) if sequence == unlink)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, unlink + 1, 1),
+        Ok(UnlinkState::TooLate)
+    );
 }
 
 #[test]

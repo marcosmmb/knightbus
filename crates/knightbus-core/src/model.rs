@@ -68,7 +68,7 @@ pub struct SessionId {
 pub struct TransferId {
     /// Owning lease.
     pub session: SessionId,
-    /// USB/IP request sequence; never reused in a lease.
+    /// USB/IP sequence; cannot be reused while a request or its reply remains live.
     pub sequence: u32,
 }
 /// Verified local caller authority. Only trusted host composition creates it.

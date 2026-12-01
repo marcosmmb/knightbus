@@ -689,13 +689,12 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         if l.view.state != SessionState::Active {
             return Err(Error::State);
         }
-        if !usbip::sequence_after(sequence, l.last_sequence)
-            || !usbip::sequence_after(sequence, target)
-            || target == 0
-        {
+        if !usbip::sequence_after(sequence, l.last_sequence) || sequence == target || target == 0 {
             return Err(Error::Invalid);
         }
         l.last_sequence = sequence;
+        // A live transfer may survive more than half the sequence space while
+        // other endpoints progress. Its age does not change its ownership.
         let token = TransferId {
             session: id,
             sequence: target,
