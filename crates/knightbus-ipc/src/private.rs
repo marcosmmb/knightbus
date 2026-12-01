@@ -244,7 +244,10 @@ fn file_error(error: std::io::Error) -> Error {
 }
 
 #[cfg(windows)]
-pub use windows::AdmissionMutex;
+pub use machine::AdmissionLock;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod machine;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -300,67 +303,9 @@ pub(crate) mod windows {
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     };
-    /// Owner/SYSTEM-only named mutex. Existing objects must have this account's owner SID.
-    pub struct AdmissionMutex {
-        handle: HANDLE,
-        acquired: bool,
-    }
-    impl AdmissionMutex {
-        /// Open or create an account-owned coordination object and wait within a bound.
-        pub fn acquire(name: &str, timeout_ms: u32) -> Result<Self> {
-            use interprocess::os::windows::security_descriptor::{
-                AsSecurityDescriptor, SecurityDescriptor,
-            };
-            use windows_sys::Win32::{
-                Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
-                System::Threading::{CreateMutexW, WaitForSingleObject},
-            };
-            let sid = user()?;
-            let sddl =
-                widestring::U16CString::from_str(format!("O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
-                    .map_err(|_| Error::Invalid)?;
-            let descriptor = SecurityDescriptor::deserialize(&sddl).map_err(|_| Error::Denied)?;
-            let attributes = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor.as_sd().cast_mut(),
-                bInheritHandle: 0,
-            };
-            let name = widestring::U16CString::from_str(name).map_err(|_| Error::Invalid)?;
-            // SAFETY: descriptor and name stay alive for the synchronous creation call.
-            let handle = unsafe { CreateMutexW(&attributes, 0, name.as_ptr()) };
-            if handle.is_null() {
-                return Err(Error::Denied);
-            }
-            let mut mutex = Self {
-                handle,
-                acquired: false,
-            };
-            verify_pipe_owner(handle)?;
-            // SAFETY: the owned mutex handle remains live throughout the bounded wait.
-            match unsafe { WaitForSingleObject(handle, timeout_ms) } {
-                WAIT_OBJECT_0 | WAIT_ABANDONED => {
-                    mutex.acquired = true;
-                    Ok(mutex)
-                }
-                WAIT_TIMEOUT => Err(Error::Deadline),
-                _ => Err(Error::Unavailable),
-            }
-        }
-    }
-    impl Drop for AdmissionMutex {
-        fn drop(&mut self) {
-            // SAFETY: release only our acquired mutex, then close its owned handle once.
-            unsafe {
-                if self.acquired {
-                    windows_sys::Win32::System::Threading::ReleaseMutex(self.handle);
-                }
-                CloseHandle(self.handle);
-            }
-        }
-    }
     const MAX_SECURITY_BYTES: u32 = 64 * 1024;
 
-    struct Local(*mut c_void);
+    pub(super) struct Local(pub(super) *mut c_void);
     impl Drop for Local {
         fn drop(&mut self) {
             // SAFETY: Local owns this allocation returned by a LocalAlloc-family security API.
@@ -405,7 +350,7 @@ pub(crate) mod windows {
     }
 
     // The caller keeps the OS-owned SID alive throughout conversion.
-    unsafe fn sid_string(sid: PSID) -> Result<String> {
+    pub(super) unsafe fn sid_string(sid: PSID) -> Result<String> {
         let mut text = ptr::null_mut();
         // SAFETY: The caller keeps the valid SID alive; the API initializes text with an owned string.
         if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
@@ -493,7 +438,7 @@ pub(crate) mod windows {
         unsafe { verify_file_acl(sd, &user()?) }
     }
 
-    unsafe fn verify_file_acl(sd: PSECURITY_DESCRIPTOR, user: &str) -> Result<()> {
+    pub(super) unsafe fn verify_file_acl(sd: PSECURITY_DESCRIPTOR, user: &str) -> Result<()> {
         let text = widestring::U16CString::from_str(user).map_err(|_| Error::Denied)?;
         let mut user_sid = ptr::null_mut();
         // SAFETY: The NUL-terminated SID string remains live; the API returns an owned SID allocation.

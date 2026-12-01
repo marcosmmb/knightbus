@@ -50,11 +50,8 @@ impl Drop for Handle {
         }
     }
 }
-fn admission() -> Result<knightbus_ipc::private::AdmissionMutex> {
-    knightbus_ipc::private::AdmissionMutex::acquire(
-        "Global\\KnightBusUsbipWin2Admission",
-        IO_TIMEOUT_MS,
-    )
+fn admission() -> Result<knightbus_ipc::private::AdmissionLock> {
+    knightbus_ipc::private::AdmissionLock::acquire(IO_TIMEOUT_MS)
 }
 struct Io {
     handle: HANDLE,
@@ -250,58 +247,7 @@ impl Controller {
         descriptors: &DescriptorSet,
         deadline: Instant,
     ) -> Result<()> {
-        const CLIENT_TIMEOUT: Duration = Duration::from_millis(250);
-        let expected = usbip::Message::ImportRequest(
-            usbip::WireString::new(bus.as_bytes()).map_err(|_| Error::Invalid)?,
-        );
-        let mut stream = loop {
-            if Instant::now() >= deadline {
-                return Err(Error::Deadline);
-            }
-            let mut stream = match listener.accept() {
-                Ok((stream, peer)) if peer.ip().is_loopback() => stream,
-                Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    wait_socket(listener, POLLRDNORM, deadline)?;
-                    continue;
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::Interrupted
-                            | std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(_) => return Err(Error::Unavailable),
-            };
-            stream
-                .set_nonblocking(true)
-                .map_err(|_| Error::Unavailable)?;
-            stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
-            let mut request = [0; usbip::IMPORT_REQUEST_BYTES];
-            if read_exact_until(
-                &mut stream,
-                &mut request,
-                deadline.min(Instant::now() + CLIENT_TIMEOUT),
-            )
-            .is_err()
-            {
-                continue;
-            }
-            if usbip::decode(
-                &request,
-                usbip::Context::ManagementRequests,
-                usbip::Limits::default(),
-                &mut |_| Ok(()),
-            )
-            .is_ok_and(|(message, used)| message == expected && used == request.len())
-            {
-                break stream;
-            }
-        };
+        let mut stream = bootstrap_client(listener, bus, deadline)?;
         let device = descriptors.device();
         let config = descriptors.configuration();
         let reply = usbip::Message::ImportReply {
@@ -531,6 +477,140 @@ impl Drop for Controller {
         let _ = self.detach();
     }
 }
+// Candidate deadlines run concurrently; unauthenticated loopback clients cannot
+// spend the entire attach budget one serial read timeout at a time.
+const MAX_BOOTSTRAP_CANDIDATES: usize = 16;
+const BOOTSTRAP_CLIENT_TIMEOUT: Duration = Duration::from_millis(250);
+struct BootstrapCandidate {
+    stream: TcpStream,
+    request: [u8; usbip::IMPORT_REQUEST_BYTES],
+    used: usize,
+    deadline: Instant,
+}
+fn bootstrap_client(listener: &TcpListener, bus: &str, deadline: Instant) -> Result<TcpStream> {
+    let expected = usbip::Message::ImportRequest(
+        usbip::WireString::new(bus.as_bytes()).map_err(|_| Error::Invalid)?,
+    );
+    let mut candidates = Vec::<BootstrapCandidate>::with_capacity(MAX_BOOTSTRAP_CANDIDATES);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::Deadline);
+        }
+        candidates.retain(|candidate| candidate.deadline > now);
+        while candidates.len() < MAX_BOOTSTRAP_CANDIDATES {
+            if Instant::now() >= deadline {
+                return Err(Error::Deadline);
+            }
+            match listener.accept() {
+                Ok((stream, peer)) if peer.ip().is_loopback() => {
+                    if stream.set_nonblocking(true).is_err() || stream.set_nodelay(true).is_err() {
+                        continue;
+                    }
+                    candidates.push(BootstrapCandidate {
+                        stream,
+                        request: [0; usbip::IMPORT_REQUEST_BYTES],
+                        used: 0,
+                        deadline: deadline.min(Instant::now() + BOOTSTRAP_CLIENT_TIMEOUT),
+                    });
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(Error::Unavailable),
+            }
+        }
+        let mut index = 0;
+        while index < candidates.len() {
+            let candidate = &mut candidates[index];
+            let discard = loop {
+                if Instant::now() >= candidate.deadline {
+                    break true;
+                }
+                match candidate
+                    .stream
+                    .read(&mut candidate.request[candidate.used..])
+                {
+                    Ok(0) => break true,
+                    Ok(count) => candidate.used += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break false,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        if Instant::now() >= candidate.deadline {
+                            break true;
+                        }
+                        continue;
+                    }
+                    Err(_) => break true,
+                }
+                if candidate.used == candidate.request.len() {
+                    if usbip::decode(
+                        &candidate.request,
+                        usbip::Context::ManagementRequests,
+                        usbip::Limits::default(),
+                        &mut |_| Ok(()),
+                    )
+                    .is_ok_and(|(message, used)| {
+                        message == expected && used == candidate.request.len()
+                    }) {
+                        return Ok(candidates.swap_remove(index).stream);
+                    }
+                    break true;
+                }
+            };
+            if discard {
+                candidates.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        let next = candidates
+            .iter()
+            .map(|candidate| candidate.deadline)
+            .min()
+            .unwrap_or(deadline)
+            .min(deadline);
+        let mut sockets: Vec<_> = candidates
+            .iter()
+            .map(|candidate| WSAPOLLFD {
+                fd: candidate.stream.as_raw_socket() as SOCKET,
+                events: POLLRDNORM,
+                revents: 0,
+            })
+            .collect();
+        if candidates.len() < MAX_BOOTSTRAP_CANDIDATES {
+            sockets.push(WSAPOLLFD {
+                fd: listener.as_raw_socket() as SOCKET,
+                events: POLLRDNORM,
+                revents: 0,
+            });
+        }
+        let milliseconds = next
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1)
+            .min(i32::MAX as u128) as i32;
+        // SAFETY: Every descriptor refers to a live socket retained in this scope;
+        // the initialized array length is bounded by candidate capacity plus listener.
+        if unsafe { WSAPoll(sockets.as_mut_ptr(), sockets.len() as u32, milliseconds) }
+            == SOCKET_ERROR
+        {
+            // SAFETY: Reads this thread's immediately preceding WinSock failure.
+            if unsafe { WSAGetLastError() } != WSAEINTR {
+                return Err(Error::Unavailable);
+            }
+        }
+    }
+}
+
 fn wait_socket(
     socket: &impl AsRawSocket,
     interest: WSAPOLL_EVENT_FLAGS,
@@ -560,27 +640,6 @@ fn wait_socket(
             return Err(Error::Unavailable);
         }
     }
-}
-fn read_exact_until(
-    stream: &mut TcpStream,
-    mut output: &mut [u8],
-    deadline: Instant,
-) -> Result<()> {
-    while !output.is_empty() {
-        if Instant::now() >= deadline {
-            return Err(Error::Deadline);
-        }
-        match stream.read(output) {
-            Ok(0) => return Err(Error::NotFound),
-            Ok(n) => output = &mut output[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                wait_socket(stream, POLLRDNORM, deadline)?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Err(Error::Unavailable),
-        }
-    }
-    Ok(())
 }
 fn write_all_until(stream: &mut TcpStream, mut input: &[u8], deadline: Instant) -> Result<()> {
     while !input.is_empty() {
@@ -810,6 +869,10 @@ mod tests {
                 Instant::now() + TIMEOUT,
             )
         });
+        // More than two batches would exhaust the old serial 250 ms waits.
+        let silent: Vec<_> = (0..MAX_BOOTSTRAP_CANDIDATES * 2)
+            .map(|_| TcpStream::connect(address).unwrap())
+            .collect();
         for bus in [b"intruder".as_slice(), b"expected".as_slice()] {
             let mut stream = TcpStream::connect(address).unwrap();
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -838,6 +901,7 @@ mod tests {
                 ));
             }
         }
+        drop(silent);
         assert_eq!(worker.join().unwrap(), Ok(()));
     }
 }

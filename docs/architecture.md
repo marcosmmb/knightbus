@@ -227,3 +227,14 @@ and [standalone commands](standalone.md).
 The optional `knightbus-sdk/mdns` feature supplies untrusted address hints only.
 It never changes identity enrollment or device authorization. User configuration
 selects one native role; starting an importer does not automatically attach.
+
+Windows controller mutations share an immutable byte-lock record at the OS-known
+64-bit Program Files root (`KnightBusUsbipAdmission.lock`). Elevated
+administrators and SYSTEM share one lock across accounts; ordinary users cannot
+precreate its namespace. Opening validates the actual file owner and exact
+administrator/SYSTEM ACL, rejects reparse points and hard links, and excludes
+delete sharing. The record remains after shutdown; OS process exit releases the
+lock. Do not remove it while any importer is running. The driver bootstrap uses
+bounded concurrent loopback candidates with separate deadlines and accepts only
+the random import token issued for that attach. Other administrators remain
+inside the machine's trust boundary.
