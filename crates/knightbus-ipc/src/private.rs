@@ -244,6 +244,12 @@ fn file_error(error: std::io::Error) -> Error {
 }
 
 #[cfg(windows)]
+pub use configuration::open as open_configuration;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod configuration;
+
+#[cfg(windows)]
 pub use machine::AdmissionLock;
 #[cfg(windows)]
 #[allow(unsafe_code)]
