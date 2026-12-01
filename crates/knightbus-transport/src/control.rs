@@ -12,6 +12,7 @@ pub const MAX_FRAME: usize = knightbus_ipc::MAX_FRAME + size_of::<u8>();
 const INVENTORY_RESPONSE_ID: u64 = 1;
 const LENGTH_PREFIX_BYTES: usize = size_of::<u32>();
 const SOCKET: mio::Token = mio::Token(0);
+const CONTROL_WAKE: mio::Token = mio::Token(1);
 const POLL_CAPACITY: usize = 2;
 pub(crate) const TICKET_BYTES: usize = 32;
 type Ticket = [u8; TICKET_BYTES];
@@ -128,6 +129,11 @@ pub(crate) struct Framed {
     interest: mio::Interest,
 }
 impl Framed {
+    pub(crate) fn waker(&self) -> Result<std::sync::Arc<mio::Waker>> {
+        mio::Waker::new(self.poll.registry(), CONTROL_WAKE)
+            .map(std::sync::Arc::new)
+            .map_err(|_| Error::Unavailable)
+    }
     pub fn new(mut stream: Stream) -> Result<Self> {
         let poll = mio::Poll::new().map_err(|_| Error::Unavailable)?;
         poll.registry()
@@ -154,7 +160,7 @@ impl Framed {
             .map_err(|_| Error::Unavailable)?;
         Ok(self.stream)
     }
-    fn wait(&mut self, duration: Duration) -> Result<()> {
+    fn wait(&mut self, duration: Duration) -> Result<bool> {
         let interest = if self.stream.pending_write() {
             mio::Interest::READABLE | mio::Interest::WRITABLE
         } else {
@@ -169,7 +175,11 @@ impl Framed {
         }
         self.poll
             .poll(&mut self.events, Some(duration))
-            .map_err(|_| Error::Unavailable)
+            .map_err(|_| Error::Unavailable)?;
+        Ok(self
+            .events
+            .iter()
+            .any(|event| event.token() == CONTROL_WAKE))
     }
     pub fn send(&mut self, payload: &[u8]) -> Result<()> {
         self.send_until(payload, &Operation::until(Instant::now() + TIMEOUT))
@@ -250,12 +260,14 @@ impl Framed {
                         return Ok(None);
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    self.wait(
+                    if self.wait(
                         remaining.min(operation.wait()?).min(
                             self.started
                                 .map_or(TIMEOUT, |t| TIMEOUT.saturating_sub(t.elapsed())),
                         ),
-                    )?;
+                    )? {
+                        return Ok(None);
+                    }
                 }
                 Err(_) => return Err(Error::Unavailable),
             }
@@ -305,6 +317,24 @@ impl Rate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_wake_interrupts_receive_without_losing_partial_frame() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut wire = Framed::new(Stream::insecure_loopback(socket).unwrap()).unwrap();
+        let payload = b"wake fixture";
+        let prefix = (payload.len() as u32).to_be_bytes();
+        peer.write_all(&prefix[..1]).unwrap();
+        let wake = wire.waker().unwrap();
+        wake.wake().unwrap();
+        assert_eq!(wire.receive(TIMEOUT).unwrap(), None);
+        peer.write_all(&prefix[1..]).unwrap();
+        peer.write_all(payload).unwrap();
+        assert_eq!(wire.receive(TIMEOUT).unwrap(), Some(payload.to_vec()));
+    }
+
     #[test]
     fn control_messages_preserve_wire_tags_and_reject_malformed_fields() {
         let mut hello = vec![1];

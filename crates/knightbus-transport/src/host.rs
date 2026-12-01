@@ -30,6 +30,7 @@ const HEARTBEAT: Duration = Duration::from_secs(3);
 const LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
 const MAX_AUDIT: usize = 256;
+const SECURITY_AUDIT_RESERVE: usize = 64;
 const MAX_EVENTS: usize = 64;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_UNGRANTED_LINKS: usize = 1;
@@ -43,12 +44,14 @@ const LISTENER_EVENTS: usize = 4;
 pub(crate) struct Lease {
     last: Mutex<Instant>,
     open: AtomicBool,
+    wake: Mutex<Option<Arc<mio::Waker>>>,
 }
 impl Lease {
     fn new() -> Self {
         Self {
             last: Mutex::new(Instant::now()),
             open: AtomicBool::new(true),
+            wake: Mutex::new(None),
         }
     }
     pub fn check(&self) -> Result<()> {
@@ -67,6 +70,11 @@ impl Lease {
     }
     fn close(&self) {
         self.open.store(false, Ordering::Release);
+        if let Ok(wake) = self.wake.lock()
+            && let Some(wake) = &*wake
+        {
+            let _ = wake.wake();
+        }
     }
 }
 #[derive(Default)]
@@ -117,6 +125,25 @@ impl Drop for UsbAdmission<'_> {
     }
 }
 impl State {
+    fn enforce_link_limits(&mut self, mut granted: impl FnMut(PeerId) -> bool) {
+        let mut retained = BTreeMap::<PeerId, usize>::new();
+        self.links.retain(|_, link| {
+            let count = retained.entry(link.peer).or_default();
+            let limit = if granted(link.peer) {
+                MAX_LINKS_PER_PEER
+            } else {
+                MAX_UNGRANTED_LINKS
+            };
+            if *count >= limit || link.lease.check().is_err() {
+                link.ticket = None;
+                link.lease.close();
+                false
+            } else {
+                *count += 1;
+                true
+            }
+        });
+    }
     fn reserve_usb(&mut self, peer: PeerId) -> Result<()> {
         if !self.peers.contains(peer) {
             return Err(Error::Denied);
@@ -230,6 +257,7 @@ pub struct Host<B, C> {
     audit: Mutex<std::collections::VecDeque<Audit>>,
     anonymous_failures: AtomicU64,
     audit_overflow: AtomicBool,
+    audit_dropped: AtomicU64,
     stop: knightbus_ipc::local::Cancellation,
 }
 impl<B: ExporterBackend, C: Clock> Host<B, C> {
@@ -251,14 +279,29 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             audit: Mutex::new(std::collections::VecDeque::new()),
             anonymous_failures: AtomicU64::new(0),
             audit_overflow: AtomicBool::new(false),
+            audit_dropped: AtomicU64::new(0),
             stop: Default::default(),
         }
     }
     fn record(&self, kind: AuditKind, peer: Option<PeerId>, error: Option<Error>) {
         if let Ok(mut queue) = self.audit.lock() {
-            if queue.len() >= MAX_AUDIT {
+            let telemetry = |kind| {
+                matches!(
+                    kind,
+                    AuditKind::Connected | AuditKind::Disconnected | AuditKind::DataConnected
+                )
+            };
+            let full = queue.len() >= MAX_AUDIT;
+            if full || (telemetry(kind) && queue.len() >= MAX_AUDIT - SECURITY_AUDIT_RESERVE) {
                 self.audit_overflow.store(true, Ordering::Release);
-                return;
+                self.audit_dropped.fetch_add(1, Ordering::Relaxed);
+                if !telemetry(kind)
+                    && let Some(index) = queue.iter().position(|record| telemetry(record.kind))
+                {
+                    queue.remove(index);
+                } else {
+                    return;
+                }
             }
             queue.push_back(Audit { kind, peer, error });
         }
@@ -276,6 +319,10 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
                 })
         })
     }
+    /// Total audit records discarded or displaced since host creation.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped.load(Ordering::Relaxed)
+    }
     /// Failed anonymous admissions, kept separately from security audit records.
     pub fn anonymous_failures(&self) -> u64 {
         self.anonymous_failures.load(Ordering::Relaxed)
@@ -292,14 +339,14 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
     pub fn revoke(&self, peer: PeerId) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Internal)?;
         Arc::make_mut(&mut state.peers).revoke(peer);
-        self.peer_budgets
-            .lock()
-            .map_err(|_| Error::Internal)?
-            .remove(&peer);
         for link in state.links.values().filter(|link| link.peer == peer) {
             link.lease.close();
         }
         drop(state);
+        self.peer_budgets
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .remove(&peer);
         self.engine
             .lock()
             .map_err(|_| Error::Internal)?
@@ -451,6 +498,7 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         ticket: [u8; TICKET_BYTES],
     ) -> Result<()> {
         let mut wire = Framed::new(stream)?;
+        *lease.wake.lock().map_err(|_| Error::Internal)? = Some(wire.waker()?);
         let Reply::Subscription(subscription) =
             self.execute(caller, Command::Subscribe, u64::MAX)?
         else {
@@ -586,6 +634,13 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                             "trust reload failed; retaining current peers: {error:?}"
                         );
                     }
+                    // Engine -> state is the policy lock order; revoke releases
+                    // state before touching peer budgets or the engine.
+                    let engine = self.engine.lock().map_err(|_| Error::Internal)?;
+                    self.state
+                        .lock()
+                        .map_err(|_| Error::Internal)?
+                        .enforce_link_limits(|peer| engine.has_grants(peer));
                     refreshed = Some(Instant::now());
                 }
                 if let Some(management) = management

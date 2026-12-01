@@ -388,3 +388,64 @@ fn host_rejects_ticketless_authenticated_usb_before_allocating_a_worker() {
         assert!(management_admitted);
     });
 }
+
+#[test]
+fn telemetry_flood_preserves_security_audit_capacity_and_counts_loss() {
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(knightbus_core::exporter::Group::default())
+    })
+    .unwrap();
+    let host = Host::new(engine, Identity::generate().unwrap(), Peers::default());
+    for _ in 0..MAX_AUDIT {
+        host.record(AuditKind::Connected, None, None);
+    }
+    host.record(AuditKind::Permission, None, None);
+    host.record(AuditKind::Revoked, None, None);
+    let mut kinds = vec![];
+    while let Some(record) = host.audit() {
+        kinds.push(record.kind);
+    }
+    assert!(kinds.contains(&AuditKind::Permission));
+    assert!(kinds.contains(&AuditKind::Revoked));
+    assert_eq!(kinds.last(), Some(&AuditKind::Overflow));
+    assert_eq!(host.audit_dropped(), SECURITY_AUDIT_RESERVE as u64);
+}
+
+#[test]
+fn grant_loss_closes_excess_links_and_invalidates_their_tickets() {
+    let identity = Identity::generate().unwrap();
+    let mut peers = Peers::default();
+    peers
+        .pair(identity.certificate().to_vec(), identity.peer())
+        .unwrap();
+    let mut state = State {
+        peers: Arc::new(peers),
+        waiting_usb: BTreeMap::new(),
+        links: BTreeMap::new(),
+        next: 0,
+    };
+    let mut leases = vec![];
+    for _ in 0..MAX_LINKS_PER_PEER {
+        let lease = Arc::new(Lease::new());
+        state
+            .open_link(identity.peer(), [42; TICKET_BYTES], lease.clone())
+            .unwrap();
+        leases.push(lease);
+    }
+    state.enforce_link_limits(|_| true);
+    assert!(leases.iter().all(|lease| lease.check().is_ok()));
+    state.enforce_link_limits(|_| false);
+    assert_eq!(state.links.len(), MAX_UNGRANTED_LINKS);
+    assert!(
+        leases[..MAX_UNGRANTED_LINKS]
+            .iter()
+            .all(|lease| lease.check().is_ok())
+    );
+    assert!(
+        leases[MAX_UNGRANTED_LINKS..]
+            .iter()
+            .all(|lease| lease.check() == Err(Error::Unavailable))
+    );
+    state.enforce_link_limits(|_| true);
+    assert_eq!(state.links.len(), MAX_UNGRANTED_LINKS);
+}
