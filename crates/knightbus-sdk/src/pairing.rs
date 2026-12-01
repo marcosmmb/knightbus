@@ -197,9 +197,7 @@ impl Job {
     }
 }
 fn failed(error: Error) -> PairingProgress {
-    PairingProgress::Failed {
-        error: format!("{error:?}"),
-    }
+    PairingProgress::Failed { error }
 }
 fn completed(result: Result<NearbyComputer>) -> PairingProgress {
     match result {

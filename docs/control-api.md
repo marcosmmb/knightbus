@@ -303,7 +303,9 @@ transport correlation is internal.
 Successful reply objects contain one of these fields:
 
 - `done`: true for an accepted mutation.
-- `host`: the existing `{kind,value}` typed host reply.
+- `host`: the existing `{kind,value}` typed host reply. Failed pairing progress
+  retains its v1 `error` string and adds `error_code`, the stable numeric error.
+  The binary host reply retains its original shape.
 - `devices`: records with `key:{id,generation}`, `name`, `busy`, `shared`,
   `vendor`, `product`, `speed`, and `class`.
 - `peers`: lowercase full hexadecimal fingerprints.
@@ -312,12 +314,20 @@ Successful reply objects contain one of these fields:
   success), and `devices` keys.
 - `subscription`: a decimal string; `event`: null or `{sequence,kind,session}`
   where kind is `inventory`, `session`, or `resync`.
-- `key`, `text`, `storage`, `speed` for descriptor inspection. Readable descriptors
-  do not establish native capture permission.
+- `key`, `text`, `storage`, `speed`, `device`, `configurations` for descriptor
+  inspection. `text` is display text and is not a stable machine-readable format.
+  `device` contains `vendor`, `product`, `revision`, `class`, `subclass`, `protocol`,
+  and the active `configuration`. Each configuration has `value` and `interfaces`;
+  each interface has `number`, `alternate`, `class`, `subclass`, `protocol`, and
+  `endpoints`. Endpoints expose `address`, `kind` (`control`, `bulk`, `interrupt`,
+  `isochronous`), `max_packet_size`, `service_bytes`, `interval`, `allowed_flags`.
+  Readable descriptors do not establish native capture permission.
 - `version`, `epoch`, `now` for Info; `buildVersion` for Version.
 
 JSON presentation is implemented in the reusable `knightbus_sdk::json` module.
-Unknown fields and trailing JSON are rejected. The management frame remains
+Unknown request fields (including nested identities) and trailing JSON are rejected.
+JSON response consumers must ignore additional fields; existing fields retain
+their types and semantics within a facade version. The management frame remains
 bounded independently by the existing binary transport limit. A response that
 cannot fit returns Exhausted. Raw transport credentials and USB payloads never
 appear in this facade.

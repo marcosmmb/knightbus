@@ -204,8 +204,8 @@ pub enum PairingProgress {
     },
     /// An exchange failed; it may have been interrupted after one side enrolled.
     Failed {
-        /// Stable error, never raw protocol data or PINs.
-        error: String,
+        /// Stable error serialized with the original v1 string spelling.
+        error: crate::Error,
     },
 }
 /// Physical metadata. Descriptor inspection and capture can fail independently.

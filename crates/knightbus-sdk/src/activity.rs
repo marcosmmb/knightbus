@@ -20,6 +20,7 @@ const TTL_MS: u64 = MAX_GRANT_LEASE_MS;
 
 /// Public peer identity. Receiving this value alone does not authenticate a peer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Identity {
     /// Canonical lowercase hex DER certificate.
     pub certificate: String,
@@ -868,6 +869,18 @@ mod tests {
     fn identity_checks_canonical_encoding_der_fingerprint_and_bounds() {
         let good = identity();
         good.validate().unwrap();
+        let mut extra = serde_json::to_value(&good).unwrap();
+        extra["unexpected"] = json!(true);
+        assert_eq!(
+            validate_identity(&serde_json::to_vec(&extra).unwrap()),
+            Err(Error::Invalid)
+        );
+        let mut nested = json!({"operation":"begin_import","peer":good,"usb":"127.0.0.1:3337","control":"127.0.0.1:3338"});
+        nested["peer"] = extra;
+        assert!(matches!(
+            request(&serde_json::to_vec(&nested).unwrap()),
+            Err(Error::Invalid)
+        ));
         for field in ["certificate", "fingerprint"] {
             for value in [
                 "".to_string(),

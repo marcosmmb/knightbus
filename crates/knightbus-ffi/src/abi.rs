@@ -625,6 +625,11 @@ mod tests {
         unsafe {
             assert_eq!(kb_activity_version(), knightbus_sdk::activity::VERSION);
             assert_eq!(kb_identity_validate(identity.as_ptr(), identity.len()), 0);
+            let extra = format!("{},\"extra\":true}}", &identity[..identity.len() - 1]);
+            assert_eq!(
+                kb_identity_validate(extra.as_ptr(), extra.len()),
+                Error::Invalid as u16
+            );
             assert_eq!(
                 kb_identity_validate(std::ptr::null(), 0),
                 Error::Invalid as u16
