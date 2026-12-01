@@ -398,7 +398,10 @@ bounded identity validation without contacting a service or enrolling a peer.
 Call `{"operation":"poll"}` every two or three seconds while the application
 activity remains alive. The SDK renews ownership before slow operation batches,
 waits for initial exporter availability, attaches eligible authorized devices up
-to the importer capacity, and returns their current sessions. It never retries an
+to the importer capacity, and returns their current sessions. Inventory is refreshed
+at most once every three seconds while capacity remains; full activities only
+observe sessions and renew ownership. Unchanged authenticated inventory preserves
+selection keys and does not emit another inventory event. It never retries an
 ambiguous attach or reattaches the same device ID after a generation change within
 one activity. Failed renewal stops the activity. Individual failed or quarantined
 sessions remain visible without stopping healthy sessions; quarantined ownership

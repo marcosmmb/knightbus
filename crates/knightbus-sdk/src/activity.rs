@@ -14,6 +14,8 @@ pub const MAX_TIMEOUT_MS: u64 = 3_000;
 /// Renew early enough to allow bounded operations during multi-device setup.
 pub const RENEW_INTERVAL_MS: u64 = 3_000;
 const HEX_WIDTH: usize = 2;
+/// Minimum interval between importer inventory refreshes; renewal is independent.
+pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
 const TTL_MS: u64 = MAX_GRANT_LEASE_MS;
 
 /// Public peer identity. Receiving this value alone does not authenticate a peer.
@@ -143,6 +145,7 @@ struct State {
     attempted: Vec<DeviceId>,
     sessions: Vec<Session>,
     observation_errors: Vec<Value>,
+    discovered: Option<Instant>,
 }
 impl State {
     fn renew(&mut self, ctx: &mut Context<'_>) -> Result<()> {
@@ -236,6 +239,14 @@ impl State {
                     _ => return Err(Error::Invalid),
                 }
             }
+            if self.attempted.len() >= MAX_IMPORT_ATTACHMENTS
+                || self.discovered.is_some_and(|last| {
+                    (ctx.now)().saturating_duration_since(last) < DISCOVERY_INTERVAL
+                })
+            {
+                return self.snapshot();
+            }
+            self.discovered = Some((ctx.now)());
             let inventory = match self.request(ctx, Command::List) {
                 Ok(Reply::Devices(devices)) => devices,
                 Err(error @ (Error::Unavailable | Error::Denied | Error::NotFound)) => {
@@ -448,6 +459,7 @@ impl Activity {
             attempted: vec![],
             sessions: vec![],
             observation_errors: vec![],
+            discovered: None,
         });
         let state = self.state.as_mut().ok_or(Error::Internal)?;
         if let Some(selections) = selections {
@@ -982,9 +994,11 @@ mod tests {
         fake.fail = Some("list");
         fake.run(&mut activity, Request::Poll {}).unwrap();
         fake.fail = None;
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
         fake.devices = vec![device(1)];
         fake.run(&mut activity, Request::Poll {}).unwrap();
         fake.fail = Some("list");
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
         let snapshot = fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(
             snapshot["observation_errors"][0]["error"],
@@ -1057,6 +1071,8 @@ mod tests {
             )
             .unwrap();
         assert!(activity.state.as_ref().unwrap().attempted.is_empty());
+        fake.clock
+            .set(activity.state.as_ref().unwrap().discovered.unwrap() + DISCOVERY_INTERVAL);
         fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(activity.state.as_ref().unwrap().sessions.len(), 1);
         fake.fail = Some("status");
@@ -1064,6 +1080,26 @@ mod tests {
         assert_eq!(snapshot["observation_errors"][0]["operation"], "status");
         assert_eq!(activity.state.as_ref().unwrap().sessions.len(), 1);
         assert_eq!(fake.count("release_import"), 0);
+    }
+
+    #[test]
+    fn discovery_is_throttled_and_stops_at_capacity_without_stopping_renewal() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, import()).unwrap();
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        fake.devices = (1..=MAX_IMPORT_ATTACHMENTS as u64).map(device).collect();
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(fake.count("list"), 1);
+        assert_eq!(fake.count("attach"), 0);
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(fake.count("attach"), MAX_IMPORT_ATTACHMENTS);
+        let renewals = fake.count("renew_import");
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(fake.count("list"), 2);
+        assert!(fake.count("renew_import") > renewals);
     }
 
     #[test]

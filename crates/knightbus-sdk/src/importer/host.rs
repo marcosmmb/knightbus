@@ -24,6 +24,7 @@ struct State {
     cleanup_failed: bool,
     generation: u64,
     inventory: BTreeMap<DeviceKey, usbip::ListedDevice>,
+    discovery: Option<(Vec<usbip::ListedDevice>, Vec<DeviceInfo>)>,
     sessions: BTreeMap<SessionId, Session>,
     descriptions: BTreeMap<DeviceKey, Device>,
     next: u64,
@@ -32,6 +33,46 @@ struct State {
     jobs: VecDeque<(SessionId, DeviceKey, u64)>,
 }
 impl State {
+    fn discover(
+        &mut self,
+        devices: Vec<usbip::ListedDevice>,
+        metadata: Vec<DeviceInfo>,
+    ) -> Result<bool> {
+        // The authenticated management inventory includes exporter generations.
+        // Preserve selectors only while both snapshots are unchanged.
+        if self
+            .discovery
+            .as_ref()
+            .is_some_and(|old| old.0 == devices && old.1 == metadata)
+        {
+            return Ok(false);
+        }
+        let generation = self.generation.checked_add(1).ok_or(Error::Exhausted)?;
+        let mut inventory = BTreeMap::new();
+        for device in &devices {
+            let bus =
+                std::str::from_utf8(device.device.bus_id.as_bytes()).map_err(|_| Error::Invalid)?;
+            let id = u64::from_str_radix(bus.strip_prefix("kb-").ok_or(Error::Unsupported)?, 16)
+                .map_err(|_| Error::Invalid)?;
+            if inventory
+                .insert(
+                    DeviceKey {
+                        id: DeviceId(id),
+                        generation,
+                    },
+                    device.clone(),
+                )
+                .is_some()
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        self.inventory = inventory;
+        self.generation = generation;
+        self.discovery = Some((devices, metadata));
+        Ok(true)
+    }
+
     fn remove_session(&mut self, id: SessionId) {
         self.sessions.remove(&id);
         // A descriptor may still belong to another retained or active session.
@@ -334,27 +375,10 @@ impl Managed for Host {
                 if s.stopped {
                     return Err(Error::State);
                 }
-                // Every refresh invalidates earlier selection tokens. USB/IP has no
-                // exporter generation field; these are local discovery generations.
-                s.generation = s.generation.checked_add(1).ok_or(Error::Exhausted)?;
-                let generation = s.generation;
-                s.inventory.clear();
-                let (discovered, metadata) = discovered.unwrap();
-                for d in discovered {
-                    let bus = std::str::from_utf8(d.device.bus_id.as_bytes())
-                        .map_err(|_| Error::Invalid)?;
-                    let id =
-                        u64::from_str_radix(bus.strip_prefix("kb-").ok_or(Error::Unsupported)?, 16)
-                            .map_err(|_| Error::Invalid)?;
-                    s.inventory.insert(
-                        DeviceKey {
-                            id: DeviceId(id),
-                            generation,
-                        },
-                        d,
-                    );
+                let (discovered, metadata) = discovered.ok_or(Error::Internal)?;
+                if s.discover(discovered, metadata.clone())? {
+                    Self::emit(&mut s, EventKind::Inventory, None);
                 }
-                Self::emit(&mut s, EventKind::Inventory, None);
                 Ok(Reply::Devices(
                     s.inventory
                         .iter()
@@ -517,6 +541,7 @@ pub(crate) fn start(config: &Configuration) -> Result<Runtime> {
             cleanup_failed: false,
             generation: 0,
             inventory: BTreeMap::new(),
+            discovery: None,
             sessions: BTreeMap::new(),
             descriptions: BTreeMap::new(),
             next: 0,

@@ -29,6 +29,7 @@ fn test_host() -> Host {
             cleanup_failed: false,
             generation: 0,
             inventory: BTreeMap::new(),
+            discovery: None,
             descriptions: BTreeMap::new(),
             next: 1,
             subscription: 1,
@@ -323,4 +324,27 @@ fn failed_trust_refresh_preserves_the_cached_identity_and_peers() {
         epoch: 1,
         serial: 1
     }));
+}
+
+#[test]
+fn unchanged_authenticated_inventory_preserves_keys_and_invalid_refresh_is_atomic() {
+    let host = test_host();
+    admit(&host, 1);
+    let mut state = host.state.lock().unwrap();
+    let entry = state.inventory.values().next().unwrap().clone();
+    assert!(state.discover(vec![entry.clone()], vec![]).unwrap());
+    let before = state.inventory.clone();
+    assert!(!state.discover(vec![entry.clone()], vec![]).unwrap());
+    assert_eq!(state.inventory, before);
+    let mut invalid = entry.clone();
+    invalid.device.bus_id = usbip::WireString::new(b"invalid").unwrap();
+    assert_eq!(
+        state.discover(vec![invalid], vec![]),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(state.inventory, before);
+    let mut replacement = entry;
+    replacement.device.product_id += 1;
+    assert!(state.discover(vec![replacement], vec![]).unwrap());
+    assert_ne!(state.inventory.keys().next(), before.keys().next());
 }
