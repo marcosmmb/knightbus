@@ -31,7 +31,11 @@ impl Drop for Fixture {
 #[test]
 fn setup_is_local_only_pairing_is_explicit_and_deadlines_precede_mutation() {
     let root = Fixture::new();
-    let service = Service::open(&root.0.join("identity")).unwrap();
+    let service = Service::open_with_protection(
+        &root.0.join("identity"),
+        knightbus_sdk::service::IdentityProtection::OwnerOnly,
+    )
+    .unwrap();
     let status = Command::Host(Setup::Status);
     assert_eq!(
         service.execute(REMOTE, status.clone(), u64::MAX),
@@ -92,7 +96,13 @@ fn identity_and_pairing_survive_ui_and_service_restart_without_auto_attach() {
     let mut fingerprint = None;
     for _ in 0..2 {
         let listener = ipc::local::Listener::bind(&endpoint).unwrap();
-        let host = Arc::new(Service::open(&identity).unwrap());
+        let host = Arc::new(
+            Service::open_with_protection(
+                &identity,
+                knightbus_sdk::service::IdentityProtection::OwnerOnly,
+            )
+            .unwrap(),
+        );
         let runner = host.clone();
         let worker = std::thread::spawn(move || runner.serve(&listener));
         for _ in 0..2 {
@@ -246,7 +256,11 @@ fn physical_names_fit_the_host_frame_at_inventory_capacity() {
 #[test]
 fn discovery_administration_never_pairs_or_selects_a_backend() {
     let root = Fixture::new();
-    let service = Service::open(&root.0.join("identity")).unwrap();
+    let service = Service::open_with_protection(
+        &root.0.join("identity"),
+        knightbus_sdk::service::IdentityProtection::OwnerOnly,
+    )
+    .unwrap();
     let disable = Command::Host(Setup::Advertise {
         enabled: false,
         name: String::new(),
@@ -310,7 +324,11 @@ fn nearby_computers_fit_the_control_frame_at_capacity() {
 #[test]
 fn pin_pairing_is_local_only_cancelable_and_never_selects_a_usb_role() {
     let root = Fixture::new();
-    let service = Service::open(&root.0.join("identity")).unwrap();
+    let service = Service::open_with_protection(
+        &root.0.join("identity"),
+        knightbus_sdk::service::IdentityProtection::OwnerOnly,
+    )
+    .unwrap();
     let request = Setup::PairingStart {
         name: "Host".into(),
         usb: "127.0.0.1:3337".into(),

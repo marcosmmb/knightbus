@@ -92,7 +92,8 @@ impl Fixture {
             std::process::id(),
             security::epoch().unwrap()
         ));
-        let service = Arc::new(Service::open(&root).unwrap());
+        let service =
+            Arc::new(Service::open_with_protection(&root, IdentityProtection::OwnerOnly).unwrap());
         let identity = security::Identity::generate().unwrap();
         let peer = identity.peer();
         Store::open(&root)

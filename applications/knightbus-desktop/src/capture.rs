@@ -297,7 +297,13 @@ mod tests {
         Directory::open(&root).unwrap();
         let endpoint = super::super::companion::endpoint(&root);
         let listener = Listener::bind(&endpoint).unwrap();
-        let service = Arc::new(Service::open(&root.join("identity")).unwrap());
+        let service = Arc::new(
+            Service::open_with_protection(
+                &root.join("identity"),
+                knightbus_sdk::service::IdentityProtection::OwnerOnly,
+            )
+            .unwrap(),
+        );
         let running = service.clone();
         let worker = std::thread::spawn(move || running.serve(&listener));
         let mut client = knightbus_sdk::connect_local(&endpoint).unwrap();

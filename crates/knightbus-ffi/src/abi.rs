@@ -592,7 +592,11 @@ mod tests {
         };
         let root = std::env::temp_dir().join(format!("kb-activity-{}", security::epoch().unwrap()));
         let _directory = ipc::private::Directory::open(&root).unwrap();
-        let service = knightbus_sdk::service::Service::open(&root.join("state")).unwrap();
+        let service = knightbus_sdk::service::Service::open_with_protection(
+            &root.join("state"),
+            knightbus_sdk::service::IdentityProtection::OwnerOnly,
+        )
+        .unwrap();
         let Reply::Host(host::Reply::Status(mut status)) = service
             .execute(
                 Caller {

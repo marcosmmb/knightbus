@@ -179,12 +179,32 @@ new authentication and acquisition; it never resumes stale native handles.
 
 ## Pairing and sharing
 
-Each runner accepts `identity STATE_DIR` to create protected credentials and
-`fingerprint STATE_DIR` to display its public identity. Exchange the generated
+Each runner accepts `identity STATE_DIR` to create account-bound credentials on
+macOS (Keychain) and Windows (DPAPI), and owner-only filesystem credentials on
+Linux, which has no keystore provider. `identity STATE_DIR --owner-only` explicitly
+selects filesystem protection for headless or service contexts. Use
+`fingerprint STATE_DIR` to display the public identity. Exchange the generated
 `certificate.der` files through a trusted channel, confirm the full fingerprints,
 and enroll each side with `pair STATE_DIR CERTIFICATE.der FINGERPRINT`.
 Pairing alone grants no device access. Keep the state directory private; never
 copy `identity.bin` to another computer.
+
+Account-bound creation verifies the sealed key before publishing it and writes no
+plaintext identity file. User-mode companion startup migrates existing plaintext
+identities, publishing and verifying the envelope before removing the plaintext.
+A published envelope is authoritative: decryption failure never falls back to a
+leftover plaintext file. Repeating startup finishes interrupted plaintext removal.
+A failed initialization does not silently replace a partial identity.
+
+`knightbusd --desktop STATE ENDPOINT` uses account-bound storage on macOS user
+sessions and Windows, with an explicit `--identity-protection account|owner-only`
+override for headless deployments. The macOS root helper uses root-owned filesystem
+storage, not the installing user's login Keychain. Installation resolves the user
+identity before elevation and verifies the private transfer snapshot under root.
+Windows DPAPI binds to the scheduled task's account; changing that account requires
+an explicit identity migration, not copying the envelope. Root/headless filesystem
+protection and Linux's owner-only storage do not provide equivalent encryption at
+rest. Neither mode protects against code already executing as its owning account.
 
 The macOS exporter accepts:
 

@@ -237,6 +237,26 @@ impl Peers {
     }
 }
 
+/// Explicit at-rest policy. Account-bound envelopes must be opened by the same
+/// OS account; do not copy them across elevation or service-account boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityProtection {
+    /// Owner-only filesystem storage for headless/root contexts or unsupported OSes.
+    OwnerOnly,
+    /// User Keychain on macOS, current-account DPAPI on Windows; no fallback.
+    AccountBound,
+}
+impl IdentityProtection {
+    /// Default for a user account; privileged hosts must select their own policy.
+    pub const fn user_default() -> Self {
+        if cfg!(any(target_os = "macos", windows)) {
+            Self::AccountBound
+        } else {
+            Self::OwnerOnly
+        }
+    }
+}
+
 /// Protected persistent identity and explicitly enrolled public certificates.
 /// Incomplete writes fail closed; opening state never silently generates a new identity.
 pub struct Store {
@@ -244,17 +264,75 @@ pub struct Store {
 }
 impl Store {
     const IDENTITY: &'static str = "identity.bin";
-    /// Initialize once. Refuses to replace an existing private key.
+    /// Initialize owner-only storage for an explicitly headless/embedded context.
+    /// Applications should select their policy with `initialize_with_protection`.
     pub fn initialize(path: &std::path::Path) -> Result<PeerId> {
+        Self::initialize_with_protection(path, IdentityProtection::OwnerOnly)
+    }
+    /// Initialize once without replacing any existing identity. Account-bound
+    /// creation verifies its envelope before publishing and never writes plaintext.
+    pub fn initialize_with_protection(
+        path: &std::path::Path,
+        protection: IdentityProtection,
+    ) -> Result<PeerId> {
+        Self::initialize_using(
+            path,
+            protection,
+            keystore::seal,
+            keystore::open,
+            keystore::discard,
+        )
+    }
+    fn initialize_using(
+        path: &std::path::Path,
+        protection: IdentityProtection,
+        seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+        open: impl FnOnce(&[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+        discard: impl FnOnce(&[u8]),
+    ) -> Result<PeerId> {
+        const INITIALIZING: &str = ".identity-initializing";
         let directory = knightbus_ipc::private::Directory::open(path)?;
-        let identity = Identity::generate()?;
-        let mut bytes = zeroize::Zeroizing::new(Vec::new());
-        bytes.extend_from_slice(&(identity.certificate().len() as u32).to_be_bytes());
-        bytes.extend_from_slice(identity.certificate());
-        bytes.extend_from_slice(identity.private_key());
-        directory.create(Self::IDENTITY, &bytes)?;
-        directory.create("certificate.der", identity.certificate())?;
-        Ok(identity.peer())
+        if !directory.names(0)?.is_empty() {
+            return Err(Error::State);
+        }
+        // Exclusive publication serializes competing initializers before key creation.
+        directory.create(INITIALIZING, &[])?;
+        let result = (|| {
+            let identity = Identity::generate()?;
+            let mut bytes = zeroize::Zeroizing::new(Vec::new());
+            bytes.extend_from_slice(&(identity.certificate().len() as u32).to_be_bytes());
+            bytes.extend_from_slice(identity.certificate());
+            bytes.extend_from_slice(identity.private_key());
+            match protection {
+                IdentityProtection::OwnerOnly => directory.create(Self::IDENTITY, &bytes)?,
+                IdentityProtection::AccountBound => {
+                    let sealed = seal(&bytes)?;
+                    let published = (|| {
+                        if sealed.len() > MAX_PROTECTED_IDENTITY_BYTES {
+                            return Err(Error::Exhausted);
+                        }
+                        let restored = Self::decode_identity(&open(&sealed)?)?;
+                        if restored.peer() != identity.peer() {
+                            return Err(Error::Denied);
+                        }
+                        directory.create(PROTECTED_IDENTITY, &sealed)
+                    })();
+                    if published.is_err()
+                        && directory
+                            .read(PROTECTED_IDENTITY, MAX_PROTECTED_IDENTITY_BYTES)
+                            .as_deref()
+                            != Ok(sealed.as_slice())
+                    {
+                        discard(&sealed);
+                    }
+                    published?;
+                }
+            }
+            directory.create("certificate.der", identity.certificate())?;
+            Ok(identity.peer())
+        })();
+        let cleanup = directory.remove(INITIALIZING);
+        result.and_then(|peer| cleanup.map(|()| peer))
     }
     /// Open existing protected state and verify its key before use.
     pub fn open(path: &std::path::Path) -> Result<Self> {
@@ -513,7 +591,11 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
     use std::{io::Read, path::Path};
     match args {
         [cmd, path] if cmd == "identity" => {
-            let peer = Store::initialize(Path::new(path))?;
+            let peer = Store::initialize_with_protection(Path::new(path), IdentityProtection::user_default())?;
+            println!("{}", display_fingerprint(peer));
+        }
+        [cmd, path, flag] if cmd == "identity" && flag == "--owner-only" => {
+            let peer = Store::initialize_with_protection(Path::new(path), IdentityProtection::OwnerOnly)?;
             println!("{}", display_fingerprint(peer));
         }
         [cmd, path] if cmd == "fingerprint" => {
@@ -533,7 +615,7 @@ fn identity_command(args: &[String]) -> std::result::Result<(), Box<dyn std::err
         [cmd, path, peer] if cmd == "unpair" => {
             Store::open(Path::new(path))?.revoke(parse_fingerprint(peer)?)?;
         }
-        _ => return Err("usage: identity STATE_DIR | fingerprint STATE_DIR | protect-identity STATE_DIR | pair STATE_DIR CERTIFICATE.der CONFIRMED_FINGERPRINT | unpair STATE_DIR FINGERPRINT".into()),
+        _ => return Err("usage: identity STATE_DIR [--owner-only] | fingerprint STATE_DIR | protect-identity STATE_DIR | pair STATE_DIR CERTIFICATE.der CONFIRMED_FINGERPRINT | unpair STATE_DIR FINGERPRINT".into()),
     }
     Ok(())
 }
@@ -592,6 +674,135 @@ mod storage_tests {
         store.revoke(winner).unwrap();
         assert_eq!(store.peers().unwrap().identities().count(), MAX_PEERS - 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn identity_test_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "kb-{label}-{}-{}",
+            std::process::id(),
+            epoch().unwrap()
+        ))
+    }
+    #[test]
+    fn account_creation_verifies_before_publication_and_never_writes_plaintext() {
+        use std::cell::RefCell;
+        let path = identity_test_path("sealed-init");
+        let plain = RefCell::new(zeroize::Zeroizing::new(Vec::new()));
+        let reference = b"sealed-test-reference";
+        let peer = Store::initialize_using(
+            &path,
+            IdentityProtection::AccountBound,
+            |bytes| {
+                assert!(!path.join(Store::IDENTITY).exists());
+                *plain.borrow_mut() = zeroize::Zeroizing::new(bytes.to_vec());
+                Ok(reference.to_vec())
+            },
+            |sealed| {
+                assert_eq!(sealed, reference);
+                assert!(!path.join(PROTECTED_IDENTITY).exists());
+                Ok(plain.borrow().clone())
+            },
+            |_| panic!("published reference must be retained"),
+        )
+        .unwrap();
+        assert!(!path.join(Store::IDENTITY).exists());
+        let store = Store {
+            directory: knightbus_ipc::private::Directory::open(&path).unwrap(),
+        };
+        assert_eq!(
+            store
+                .identity_with(|_| Ok(plain.borrow().clone()))
+                .unwrap()
+                .peer(),
+            peer
+        );
+        assert!(
+            Store::initialize(&path).is_err(),
+            "owner-only initialization must not replace an envelope"
+        );
+        assert!(!path.join(Store::IDENTITY).exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn provider_failures_leave_no_published_identity_or_plaintext() {
+        let path = identity_test_path("failed-seal");
+        assert_eq!(
+            Store::initialize_using(
+                &path,
+                IdentityProtection::AccountBound,
+                |_| Err(Error::Denied),
+                |_| panic!(),
+                |_| panic!()
+            ),
+            Err(Error::Denied)
+        );
+        let discarded = std::cell::Cell::new(false);
+        assert_eq!(
+            Store::initialize_using(
+                &path,
+                IdentityProtection::AccountBound,
+                |_| Ok(b"reference".to_vec()),
+                |_| Err(Error::Denied),
+                |_| discarded.set(true)
+            ),
+            Err(Error::Denied)
+        );
+        assert!(discarded.get());
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn interrupted_migration_never_falls_back_and_retry_removes_plaintext() {
+        let path = identity_test_path("migration-retry");
+        let peer = Store::initialize(&path).unwrap();
+        let store = Store::open(&path).unwrap();
+        let plain = zeroize::Zeroizing::new(
+            store
+                .directory
+                .read(Store::IDENTITY, MAX_IDENTITY_BYTES)
+                .unwrap(),
+        );
+        // Model interruption after verified envelope publication but before plaintext removal.
+        store
+            .directory
+            .create(PROTECTED_IDENTITY, b"reference")
+            .unwrap();
+        assert!(matches!(
+            store.identity_with(|_| Err(Error::Denied)),
+            Err(Error::Denied)
+        ));
+        assert_eq!(
+            store.protect_with(
+                |_| panic!("must not reseal"),
+                |_| Err(Error::Denied),
+                |_| panic!()
+            ),
+            Err(Error::Denied)
+        );
+        assert!(path.join(Store::IDENTITY).exists());
+        store
+            .protect_with(
+                |_| panic!("must not reseal"),
+                |_| Ok(plain.clone()),
+                |_| panic!(),
+            )
+            .unwrap();
+        assert!(!path.join(Store::IDENTITY).exists());
+        assert_eq!(
+            store.identity_with(|_| Ok(plain.clone())).unwrap().peer(),
+            peer
+        );
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn account_creation_reopens_under_the_real_dpapi_account() {
+        let path = identity_test_path("dpapi-init");
+        let peer =
+            Store::initialize_with_protection(&path, IdentityProtection::AccountBound).unwrap();
+        assert!(!path.join(Store::IDENTITY).exists());
+        assert_eq!(Store::open(&path).unwrap().identity().unwrap().peer(), peer);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

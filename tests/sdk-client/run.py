@@ -74,7 +74,7 @@ def main():
         if suffix:
             environment["PATH"] = str(binaries) + os.pathsep + environment.get("PATH", "")
         with (directory / "daemon.log").open("w+") as log:
-            daemon = subprocess.Popen([str(binaries / ("knightbusd" + suffix)), "--desktop", str(directory / "state"), endpoint], stdout=log, stderr=log)
+            daemon = subprocess.Popen([str(binaries / ("knightbusd" + suffix)), "--desktop", str(directory / "state"), endpoint, "--identity-protection", "owner-only"], stdout=log, stderr=log)
             cli = [str(binaries / ("knightbus" + suffix)), "manage", endpoint]
             try:
                 for _ in range(START_ATTEMPTS):

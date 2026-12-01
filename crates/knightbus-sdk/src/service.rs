@@ -99,13 +99,35 @@ pub struct Service {
     presence: Mutex<Option<Presence>>,
     pairing: Mutex<Option<crate::pairing::Job>>,
 }
+pub use knightbus_transport::security::IdentityProtection;
+
 impl Service {
     /// Open an existing identity, or initialize a new absent directory once.
     pub fn open(state: &Path) -> Result<Self> {
-        if !state.exists() {
-            Store::initialize(state)?;
+        #[cfg(target_os = "macos")]
+        let policy = if rustix::process::geteuid().is_root() {
+            IdentityProtection::OwnerOnly
+        } else {
+            IdentityProtection::user_default()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let policy = IdentityProtection::user_default();
+        Self::open_with_protection(state, policy)
+    }
+    /// Select an explicit storage policy for an embedded/headless context.
+    /// Account-bound startup also finishes migration of an existing plaintext key.
+    pub fn open_with_protection(state: &Path, policy: IdentityProtection) -> Result<Self> {
+        let empty = !state.exists()
+            || knightbus_ipc::private::Directory::open(state)?
+                .names(0)
+                .is_ok();
+        if empty {
+            Store::initialize_with_protection(state, policy)?;
         }
-        Store::open(state)?;
+        let store = Store::open(state)?;
+        if policy == IdentityProtection::AccountBound {
+            store.protect_identity()?;
+        }
         Ok(Self {
             state: state.into(),
             app_context: false,

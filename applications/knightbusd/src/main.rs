@@ -28,7 +28,7 @@ fn run() -> Result<(), Error> {
     }
     if args.is_empty() || matches!(args.as_slice(), [help] if help == "--help") {
         println!(
-            "usage: knightbusd CONFIG ENDPOINT | --desktop STATE ENDPOINT\nmacOS root service: --desktop-user STATE ENDPOINT UID | --desktop-app-user STATE ENDPOINT UID\nCreate a private endpoint parent first. Stop with knightbus manage ENDPOINT shutdown."
+            "usage: knightbusd CONFIG ENDPOINT | --desktop STATE ENDPOINT [--identity-protection account|owner-only]\nmacOS root service: --desktop-user STATE ENDPOINT UID | --desktop-app-user STATE ENDPOINT UID\nCreate a private endpoint parent first. Stop with knightbus manage ENDPOINT shutdown."
         );
         return Ok(());
     }
@@ -59,11 +59,27 @@ fn run() -> Result<(), Error> {
         ctrlc::set_handler(move || signal.shutdown()).map_err(|_| Error::Unavailable)?;
         return service.serve(&listener);
     }
-    if let [mode, state, endpoint] = args.as_slice()
+    if let [mode, fields @ ..] = args.as_slice()
         && mode == "--desktop"
     {
+        use knightbus_sdk::service::{IdentityProtection, Service};
+        let (state, endpoint, policy) = match fields {
+            [state, endpoint] => (state, endpoint, None),
+            [state, endpoint, flag, policy] if flag == "--identity-protection" => {
+                let policy = match policy.as_str() {
+                    "account" => IdentityProtection::AccountBound,
+                    "owner-only" => IdentityProtection::OwnerOnly,
+                    _ => return Err(Error::Invalid),
+                };
+                (state, endpoint, Some(policy))
+            }
+            _ => return Err(Error::Invalid),
+        };
         let listener = Listener::bind(Path::new(endpoint))?;
-        let service = std::sync::Arc::new(knightbus_sdk::service::Service::open(Path::new(state))?);
+        let service = std::sync::Arc::new(match policy {
+            Some(policy) => Service::open_with_protection(Path::new(state), policy)?,
+            None => Service::open(Path::new(state))?,
+        });
         let signal = service.clone();
         ctrlc::set_handler(move || signal.shutdown()).map_err(|_| Error::Unavailable)?;
         return service.serve(&listener);
