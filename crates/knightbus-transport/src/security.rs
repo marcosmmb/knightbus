@@ -940,14 +940,20 @@ mod tests {
 
     #[test]
     fn tls_large_transfers_preserve_bytes_and_bound_backpressure() {
+        // This checks bulk correctness under backpressure, not throughput. Debug
+        // crypto on emulated lab CPUs can make steady progress for more than
+        // the short control/handshake fixture timeout.
+        const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+        const TRANSFER_BYTES: usize = 1024 * 1024;
+        const TRANSFERS: u32 = 8;
         let (a, b, peers) = paired();
         let peer = a.peer();
         let trust = peers.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let limits = usbip::Limits {
-            frame_bytes: 1024 * 1024 + 48,
-            transfer_bytes: 1024 * 1024,
+            frame_bytes: TRANSFER_BYTES + usbip::TRANSFER_HEADER_LEN,
+            transfer_bytes: TRANSFER_BYTES,
             devices: 1,
             iso_packets: 0,
         };
@@ -967,9 +973,10 @@ mod tests {
             )
             .unwrap();
             let credits = budget();
-            let mut wire = Connection::new(stream, credits.clone(), limits, TIMEOUT).unwrap();
-            for _ in 0..8 {
-                let deadline = Instant::now() + TIMEOUT;
+            let mut wire =
+                Connection::new(stream, credits.clone(), limits, TRANSFER_TIMEOUT).unwrap();
+            for _ in 0..TRANSFERS {
+                let deadline = Instant::now() + TRANSFER_TIMEOUT;
                 let message = loop {
                     assert!(Instant::now() < deadline);
                     wire.flush().unwrap();
@@ -1003,24 +1010,24 @@ mod tests {
         )
         .unwrap();
         let credits = budget();
-        let mut wire = Connection::new(stream, credits.clone(), limits, TIMEOUT).unwrap();
-        for sequence in 1..=8 {
+        let mut wire = Connection::new(stream, credits.clone(), limits, TRANSFER_TIMEOUT).unwrap();
+        for sequence in 1..=TRANSFERS {
             let header = usbip::SubmitHeader {
                 seqnum: sequence,
                 device_id: 0x10001,
                 direction: usbip::Direction::Out,
                 endpoint: 1,
                 transfer_flags: 0,
-                transfer_buffer_length: 1024 * 1024,
+                transfer_buffer_length: TRANSFER_BYTES as u32,
                 start_frame: 0,
                 number_of_packets: 0,
                 interval: 0,
                 setup: [0; 8],
             };
             let message =
-                Message::Submit(header.with_payload(vec![sequence as u8; 1024 * 1024], vec![]));
+                Message::Submit(header.with_payload(vec![sequence as u8; TRANSFER_BYTES], vec![]));
             wire.send(&message).unwrap();
-            let deadline = Instant::now() + TIMEOUT;
+            let deadline = Instant::now() + TRANSFER_TIMEOUT;
             loop {
                 assert!(Instant::now() < deadline);
                 wire.flush().unwrap();
