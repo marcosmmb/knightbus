@@ -2482,3 +2482,65 @@ fn rejected_submit_preserves_sequence_and_owner_checks_without_native_admission(
         .unwrap();
     assert_eq!(native.0.borrow().submitted.len(), 1);
 }
+
+#[test]
+fn subscription_wakes_are_owned_visible_and_cover_registration_and_overflow() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Wake, Waker};
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (mut engine, _, _) = fixture(Config {
+        events: 1,
+        ..Config::default()
+    });
+    let stranger = Caller {
+        peer: OTHER,
+        administrator: false,
+    };
+    let Reply::Subscription(sub) = engine.execute(USER, Command::Subscribe, END).unwrap() else {
+        panic!()
+    };
+    grant(&mut engine, KEY, PEER); // Queued before wake registration.
+    let count = Arc::new(Count::default());
+    assert_eq!(
+        engine.set_subscription_waker(stranger, sub, Some(Waker::from(count.clone()))),
+        Err(knightbus_core::Error::Denied)
+    );
+    assert_eq!(count.0.load(Ordering::SeqCst), 0);
+    engine
+        .set_subscription_waker(USER, sub, Some(Waker::from(count.clone())))
+        .unwrap();
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    engine.execute(USER, Command::Poll(sub), END).unwrap();
+    grant(&mut engine, KEY, OTHER); // Not visible to this subscription.
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    let id = attach(&mut engine, vec![KEY]);
+    engine.tick(); // Multiple visible lifecycle changes overflow the one-event queue.
+    assert!(count.0.load(Ordering::SeqCst) > 1);
+    assert!(matches!(
+        engine.execute(USER, Command::Poll(sub), END),
+        Ok(Reply::Event(Some(Event {
+            kind: EventKind::Resync,
+            ..
+        })))
+    ));
+    engine
+        .execute(USER, Command::Unsubscribe(sub), END)
+        .unwrap();
+    let before = count.0.load(Ordering::SeqCst);
+    engine.execute(USER, Command::Detach(id), END).unwrap();
+    engine.tick();
+    assert_eq!(count.0.load(Ordering::SeqCst), before);
+    assert_eq!(Arc::strong_count(&count), 1);
+}

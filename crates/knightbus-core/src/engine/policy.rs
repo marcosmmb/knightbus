@@ -191,6 +191,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             id,
             Subscription {
                 caller,
+                waker: None,
                 events,
                 overflow: false,
                 sequence: 0,
@@ -231,6 +232,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         } else {
             sub.events.pop_front()
         };
+        // A bounded consumer batch must not leave queued events asleep.
+        Self::wake_subscription(sub);
         Ok(Reply::Event(event))
     }
     pub(super) fn unsubscribe(&mut self, caller: Caller, id: u64) -> Result<Reply> {

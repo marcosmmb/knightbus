@@ -77,6 +77,18 @@ impl Lease {
         }
     }
 }
+impl Wake for Lease {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Ok(wake) = self.wake.lock()
+            && let Some(wake) = &*wake
+        {
+            let _ = wake.wake();
+        }
+    }
+}
 #[derive(Default)]
 struct Wakes(Mutex<Option<Arc<mio::Waker>>>);
 impl Wakes {
@@ -494,7 +506,7 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         &self,
         stream: Stream,
         caller: Caller,
-        lease: &Lease,
+        lease: &Arc<Lease>,
         ticket: [u8; TICKET_BYTES],
     ) -> Result<()> {
         let mut wire = Framed::new(stream)?;
@@ -504,7 +516,13 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         else {
             return Err(Error::Internal);
         };
-        let result = self.control_messages(&mut wire, caller, lease, ticket, subscription);
+        let result = (|| {
+            self.engine
+                .lock()
+                .map_err(|_| Error::Internal)?
+                .set_subscription_waker(caller, subscription, Some(Waker::from(lease.clone())))?;
+            self.control_messages(&mut wire, caller, lease, ticket, subscription)
+        })();
         let _ = self.execute(caller, Command::Unsubscribe(subscription), u64::MAX);
         result
     }

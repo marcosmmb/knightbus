@@ -86,6 +86,7 @@ struct Pending {
 }
 struct Subscription {
     caller: Caller,
+    waker: Option<std::task::Waker>,
     events: VecDeque<Event>,
     overflow: bool,
     sequence: u64,
@@ -247,6 +248,30 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         self.owner(caller, id)?;
         self.sessions.get_mut(&id).ok_or(Error::NotFound)?.waker = waker;
         Ok(())
+    }
+    /// Wake this subscription when visible events are queued. Registration also
+    /// signals already queued events so a subscribe/register race cannot lose them.
+    pub fn set_subscription_waker(
+        &mut self,
+        caller: Caller,
+        id: u64,
+        waker: Option<std::task::Waker>,
+    ) -> Result<()> {
+        let sub = self
+            .subscribers
+            .get_mut(&id)
+            .filter(|sub| sub.caller == caller)
+            .ok_or(Error::Denied)?;
+        sub.waker = waker;
+        Self::wake_subscription(sub);
+        Ok(())
+    }
+    fn wake_subscription(sub: &Subscription) {
+        if (sub.overflow || !sub.events.is_empty())
+            && let Some(waker) = &sub.waker
+        {
+            waker.wake_by_ref();
+        }
     }
     /// Register trusted backend inventory after descriptor validation. Replug
     /// requires a greater generation and clears grants (explicit reauthorization).
@@ -1049,6 +1074,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                 session,
             });
         }
+        Self::wake_subscription(sub);
     }
     fn emit_session(&mut self, id: SessionId) {
         let lease = &self.sessions[&id];

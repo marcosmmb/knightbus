@@ -523,3 +523,98 @@ fn a_waiting_usb_peer_does_not_block_a_later_peers_control_or_ticket() {
         assert!(host.state.lock().unwrap().waiting_usb.is_empty());
     });
 }
+
+#[test]
+fn subscribed_control_events_arrive_without_ping_or_housekeeping() {
+    // Allow scheduler noise while staying strictly below the one-second fallback.
+    const EVENT_WINDOW: Duration = Duration::from_millis(750);
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(knightbus_core::exporter::Group::default())
+    })
+    .unwrap();
+    let host = Host::new(engine, Identity::generate().unwrap(), Peers::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let caller = Caller {
+        peer: PeerId([1; PEER_ID_BYTES]),
+        administrator: true,
+    };
+    let lease = Arc::new(Lease::new());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            host.control_loop(
+                Stream::insecure_loopback(server).unwrap(),
+                caller,
+                &lease,
+                [1; TICKET_BYTES],
+            )
+        });
+        let mut wire = Framed::new(Stream::insecure_loopback(socket).unwrap()).unwrap();
+        assert!(matches!(
+            Message::decode(&wire.receive(TIMEOUT).unwrap().unwrap()).unwrap(),
+            Message::Hello(_)
+        ));
+        assert!(matches!(
+            Message::decode(&wire.receive(TIMEOUT).unwrap().unwrap()).unwrap(),
+            Message::Inventory(_)
+        ));
+        let key = DeviceKey {
+            id: DeviceId(1),
+            generation: 1,
+        };
+        host.engine
+            .lock()
+            .unwrap()
+            .register(Device {
+                key,
+                wire: usbip::Device {
+                    path: usbip::WireString::new(b"event fixture").unwrap(),
+                    bus_id: key.id.bus_id(),
+                    bus_number: 1,
+                    device_number: 1,
+                    speed: 3,
+                    vendor_id: 0x1209,
+                    product_id: 1,
+                    device_bcd: 0x100,
+                    class: 0,
+                    subclass: 0,
+                    protocol: 0,
+                    configuration: 1,
+                    configurations: 1,
+                    interfaces: 1,
+                },
+                configurations: vec![Configuration {
+                    value: 1,
+                    interfaces: vec![Interface {
+                        number: 0,
+                        alternate: 0,
+                        class: usbip::Interface {
+                            class: 0xff,
+                            subclass: 0,
+                            protocol: 0,
+                        },
+                        endpoints: vec![],
+                    }],
+                }],
+            })
+            .unwrap();
+        // No bytes are sent by this client after the connection handshake.
+        let received = wire.receive(EVENT_WINDOW);
+        lease.close();
+        drop(wire);
+        let _ = worker.join().unwrap();
+        assert!(matches!(
+            Message::decode(
+                &received
+                    .unwrap()
+                    .expect("event must wake receiver before housekeeping")
+            )
+            .unwrap(),
+            Message::Event(Event {
+                kind: EventKind::Inventory,
+                ..
+            })
+        ));
+    });
+}
