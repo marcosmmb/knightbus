@@ -40,6 +40,13 @@ pub(crate) struct Handshakes {
 }
 impl Handshakes {
     pub fn refresh(&mut self, identity: &Identity, peers: &Arc<Peers>) -> Result<()> {
+        self.refresh_with(peers, |channel| peers.server_config(identity, channel))
+    }
+    fn refresh_with(
+        &mut self,
+        peers: &Arc<Peers>,
+        mut build: impl FnMut(Channel) -> Result<Arc<rustls::ServerConfig>>,
+    ) -> Result<()> {
         if self
             .peers
             .as_ref()
@@ -50,10 +57,7 @@ impl Handshakes {
         self.configs = if peers.identities().next().is_none() {
             None
         } else {
-            Some([
-                peers.server_config(identity, Channel::Usb)?,
-                peers.server_config(identity, Channel::Control)?,
-            ])
+            Some([build(Channel::Usb)?, build(Channel::Control)?])
         };
         self.peers = Some(peers.clone());
         Ok(())
@@ -185,6 +189,44 @@ mod tests {
             .refresh(&identity, &Arc::new(Peers::default()))
             .unwrap();
         assert!(handshakes.configs.is_none());
+    }
+
+    #[test]
+    fn failed_tls_refresh_keeps_both_configs_and_does_not_publish_new_trust() {
+        let identity = Identity::generate().unwrap();
+        let first = Identity::generate().unwrap();
+        let mut peers = Peers::default();
+        peers
+            .pair(first.certificate().to_vec(), first.peer())
+            .unwrap();
+        let old = Arc::new(peers.clone());
+        let mut handshakes = Handshakes::default();
+        handshakes.refresh(&identity, &old).unwrap();
+        let configs = handshakes.configs.clone().unwrap();
+        let second = Identity::generate().unwrap();
+        peers.revoke(first.peer());
+        peers
+            .pair(second.certificate().to_vec(), second.peer())
+            .unwrap();
+        let replacement = Arc::new(peers);
+        assert_eq!(
+            handshakes.refresh_with(&replacement, |channel| {
+                if channel == Channel::Control {
+                    return Err(Error::Unavailable);
+                }
+                replacement.server_config(&identity, channel)
+            }),
+            Err(Error::Unavailable)
+        );
+        assert!(Arc::ptr_eq(handshakes.peers.as_ref().unwrap(), &old));
+        for (before, after) in configs.iter().zip(handshakes.configs.as_ref().unwrap()) {
+            assert!(Arc::ptr_eq(before, after));
+        }
+        handshakes.refresh(&identity, &replacement).unwrap();
+        assert!(Arc::ptr_eq(
+            handshakes.peers.as_ref().unwrap(),
+            &replacement
+        ));
     }
 
     #[test]

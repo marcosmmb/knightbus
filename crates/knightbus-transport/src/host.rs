@@ -574,6 +574,7 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
             let mut workers = Vec::new();
             let mut handshakes = crate::admission::Handshakes::default();
             let mut refreshed = None::<Instant>;
+            let mut config_retry = None::<Instant>;
             while !self.stop.is_cancelled() {
                 workers
                     .retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
@@ -603,7 +604,19 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                     .map_err(|_| Error::Internal)?
                     .peers
                     .clone();
-                handshakes.refresh(&self.identity, &peers)?;
+                if config_retry.is_none_or(|retry| Instant::now() >= retry) {
+                    match handshakes.refresh(&self.identity, &peers) {
+                        Ok(()) => config_retry = None,
+                        Err(error) => {
+                            knightbus_core::diagnostics::warn!(
+                                "TLS refresh failed; retaining last valid configuration: {error:?}"
+                            );
+                            config_retry = Some(Instant::now() + HOUSEKEEPING);
+                        }
+                    }
+                }
+                // Post-handshake verification below always uses current peers,
+                // so a retained TLS configuration cannot restore revoked trust.
                 for (channel, stream) in listeners.accept(MAX_CONNECTIONS)? {
                     if handshakes
                         .insert(channel, stream, listeners.poll.registry())
