@@ -409,8 +409,13 @@ still consumes capacity. Transient discovery/status failures are reported in the
 additive `observation_errors` array with a stable numeric `error` and `operation`;
 status failures preserve the last known session. Definitive stale-key or resource
 admission rejection may be retried after discovery, without consuming a slot.
-Tokens are
-random, private to the SDK handle, and retained through ambiguous failures.
+Tokens are random and private to the SDK handle. Cleanup retains unacknowledged
+tokens for an explicit stop retry; a stopping activity cannot renew or attach.
+Service-mode FFI cleanup reconnects after a poisoned exchange, verifying the same
+endpoint owner and negotiating fresh host metadata. It never replays setup or
+attachment. All cleanup releases, including reconnection and negotiation, share
+one `timeout_ms` budget. Failed cleanup leaves lease expiry as the fallback; close
+still consumes the handle and cannot be retried.
 
 Call `{"operation":"stop"}` on normal completion; success returns
 `{"active":false}`. Closing the handle also attempts release. No autonomous

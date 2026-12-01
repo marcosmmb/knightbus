@@ -328,7 +328,17 @@ pub unsafe extern "C" fn kb_activity_json(
             timeout_ms,
             &mut |command, timeout| match mode {
                 Mode::Embedded { control, .. } => control.request(command, timeout),
-                Mode::Service(control) => control.request(command, timeout),
+                Mode::Service(control) => {
+                    if matches!(
+                        command,
+                        Command::ReleaseGrant { .. }
+                            | Command::Host(host::Request::ReleaseImport { .. })
+                    ) {
+                        control.release_activity(command, timeout)
+                    } else {
+                        control.request(command, timeout)
+                    }
+                }
             },
             &|| {
                 cancelled.is_some_and(|probe| {
@@ -404,7 +414,17 @@ pub unsafe extern "C" fn kb_close(handle: *mut KbHandle) -> u16 {
             knightbus_sdk::activity::MAX_TIMEOUT_MS,
             &mut |command, timeout| match mode {
                 Mode::Embedded { control, .. } => control.request(command, timeout),
-                Mode::Service(control) => control.request(command, timeout),
+                Mode::Service(control) => {
+                    if matches!(
+                        command,
+                        Command::ReleaseGrant { .. }
+                            | Command::Host(host::Request::ReleaseImport { .. })
+                    ) {
+                        control.release_activity(command, timeout)
+                    } else {
+                        control.request(command, timeout)
+                    }
+                }
             },
             &|| false,
         );

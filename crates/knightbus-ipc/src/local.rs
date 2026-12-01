@@ -7,7 +7,7 @@ use interprocess::local_socket::{
 use knightbus_core::*;
 use std::sync::Arc;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -302,6 +302,8 @@ impl Connection {
 }
 /// Local IPC client using the same versioned commands and stable errors as direct calls.
 pub struct Client {
+    endpoint: PathBuf,
+    system: bool,
     failed: bool,
     stream: Stream,
     next: u64,
@@ -310,14 +312,25 @@ pub struct Client {
 impl Client {
     /// Connect to an explicitly selected local management endpoint.
     pub fn connect(path: &Path) -> Result<Self> {
-        Self::connect_account(path, false)
+        Self::connect_account(path, false, IO_TIMEOUT)
     }
     /// Connect to an explicitly installed root-owned local service, verifying its UID.
     #[cfg(target_os = "macos")]
     pub fn connect_system(path: &Path) -> Result<Self> {
-        Self::connect_account(path, true)
+        Self::connect_account(path, true, IO_TIMEOUT)
     }
-    fn connect_account(path: &Path, system: bool) -> Result<Self> {
+    /// Whether an ambiguous exchange requires a new connection.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    /// Reopen the original endpoint with the same OS owner policy and a bounded wait.
+    pub fn reconnect(&self, timeout: Duration) -> Result<Self> {
+        Self::connect_account(&self.endpoint, self.system, timeout.min(IO_TIMEOUT))
+    }
+    fn connect_account(path: &Path, system: bool, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(Error::Deadline);
+        }
         #[cfg(windows)]
         {
             let _ = system;
@@ -329,7 +342,7 @@ impl Client {
             .map_err(|_| Error::Invalid)?;
         let runtime = runtime()?;
         let stream = runtime
-            .block_on(async { tokio::time::timeout(IO_TIMEOUT, Stream::connect(name)).await })
+            .block_on(async { tokio::time::timeout(timeout, Stream::connect(name)).await })
             .map_err(|_| Error::Deadline)?
             .map_err(|_| Error::Unavailable)?;
         #[cfg(unix)]
@@ -349,6 +362,8 @@ impl Client {
             crate::private::windows::verify_pipe_owner(pipe.as_handle().as_raw_handle())?;
         }
         Ok(Self {
+            endpoint: path.to_owned(),
+            system,
             stream,
             next: 0,
             failed: false,

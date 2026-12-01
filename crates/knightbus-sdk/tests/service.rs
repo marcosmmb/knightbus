@@ -461,3 +461,113 @@ fn stalled_response_respects_sdk_budget_and_poisoned_stream_is_not_reused() {
     drop(client);
     worker.join().unwrap();
 }
+
+#[test]
+fn activity_cleanup_reconnects_after_a_committed_mutation_loses_its_reply() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    const OWNER: u64 = 456;
+    const BUDGET_MS: u64 = 200;
+    const WAIT: Duration = Duration::from_secs(3);
+    #[cfg(unix)]
+    let root = Fixture::new();
+    #[cfg(unix)]
+    let endpoint = root.0.join("socket");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\kb-reconnect-{}",
+        knightbus_transport::security::epoch().unwrap()
+    ));
+    let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+    let ownership = Arc::new(Mutex::new(None));
+    let shared = ownership.clone();
+    let (unblock, wait) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            let mut blocked_reply = Some(wait);
+            for index in 0..2 {
+                let end = Instant::now() + WAIT;
+                let connection = loop {
+                    if let Some(c) = listener.accept().unwrap() {
+                        break c;
+                    }
+                    assert!(Instant::now() < end);
+                };
+                let shared = shared.clone();
+                let wait = if index == 0 {
+                    blocked_reply.take()
+                } else {
+                    None
+                };
+                scope.spawn(move || {
+                    let _ =
+                        connection.serve(&ipc::local::Cancellation::default(), |_, command, _| {
+                            match command {
+                                Command::Info => Ok(Reply::Info {
+                                    version: CONTROL_VERSION,
+                                    epoch: index + 1,
+                                    now: 0,
+                                }),
+                                Command::Host(Setup::LeaseImport { token, .. }) => {
+                                    assert_eq!(index, 0, "setup must never be replayed");
+                                    *shared.lock().unwrap() = Some(token);
+                                    wait.as_ref().unwrap().recv_timeout(WAIT).unwrap();
+                                    Err(Error::Unavailable)
+                                }
+                                Command::Host(Setup::ReleaseImport { token }) => {
+                                    assert_eq!(index, 1);
+                                    let mut owner = shared.lock().unwrap();
+                                    if owner.as_ref() != Some(&token) {
+                                        return Err(Error::Denied);
+                                    }
+                                    *owner = None;
+                                    Ok(Reply::Done)
+                                }
+                                _ => panic!("unexpected command"),
+                            }
+                        });
+                });
+            }
+        });
+    });
+    let mut client = Client::connect(&endpoint).unwrap();
+    assert_eq!(
+        client.request(
+            Command::Host(Setup::LeaseImport {
+                fingerprint: "00".repeat(PEER_ID_BYTES),
+                usb: "127.0.0.1:3337".into(),
+                control: "127.0.0.1:3338".into(),
+                token: OWNER.to_string(),
+                ttl_ms: MAX_GRANT_LEASE_MS,
+            }),
+            BUDGET_MS
+        ),
+        Err(Error::Deadline)
+    );
+    assert_eq!(*ownership.lock().unwrap(), Some(OWNER.to_string()));
+    unblock.send(()).unwrap();
+    // Force the poisoned stream to be dropped when replacement negotiation
+    // succeeds; the server returns from the old connection on its failed write.
+    assert_eq!(
+        client.release_activity(
+            Command::Host(Setup::ReleaseImport {
+                token: (OWNER + 1).to_string()
+            }),
+            TIMEOUT_MS
+        ),
+        Err(Error::Denied)
+    );
+    assert_eq!(*ownership.lock().unwrap(), Some(OWNER.to_string()));
+    assert_eq!(
+        client.release_activity(
+            Command::Host(Setup::ReleaseImport {
+                token: OWNER.to_string()
+            }),
+            TIMEOUT_MS
+        ),
+        Ok(Reply::Done)
+    );
+    assert!(ownership.lock().unwrap().is_none());
+    drop(client);
+    worker.join().unwrap();
+}

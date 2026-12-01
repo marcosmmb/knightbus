@@ -138,6 +138,7 @@ struct Grant {
 }
 struct State {
     token: u64,
+    stopping: bool,
     peer: PeerId,
     identity: Identity,
     importer: Option<Instant>,
@@ -192,34 +193,45 @@ impl State {
         ctx.request(command)
     }
     fn stop(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        // Cleanup ignores cancellation, attempts every owned grant, and never
-        // replaces a token after an ambiguous mutation. Expiry is the fallback.
+        // Retain only unacknowledged ownership for explicit cleanup retry.
+        // All releases share one budget, including reconnect/negotiation.
+        self.stopping = true;
+        let end = (ctx.now)() + Duration::from_millis(ctx.timeout);
+        let mut release = |command| {
+            let remaining = end.saturating_duration_since((ctx.now)()).as_millis() as u64;
+            if remaining == 0 {
+                return Err(Error::Deadline);
+            }
+            (ctx.call)(command, remaining).map(|_| ())
+        };
         let mut error = None;
-        if self.importer.take().is_some()
-            && let Err(e) = (ctx.call)(
-                Command::Host(host::Request::ReleaseImport {
-                    token: self.token.to_string(),
-                }),
-                ctx.timeout,
-            )
-        {
-            error = Some(e);
-        }
-        for grant in self.grants.drain(..) {
-            if let Err(e) = (ctx.call)(
-                Command::ReleaseGrant {
-                    device: grant.key,
-                    peer: self.peer,
-                    token: self.token,
-                },
-                ctx.timeout,
-            ) {
-                error.get_or_insert(e);
+        if self.importer.is_some() {
+            match release(Command::Host(host::Request::ReleaseImport {
+                token: self.token.to_string(),
+            })) {
+                Ok(()) => self.importer = None,
+                Err(e) => error = Some(e),
             }
         }
+        self.grants.retain(|grant| {
+            match release(Command::ReleaseGrant {
+                device: grant.key,
+                peer: self.peer,
+                token: self.token,
+            }) {
+                Ok(()) => false,
+                Err(e) => {
+                    error.get_or_insert(e);
+                    true
+                }
+            }
+        });
         error.map_or(Ok(()), Err)
     }
     fn poll(&mut self, ctx: &mut Context<'_>) -> Result<Value> {
+        if self.stopping {
+            return Err(Error::State);
+        }
         self.renew(ctx)?;
         if self.importer.is_some() {
             self.observation_errors.clear();
@@ -351,6 +363,10 @@ impl Activity {
             now,
             timeout,
         };
+        let stopping = matches!(request, Request::Stop {});
+        if !stopping && self.state.as_ref().is_some_and(|state| state.stopping) {
+            return Err(Error::State);
+        }
         let result = match request {
             Request::Stop {} => self.stop(&mut ctx).map(|()| json!({"active":false})),
             Request::Poll {} => match self.state.as_mut() {
@@ -369,15 +385,19 @@ impl Activity {
                 serde_json::to_vec(&value).map_err(|_| Error::Internal)
             }
             result => {
-                let _ = self.stop(&mut ctx);
+                if !stopping {
+                    let _ = self.stop(&mut ctx);
+                }
                 Err(result.err().unwrap_or(Error::Cancelled))
             }
         }
     }
     fn stop(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        self.state
-            .take()
-            .map_or(Ok(()), |mut state| state.stop(ctx))
+        if let Some(state) = self.state.as_mut() {
+            state.stop(ctx)?;
+            self.state = None;
+        }
+        Ok(())
     }
     fn begin(&mut self, request: Request, ctx: &mut Context<'_>) -> Result<Value> {
         let (peer, usb, control, selections) = match request {
@@ -452,6 +472,7 @@ impl Activity {
         }))?;
         self.state = Some(State {
             token: security::epoch()?,
+            stopping: false,
             peer: peer_id,
             identity,
             importer: None,
@@ -1220,7 +1241,12 @@ mod tests {
             Err(Error::Unavailable)
         );
         assert_eq!(fake.count("release_grant"), 3);
+        let token = activity.state.as_ref().unwrap().token;
+        assert!(activity.state.as_ref().unwrap().stopping);
+        fake.fail = None;
+        fake.run(&mut activity, Request::Stop {}).unwrap();
         assert!(activity.state.is_none());
+        assert!(fake.calls.iter().rev().take(2).all(|call| matches!(call, Command::ReleaseGrant { token: original, .. } if *original == token)));
     }
     #[test]
     fn exporter_checks_expiry_instead_of_resurrecting_grants() {
@@ -1282,9 +1308,37 @@ mod tests {
         fake.run(&mut activity, export(&[1, 2])).unwrap();
         assert!(fake.count("renew_grant") > 0);
         assert_eq!(fake.count("lease_grant"), 2);
+        fake.cost = Duration::ZERO;
         fake.run(&mut activity, Request::Stop {}).unwrap();
         assert_eq!(fake.count("release_grant"), 2);
     }
+    #[test]
+    fn cleanup_deadline_retains_only_unacknowledged_tokens() {
+        let mut fake = Fake {
+            physical: vec![physical(1), physical(2)],
+            ..Fake::default()
+        };
+        let mut activity = Activity::default();
+        fake.run(&mut activity, export(&[1, 2])).unwrap();
+        let token = activity.state.as_ref().unwrap().token;
+        fake.cost = Duration::from_secs(2);
+        assert_eq!(
+            fake.run(&mut activity, Request::Stop {}),
+            Err(Error::Deadline)
+        );
+        assert_eq!(fake.count("release_grant"), 1);
+        let state = activity.state.as_ref().unwrap();
+        assert_eq!(state.token, token);
+        assert_eq!(state.grants.len(), 1);
+        assert!(state.stopping);
+        assert_eq!(fake.run(&mut activity, Request::Poll {}), Err(Error::State));
+        assert_eq!(fake.count("release_grant"), 1);
+        fake.cost = Duration::ZERO;
+        fake.run(&mut activity, Request::Stop {}).unwrap();
+        assert!(activity.state.is_none());
+        assert_eq!(fake.count("release_grant"), 2);
+    }
+
     #[test]
     fn maximum_export_rejects_unsafe_budgets_before_mutation() {
         let ids: Vec<_> = (1..=MAX_IMPORT_ATTACHMENTS as u64).collect();
@@ -1322,6 +1376,9 @@ mod tests {
             fake.run(&mut activity, Request::Poll {}),
             Err(Error::Invalid)
         );
+        assert!(activity.state.as_ref().unwrap().stopping);
+        fake.cost = Duration::ZERO;
+        fake.run(&mut activity, Request::Stop {}).unwrap();
         assert!(activity.state.is_none());
     }
 

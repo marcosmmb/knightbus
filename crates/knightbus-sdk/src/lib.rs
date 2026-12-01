@@ -78,6 +78,45 @@ impl Client {
             next_request: Instant::now() + ipc::local::REQUEST_SPACING,
         })
     }
+    /// Release activity ownership after an ambiguous exchange. Reconnection,
+    /// negotiation, pacing and release share one absolute budget. Setup and
+    /// attachment mutations are never replayed through this recovery path.
+    pub fn release_activity(&mut self, command: Command, timeout_ms: u64) -> Result<Reply> {
+        if !matches!(
+            command,
+            Command::ReleaseGrant { .. } | Command::Host(host::Request::ReleaseImport { .. })
+        ) {
+            return Err(Error::Invalid);
+        }
+        let end = Instant::now()
+            .checked_add(std::time::Duration::from_millis(timeout_ms))
+            .ok_or(Error::Invalid)?;
+        if self.control.failed() {
+            let mut control = self
+                .control
+                .reconnect(end.saturating_duration_since(Instant::now()))?;
+            let Reply::Info {
+                version: CONTROL_VERSION,
+                now,
+                ..
+            } = control.call_with_timeout(
+                Command::Info,
+                u64::MAX,
+                end.saturating_duration_since(Instant::now()),
+            )?
+            else {
+                return Err(Error::Version);
+            };
+            self.control = control;
+            self.clock = HostClock {
+                now,
+                sampled: Instant::now(),
+            };
+            self.next_request = Instant::now() + ipc::local::REQUEST_SPACING;
+        }
+        let remaining = end.saturating_duration_since(Instant::now()).as_millis() as u64;
+        self.request(command, remaining)
+    }
     /// Call with a relative timeout in milliseconds; detach cancels an accepted attach.
     pub fn request(&mut self, command: Command, timeout_ms: u64) -> Result<Reply> {
         self.paced_call(command, self.clock.deadline(timeout_ms))
