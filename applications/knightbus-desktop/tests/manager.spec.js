@@ -29,6 +29,7 @@ async function fixture(page,role='exporter') {
         if(r.operation==='clear') { f.role='idle'; return {text:'done'}; }
         if(r.operation==='export' && f.exportFailure) throw f.exportFailure;
         if(r.operation==='import' || r.operation==='export') { f.role=r.operation==='import'?'importer':'exporter'; return {text:'done'}; }
+        if(r.operation==='check_import') { if(f.blockedAddresses?.includes(r.control)) throw 'Denied: unexpected TLS identity'; return {text:'done'}; }
         if(r.operation==='inspect') return {storage:!!f.storage,speed:f.speed||2,text:'USB Test Controller descriptors'};
         if(r.operation==='discover') return {host:{value:f.nearby||[]}};
         if(r.operation==='advertise' && f.discoveryFailure) throw f.discoveryFailure;
@@ -640,7 +641,7 @@ test('paired computers appear once with status beside the name and addresses in 
     await expect(page.locator('#'+id)).toHaveText('↻');
   }
   await page.getByRole('button',{name:'Refresh paired computers'}).click();
-  await expect(page.locator('#paired h3')).toHaveText('Hagrid');
+  await expect(page.locator('#paired h3')).toHaveText('Hagrid (unverified name)');
   await expect(page.locator('#paired .peer-heading .badge')).toHaveText('Nearby');
   await expect(page.locator('#hints')).not.toContainText('Hagrid');
   await expect(page.locator('#paired details p')).not.toBeVisible();
@@ -706,4 +707,44 @@ test('app and service display their own product build versions',async ({page}) =
   await expect(page.locator('#app-version')).toHaveText('v0.1.0-512514d');
   await settings(page);
   await expect(page.locator('#service-version')).toHaveText('v0.1.0-2229412');
+});
+
+test('spoofed discovery cannot replace saved contacts and verified alternatives survive reload',async({page})=>{
+  await fixture(page,'idle');
+  const profile='knightbus.contacts.v1.'+PEER;
+  await page.evaluate(({profile,peer})=>localStorage.setItem(profile,JSON.stringify({[peer]:{name:'Saved name',address:'192.168.1.20',usbPort:3337,controlPort:3338}})),{profile,peer:PEER});
+  await page.reload();
+  await expect(page.getByRole('button',{name:'Connect',exact:true})).toBeEnabled();
+  await page.evaluate(peer=>{
+    fixture.nearby=[{name:'<img src=x onerror=alert(1)>',fingerprint:peer,usb:'192.168.88.99:3337',control:'192.168.88.99:3338'}];
+    fixture.blockedAddresses=['192.168.88.99:3338'];
+  },PEER);
+  await page.getByRole('button',{name:'Connect',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>fixture.calls.find(c=>c.value.operation==='import')?.value.control)).toBe('192.168.1.20:3338');
+  expect(await page.evaluate(profile=>JSON.parse(localStorage.getItem(profile))[fixture.peer].address,profile)).toBe('192.168.1.20');
+  await expect(page.getByRole('button',{name:'Connect',exact:true})).toBeEnabled();
+  await page.evaluate(()=>{fixture.blockedAddresses.push('192.168.1.20:3338');fixture.calls=[];});
+  await page.getByRole('button',{name:'Connect',exact:true}).click();
+  await expect(page.locator('#error-message')).toContainText('unexpected TLS identity');
+  expect(await page.evaluate(()=>fixture.calls.some(c=>['import','clear'].includes(c.value.operation)))).toBe(false);
+  expect(await page.evaluate(profile=>JSON.parse(localStorage.getItem(profile))[fixture.peer].address,profile)).toBe('192.168.1.20');
+  await page.evaluate(()=>fixture.nearby.push({name:'Spoofed label',fingerprint:fixture.peer,usb:'192.168.88.23:3337',control:'192.168.88.23:3338'}));
+  await page.getByRole('button',{name:'Connect',exact:true}).click();
+  await page.getByRole('button',{name:'Confirm',exact:true}).click();
+  await expect.poll(()=>page.evaluate(profile=>JSON.parse(localStorage.getItem(profile))[fixture.peer].address,profile)).toBe('192.168.88.23');
+  expect(await page.evaluate(profile=>JSON.parse(localStorage.getItem(profile))[fixture.peer].name,profile)).toBe('Saved name');
+  await page.reload();
+  await expect(page.getByRole('button',{name:'Connect',exact:true})).toBeEnabled();
+  await page.evaluate(()=>fixture.discovery=false);
+  await page.getByRole('button',{name:'Connect',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>fixture.calls.find(c=>c.value.operation==='import')?.value.control)).toBe('192.168.88.23:3338');
+});
+test('manual destinations bypass a saturated discovery set and remain explicit',async({page})=>{
+  await fixture(page,'idle');
+  await page.evaluate(()=>fixture.nearby=Array.from({length:64},()=>({fingerprint:fixture.peer,usb:'192.0.2.1:3337',control:'192.0.2.1:3338'})));
+  await page.locator('#remote-advanced > summary').click();
+  await page.locator('#remote-address').fill('192.168.88.23');
+  await page.getByRole('button',{name:'Connect',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>fixture.calls.find(c=>c.value.operation==='check_import')?.value.control)).toBe('192.168.88.23:3338');
+  expect(await page.evaluate(()=>fixture.calls.some(c=>c.value.operation==='discover'))).toBe(false);
 });

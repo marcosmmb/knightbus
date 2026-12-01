@@ -217,7 +217,7 @@ impl Service {
                 return Err(Error::Deadline);
             }
             let mut selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
-            let result = self.setup(request, &mut selected);
+            let result = self.setup(request, &mut selected, deadline);
             if changes_selection && result.is_ok() {
                 *self.selected.lock().map_err(|_| Error::Internal)? = selected;
             }
@@ -331,7 +331,12 @@ impl Service {
             _ => endpoint.execute(caller, command, native_deadline),
         }
     }
-    fn setup(&self, request: host::Request, selected: &mut Option<Selection>) -> Result<Reply> {
+    fn setup(
+        &self,
+        request: host::Request,
+        selected: &mut Option<Selection>,
+        deadline: u64,
+    ) -> Result<Reply> {
         let store = Store::open_enrollment(&self.state)?;
         match request {
             host::Request::Status => {
@@ -481,6 +486,34 @@ impl Service {
                 }
                 Ok(Reply::Done)
             }
+            host::Request::CheckImport {
+                fingerprint,
+                usb,
+                control,
+            } => {
+                let peer = security::parse_fingerprint(&fingerprint)?;
+                if !store.peers()?.contains(peer) {
+                    return Err(Error::Denied);
+                }
+                let config = Configuration {
+                    state: self.state.clone(),
+                    usb: address(&usb)?,
+                    control: address(&control)?,
+                    mdns_name: None,
+                    role: Role::Importer { peer },
+                };
+                let cancelled = || self.stop.is_cancelled();
+                let operation = knightbus_transport::operation::Operation::new(
+                    self.clock
+                        .checked_add(Duration::from_millis(deadline))
+                        .ok_or(Error::Invalid)?,
+                    &cancelled,
+                );
+                // No selected runtime or inventory response can substitute for this
+                // exact candidate's two TLS identities and ticket-backed USB link.
+                let _authenticated = crate::importer::connect(&config, &operation)?;
+                Ok(Reply::Done)
+            }
             host::Request::Import {
                 fingerprint,
                 usb,
@@ -515,6 +548,7 @@ impl Service {
                         control,
                     },
                     selected,
+                    deadline,
                 )?;
                 selected.as_mut().ok_or(Error::Internal)?.lease = Some(lease);
                 Ok(Reply::Done)

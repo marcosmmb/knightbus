@@ -589,3 +589,97 @@ fn activity_cleanup_reconnects_after_a_committed_mutation_loses_its_reply() {
     drop(client);
     worker.join().unwrap();
 }
+
+#[test]
+fn candidate_check_authenticates_both_endpoints_without_selecting_a_role() {
+    use knightbus_transport::{
+        Mono,
+        host::Host,
+        security::{Identity, Peers, Store, display_fingerprint},
+    };
+    use std::net::TcpListener;
+    let root = Fixture::new();
+    let state = root.0.join("candidate");
+    let service = Service::open_with_protection(
+        &state,
+        knightbus_sdk::service::IdentityProtection::OwnerOnly,
+    )
+    .unwrap();
+    let client = Store::open(&state).unwrap().identity().unwrap();
+    let identities = [Identity::generate().unwrap(), Identity::generate().unwrap()];
+    let mut hosts = Vec::new();
+    let mut addresses = Vec::new();
+    let mut listeners = Vec::new();
+    for identity in identities {
+        service
+            .execute(
+                ADMIN,
+                Command::Host(Setup::Pair {
+                    certificate: knightbus_sdk::service::hex(identity.certificate()),
+                    fingerprint: display_fingerprint(identity.peer()),
+                }),
+                u64::MAX,
+            )
+            .unwrap();
+        let mut peers = Peers::default();
+        peers
+            .pair(client.certificate().to_vec(), client.peer())
+            .unwrap();
+        let engine = Engine::new(Mono::default(), Config::default(), 1, |_| {
+            Ok(knightbus_core::exporter::Group::default())
+        })
+        .unwrap();
+        let usb = TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        addresses.push((
+            display_fingerprint(identity.peer()),
+            usb.local_addr().unwrap().to_string(),
+            control.local_addr().unwrap().to_string(),
+        ));
+        listeners.push((usb, control));
+        hosts.push(Host::new(engine, identity, peers));
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = hosts
+            .iter()
+            .zip(listeners)
+            .map(|(host, (usb, control))| scope.spawn(move || host.run(usb, control, None, None)))
+            .collect();
+        let check = |usb: usize, control: usize| {
+            Command::Host(Setup::CheckImport {
+                fingerprint: addresses[0].0.clone(),
+                usb: addresses[usb].1.clone(),
+                control: addresses[control].2.clone(),
+            })
+        };
+        // Even another enrolled peer is not the requested identity.
+        let wrong_control = service.execute(ADMIN, check(0, 1), TIMEOUT_MS);
+        let wrong_usb = service.execute(ADMIN, check(1, 0), TIMEOUT_MS);
+        let correct = service.execute(ADMIN, check(0, 0), TIMEOUT_MS);
+        for host in &hosts {
+            host.shutdown();
+        }
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        assert!(wrong_control.is_err());
+        assert!(wrong_usb.is_err());
+        assert_eq!(correct, Ok(Reply::Done));
+        assert_eq!(
+            service.execute(REMOTE, check(0, 0), TIMEOUT_MS),
+            Err(Error::Denied)
+        );
+        assert_eq!(service.execute(ADMIN, check(0, 0), 0), Err(Error::Deadline));
+    });
+    let Reply::Host(SetupReply::Status(status)) = service
+        .execute(ADMIN, Command::Host(Setup::Status), u64::MAX)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(status.role, host::Role::Idle);
+    assert_eq!(
+        service.execute(ADMIN, Command::Sessions, u64::MAX),
+        Ok(Reply::Sessions(vec![]))
+    );
+}

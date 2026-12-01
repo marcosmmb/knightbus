@@ -76,6 +76,15 @@ pub enum Request {
         /// Required control listener address.
         control: String,
     },
+    /// Authenticate both endpoints as this enrolled peer without selecting a role.
+    CheckImport {
+        /// Expected enrolled fingerprint.
+        fingerprint: String,
+        /// Candidate USB destination.
+        usb: String,
+        /// Candidate control destination.
+        control: String,
+    },
     /// Select a paired exporter. Does not attach anything.
     Import {
         /// Paired exporter fingerprint.

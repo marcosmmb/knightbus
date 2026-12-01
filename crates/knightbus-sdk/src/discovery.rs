@@ -9,6 +9,8 @@ use std::{
 const MAX_BROWSE_DURATION: Duration = Duration::from_secs(10);
 const MAX_HINTS: usize = 64;
 const MAX_ADDRESSES_PER_INSTANCE: usize = 2;
+// Bound alternatives for a claimed identity without trusting the first or last advertiser.
+const MAX_CANDIDATES_PER_PEER: usize = 4;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVICE: &str = "_knightbus._tcp.local.";
 // Computer presence is distinct from an active USB exporter listener.
@@ -106,15 +108,34 @@ pub fn computers(duration: Duration) -> Result<Vec<NearbyComputer>> {
     let mut computers = std::collections::BTreeMap::new();
     resolve(COMPUTER_SERVICE, duration, |info| {
         for computer in resolved_computers(info) {
-            if computers.len() < MAX_NEARBY_COMPUTERS
-                || computers.contains_key(&computer.fingerprint)
-            {
-                // TXT updates replace the previous name and pairing port.
-                computers.insert(computer.fingerprint.clone(), computer);
-            }
+            retain_computer(&mut computers, computer);
         }
     })?;
     Ok(computers.into_values().collect())
+}
+
+type ComputerKey = (String, String, String);
+fn retain_computer(
+    computers: &mut std::collections::BTreeMap<ComputerKey, NearbyComputer>,
+    computer: NearbyComputer,
+) {
+    let key = (
+        computer.fingerprint.clone(),
+        computer.usb.clone(),
+        computer.control.clone(),
+    );
+    if computers.contains_key(&key)
+        || (computers.len() < MAX_NEARBY_COMPUTERS
+            && computers
+                .keys()
+                .filter(|k| k.0 == computer.fingerprint)
+                .count()
+                < MAX_CANDIDATES_PER_PEER)
+    {
+        // Refresh metadata only for this endpoint pair; another claimant cannot
+        // overwrite an existing alternative merely by repeating its fingerprint.
+        computers.insert(key, computer);
+    }
 }
 
 fn resolve(
@@ -344,6 +365,30 @@ mod tests {
         );
         update_hints(&mut instances, &record("changing", "127.0.0.1"));
         assert!(!instances.contains_key(record("changing", "192.0.2.1").get_fullname()));
+    }
+    #[test]
+    fn claimed_fingerprints_retain_bounded_alternatives_and_refresh_at_capacity() {
+        let mut computers = std::collections::BTreeMap::new();
+        let original = resolved_computers(&presence().as_resolved_service()).remove(0);
+        retain_computer(&mut computers, original.clone());
+        for index in 0..MAX_NEARBY_COMPUTERS {
+            let mut spoof = original.clone();
+            spoof.control = format!("192.0.2.{}:3338", index + 1);
+            retain_computer(&mut computers, spoof);
+        }
+        assert_eq!(computers.len(), MAX_CANDIDATES_PER_PEER);
+        assert!(computers.values().any(|value| value == &original));
+        for index in 0..MAX_NEARBY_COMPUTERS {
+            let mut other = original.clone();
+            other.fingerprint = format!("{index:064x}");
+            retain_computer(&mut computers, other);
+        }
+        assert_eq!(computers.len(), MAX_NEARBY_COMPUTERS);
+        let mut update = original.clone();
+        update.pairing_port = Some(12345);
+        retain_computer(&mut computers, update.clone());
+        assert!(computers.values().any(|value| value == &update));
+        assert_eq!(computers.len(), MAX_NEARBY_COMPUTERS);
     }
     fn presence() -> ServiceInfo {
         computer_info(

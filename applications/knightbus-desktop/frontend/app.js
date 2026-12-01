@@ -11,6 +11,8 @@ import {
 const REFRESH_MS = 3000;
 const MAX_ACTIONS = 40;
 const MAX_CONTACTS = 128;
+// Matches discovery's per-peer candidate bound; saved/manual addresses are independent.
+const MAX_REMOTE_CANDIDATES = 4;
 const SHORT_FINGERPRINT_LENGTH = 8;
 const USB_ID_HEX_WIDTH = 4;
 const JSON_INDENT = 2;
@@ -188,11 +190,14 @@ function deviceActions(
     return actions;
 }
 function peerName(peer) {
-    const name =
-        contacts[peer]?.name ||
-        nearbyComputers.find((c) => c.fingerprint === peer)?.name;
-    return typeof name === "string" && name.trim()
-        ? name.slice(0, MAX_NAME_LENGTH)
+    const trusted = contacts[peer]?.name;
+    if (typeof trusted === "string" && trusted.trim())
+        return trusted.slice(0, MAX_NAME_LENGTH);
+    const advertised = nearbyComputers.find(
+        (c) => c.fingerprint === peer,
+    )?.name;
+    return typeof advertised === "string" && advertised.trim()
+        ? `${advertised.slice(0, MAX_NAME_LENGTH)} (unverified name)`
         : `Computer ${peer.slice(0, SHORT_FINGERPRINT_LENGTH)}`;
 }
 function selectTab(id, focus = false) {
@@ -315,7 +320,11 @@ function drawPeers() {
         const more = details(row, "Identity & pairing");
         const contact = contacts[peer];
         if (nearby)
-            text("p", `USB ${nearby.usb} · control ${nearby.control}`, more);
+            text(
+                "p",
+                `Advertised, unverified: USB ${nearby.usb} · control ${nearby.control}`,
+                more,
+            );
         else if (contact?.address)
             text(
                 "p",
@@ -960,55 +969,79 @@ function fillRemoteAddress(reset = false) {
 }
 $("exporter-peer").addEventListener("change", () => fillRemoteAddress(true));
 async function remoteDestination(peer) {
-    let contact = contacts[peer];
+    const saved = contacts[peer];
     const manual = $("remote-address").value.trim();
-    // LAN addresses may change after pairing. TLS still verifies the paired identity.
+    const candidates = [];
     if (!manual && status.discovery) {
         try {
             const nearby = (await host("discover")).host.value;
-            const computer = nearby.find((c) => c.fingerprint === peer);
-            if (computer) {
-                const controlAddress = new URL(`http://${computer.control}`);
-                const usbAddress = new URL(`http://${computer.usb}`);
-                contact = {
-                    ...contact,
-                    address: controlAddress.hostname,
-                    usbAddress: usbAddress.hostname,
-                    usbPort: Number(usbAddress.port),
-                    controlPort: Number(controlAddress.port),
-                };
-                contacts[peer] = contact;
-                save(PROFILE_KEY + profileIdentity, contacts);
-                fillRemoteAddress();
+            for (const computer of nearby
+                .filter((c) => c.fingerprint === peer)
+                .slice(0, MAX_REMOTE_CANDIDATES)) {
+                try {
+                    const controlAddress = new URL(
+                        `http://${computer.control}`,
+                    );
+                    const usbAddress = new URL(`http://${computer.usb}`);
+                    candidates.push({
+                        address: controlAddress.hostname,
+                        usbAddress: usbAddress.hostname,
+                        usbPort: Number(usbAddress.port),
+                        controlPort: Number(controlAddress.port),
+                        discovered: true,
+                    });
+                } catch {
+                    /* Invalid advertisements cannot remove the saved fallback. */
+                }
             }
         } catch {
-            /* The paired address remains usable when LAN discovery is unavailable. */
+            /* Discovery is advisory; explicit and saved addresses still work. */
         }
     }
-    const address = manual || contact?.address;
-    if (!address) {
+    if (manual || saved?.address)
+        candidates.push({
+            ...saved,
+            ...(manual ? { address: manual, usbAddress: manual } : {}),
+        });
+    if (!candidates.length) {
         $("remote-advanced").open = true;
         throw new Error(
             "Cannot find this computer. Open KnightBus on it and enable LAN discovery, or enter its IP under Advanced connection settings.",
         );
     }
-    return {
-        fingerprint: peer,
-        usb: destination(
-            manual || contact?.usbAddress || address,
-            contact?.usbPort ?? DEFAULT_USB_PORT,
-        ),
-        control: destination(
-            address,
-            contact?.controlPort ?? DEFAULT_CONTROL_PORT,
-        ),
-    };
+    let failure;
+    const attempted = new Set();
+    for (const candidate of candidates) {
+        try {
+            const fields = {
+                fingerprint: peer,
+                usb: destination(
+                    candidate.usbAddress || candidate.address,
+                    candidate.usbPort ?? DEFAULT_USB_PORT,
+                ),
+                control: destination(
+                    candidate.address,
+                    candidate.controlPort ?? DEFAULT_CONTROL_PORT,
+                ),
+            };
+            const key = JSON.stringify(fields);
+            if (attempted.has(key)) continue;
+            attempted.add(key);
+            // Import only selects a runtime. This check authenticates both exact
+            // destinations independently of the currently selected runtime.
+            await host("check_import", fields);
+            return { fields, candidate };
+        } catch (e) {
+            failure = e;
+        }
+    }
+    throw failure;
 }
 $("import").addEventListener("submit", (event) => {
     event.preventDefault();
     const peer = $("exporter-peer").value;
     act("Remote computer selected", async () => {
-        const fields = await remoteDestination(peer);
+        const { fields, candidate } = await remoteDestination(peer);
         if (
             status.role !== "importer" ||
             connectedPeer !== peer ||
@@ -1018,6 +1051,15 @@ $("import").addEventListener("submit", (event) => {
             await host("import", fields);
             connectedPeer = peer;
             connectedDestination = JSON.stringify(fields);
+        }
+        if (candidate.discovered) {
+            const { discovered, ...addresses } = candidate;
+            if (!contacts[peer] && Object.keys(contacts).length >= MAX_CONTACTS)
+                delete contacts[Object.keys(contacts)[0]];
+            // An advertised name is never promoted by authenticating its address.
+            contacts[peer] = { ...contacts[peer], ...addresses };
+            save(PROFILE_KEY + profileIdentity, contacts);
+            fillRemoteAddress();
         }
         await refresh(true);
     });

@@ -186,6 +186,7 @@ operations and their remaining fields are:
 | `revoke` | `fingerprint` |
 | `export` | `registry`, `usb`, `control`, `capture`: bool, `storage_unmounted`: bool, optional `announce`: bool (default false) |
 | `check_export` | `usb`, `control`; validate an already prepared export without capture |
+| `check_import` | `fingerprint`, `usb`, `control`; authenticate both candidate endpoints as the enrolled peer without selecting a role or attaching devices |
 | `import` | `fingerprint`, `usb`, `control` |
 | `lease_import` | `fingerprint`, `usb`, `control`, `token`: nonzero decimal string, `ttl_ms`: integer |
 | `renew_import` | `token`, `ttl_ms` |
@@ -495,3 +496,11 @@ for Rust thread-local cleanup. Distribute both
 `knightbus.h` and `knightbus.hpp` when supplying SDK headers. Raw and activity SDK
 service calls are paced centrally against the IPC request limit; applications
 should not add fixed sleeps or automatically retry failed mutations.
+
+Discovery addresses and names are unverified hints. `check_import` authenticates
+both supplied endpoints against the exact enrolled fingerprint, without selecting
+a runtime or capturing a device. A successful `import` alone does not establish
+that identity. The desktop tries bounded discovered alternatives and the saved
+address, and saves discovered addresses only after `check_import` succeeds.
+Advertised names are not promoted to trusted names by that check. Explicit manual
+addresses bypass discovery, including when the hint set is full.
