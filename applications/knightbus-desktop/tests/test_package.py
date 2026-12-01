@@ -172,7 +172,7 @@ class PackageTests(unittest.TestCase):
                                   (ROOT / "applications/knightbusd/src/launcher.c").read_text(), re.MULTILINE))
         for native, shared in (("DAEMON_PATH", "DAEMON_FILE"), ("OWNER_PATH", "OWNER_FILE"),
                                ("STATE_PATH", "IDENTITY_DIR"), ("LOG_PATH", "LOG_FILE"),
-                               ("ENDPOINT_PATH", "CONTROL_ENDPOINT")):
+                               ("ENDPOINT_PATH", "CONTROL_ENDPOINT"), ("LOG_DIRECTORY", "STATE_DIR")):
             self.assertEqual(launcher[native], paths[shared], native)
 
     @unittest.skipUnless(platform.system() == "Darwin", "macOS launcher")
@@ -188,6 +188,18 @@ class PackageTests(unittest.TestCase):
             if os.geteuid() != 0:
                 for arguments in ([], ["--check"]):
                     self.assertEqual(subprocess.run([launcher, *arguments]).returncode, no_permission)
+
+    @unittest.skipUnless(platform.system() == "Darwin", "macOS launcher")
+    def test_launcher_log_retains_recent_output_without_a_process_file_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            executable = root / "launcher-log-test"
+            logs = root / "logs"
+            logs.mkdir(mode=0o700)
+            subprocess.run(["clang", "-Wall", "-Wextra", "-Werror",
+                            str(ROOT / "applications/knightbusd/tests/launcher_log.c"),
+                            "-o", str(executable)], check=True)
+            subprocess.run([str(executable), str(logs)], check=True, timeout=10)
 
     def test_pinned_files_and_source_are_required_before_signature_verification(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -104,6 +104,8 @@ jobs:
       - run: cargo +1.88.0 fmt --manifest-path applications/knightbus-desktop/Cargo.toml --check
       - run: cargo +1.88.0 clippy --manifest-path applications/knightbus-desktop/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo +1.88.0 test --manifest-path applications/knightbus-desktop/Cargo.toml --locked
+      - name: Native packaging and launcher regressions
+        run: python -m unittest discover -s applications/knightbus-desktop/tests -p "test_*.py"
       - name: Windows installation recovery checks
         if: runner.os == 'Windows'
         shell: powershell

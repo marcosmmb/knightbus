@@ -258,3 +258,13 @@ lock. Do not remove it while any importer is running. The driver bootstrap uses
 bounded concurrent loopback candidates with separate deadlines and accepts only
 the random import token issued for that attach. Other administrators remain
 inside the machine's trust boundary.
+
+The macOS root launcher sends daemon stdout/stderr to a dedicated pipe reader.
+It retains `service.log` and `service.log.1`, each limited to 8 MiB, under the
+root-owned state directory. Rotation preserves recent output across starts and
+uses one persistent lock record for concurrent launchers. Log files reject
+symlinks, hard links and non-owner access. A busy lock or unavailable log storage
+causes records to be dropped while the pipe continues draining; aggregate dropped
+bytes are reported through the OS log at most once per minute, with a final report
+on shutdown. The launcher imposes no regular-file size limit on identity or other
+daemon writes.
