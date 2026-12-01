@@ -21,6 +21,10 @@ const MAX_CONNECTIONS: usize = 32;
 // Bound listener work independently from the number of active forwarding workers.
 const ACCEPT_BATCH: usize = 16;
 const MANAGEMENT_RESERVE: usize = 2;
+// Only ticket-backed waiting connections may occupy workers; one per peer
+// preserves room for another enrolled peer while a sender withholds its ticket.
+const MAX_WAITING_USB: usize = 8;
+const MAX_WAITING_USB_PER_PEER: usize = 1;
 const MAX_LINKS_PER_PEER: usize = MAX_PEER_CONTROL_LINKS;
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const LEASE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -92,10 +96,54 @@ struct Link {
 }
 struct State {
     peers: Peers,
+    waiting_usb: BTreeMap<PeerId, usize>,
     links: BTreeMap<u64, Link>,
     next: u64,
 }
+struct UsbAdmission<'a> {
+    state: &'a Mutex<State>,
+    peer: PeerId,
+}
+impl Drop for UsbAdmission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(count) = state.waiting_usb.get_mut(&self.peer) {
+                *count -= 1;
+                if *count == 0 {
+                    state.waiting_usb.remove(&self.peer);
+                }
+            }
+        }
+    }
+}
 impl State {
+    fn reserve_usb(&mut self, peer: PeerId) -> Result<()> {
+        if !self.peers.contains(peer) {
+            return Err(Error::Denied);
+        }
+        let waiting = self.waiting_usb.get(&peer).copied().unwrap_or(0);
+        let tickets = self
+            .links
+            .values()
+            .filter(|link| {
+                link.peer == peer
+                    && link.ticket.is_some()
+                    && link.issued.elapsed() < TIMEOUT
+                    && link.lease.check().is_ok()
+            })
+            .count();
+        if waiting >= tickets {
+            return Err(Error::Denied);
+        }
+        if waiting >= MAX_WAITING_USB_PER_PEER
+            || self.waiting_usb.values().sum::<usize>() >= MAX_WAITING_USB
+        {
+            return Err(Error::Exhausted);
+        }
+        self.waiting_usb.insert(peer, waiting + 1);
+        Ok(())
+    }
+
     fn open_link(
         &mut self,
         peer: PeerId,
@@ -195,6 +243,7 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             identity,
             state: Mutex::new(State {
                 peers,
+                waiting_usb: BTreeMap::new(),
                 links: BTreeMap::new(),
                 next: 0,
             }),
@@ -454,7 +503,17 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             }
         }
     }
-    fn usb(&self, stream: Stream) -> Result<()> {
+    fn admit_usb(&self, peer: PeerId) -> Result<UsbAdmission<'_>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .reserve_usb(peer)?;
+        Ok(UsbAdmission {
+            state: &self.state,
+            peer,
+        })
+    }
+    fn usb(&self, stream: Stream, admission: UsbAdmission<'_>) -> Result<()> {
         let caller = stream.caller().ok_or(Error::Denied)?;
         let mut wire = Framed::new(stream)?;
         let ticket = wire.receive(TIMEOUT)?.ok_or(Error::Deadline)?;
@@ -463,6 +522,7 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             .lock()
             .map_err(|_| Error::Internal)?
             .consume_ticket(caller.peer, &ticket)?;
+        drop(admission);
         self.record(AuditKind::DataConnected, Some(caller.peer), None);
         let budget = {
             let mut budgets = self.peer_budgets.lock().map_err(|_| Error::Internal)?;
@@ -537,7 +597,6 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                         });
                     }));
                 }
-                let capacity = (MAX_CONNECTIONS - MANAGEMENT_RESERVE).saturating_sub(workers.len());
                 let peers = self
                     .state
                     .lock()
@@ -557,13 +616,26 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                     handshakes.advance(listeners.poll.registry(), &peers);
                 self.anonymous_failures
                     .fetch_add(failures, Ordering::Relaxed);
-                for (channel, stream) in authenticated.into_iter().take(capacity) {
-                    workers.push(scope.spawn(move || {
-                        let _ = match channel {
-                            Channel::Usb => self.usb(stream),
-                            Channel::Control => self.control(stream),
-                        };
-                    }));
+                for (channel, stream) in authenticated {
+                    if workers.len() >= MAX_CONNECTIONS - MANAGEMENT_RESERVE {
+                        break;
+                    }
+                    match channel {
+                        Channel::Usb => {
+                            let Some(caller) = stream.caller() else {
+                                continue;
+                            };
+                            let Ok(admission) = self.admit_usb(caller.peer) else {
+                                continue;
+                            };
+                            workers.push(scope.spawn(move || {
+                                let _ = self.usb(stream, admission);
+                            }));
+                        }
+                        Channel::Control => workers.push(scope.spawn(move || {
+                            let _ = self.control(stream);
+                        })),
+                    }
                 }
             }
             self.shutdown();

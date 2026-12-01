@@ -112,6 +112,7 @@ fn links_require_pairing_and_respect_the_per_peer_limit() {
     let peer = identity.peer();
     let mut state = State {
         peers: Peers::default(),
+        waiting_usb: BTreeMap::new(),
         links: BTreeMap::new(),
         next: 0,
     };
@@ -179,6 +180,7 @@ fn tickets_are_peer_bound_expiring_and_consumed_once() {
     }
     let mut state = State {
         peers,
+        waiting_usb: BTreeMap::new(),
         links: BTreeMap::new(),
         next: 1,
     };
@@ -285,5 +287,102 @@ fn completion_scheduler_progresses_while_admission_state_is_locked() {
         drop(admission);
         host.shutdown();
         worker.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn usb_waiting_reservations_are_ticket_backed_peer_fair_and_released_on_drop() {
+    let identity = Identity::generate().unwrap();
+    let other = Identity::generate().unwrap();
+    let mut peers = Peers::default();
+    for peer in [&identity, &other] {
+        peers
+            .pair(peer.certificate().to_vec(), peer.peer())
+            .unwrap();
+    }
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(knightbus_core::exporter::Group::default())
+    })
+    .unwrap();
+    let host = Host::new(engine, Identity::generate().unwrap(), peers);
+    assert!(matches!(
+        host.admit_usb(identity.peer()),
+        Err(Error::Denied)
+    ));
+    for peer in [identity.peer(), other.peer()] {
+        host.state
+            .lock()
+            .unwrap()
+            .open_link(peer, [42; TICKET_BYTES], Arc::new(Lease::new()))
+            .unwrap();
+    }
+    let first = host.admit_usb(identity.peer()).unwrap();
+    assert!(host.admit_usb(identity.peer()).is_err());
+    let second = host.admit_usb(other.peer()).unwrap();
+    drop(first);
+    let retry = host.admit_usb(identity.peer()).unwrap();
+    host.state
+        .lock()
+        .unwrap()
+        .consume_ticket(identity.peer(), &[42; TICKET_BYTES])
+        .unwrap();
+    drop(retry);
+    assert!(matches!(
+        host.admit_usb(identity.peer()),
+        Err(Error::Denied)
+    ));
+    drop(second);
+    assert!(host.state.lock().unwrap().waiting_usb.is_empty());
+}
+
+#[test]
+fn host_rejects_ticketless_authenticated_usb_before_allocating_a_worker() {
+    let server = Identity::generate().unwrap();
+    let peer = Identity::generate().unwrap();
+    let server_id = server.peer();
+    let mut peers = Peers::default();
+    for identity in [&server, &peer] {
+        peers
+            .pair(identity.certificate().to_vec(), identity.peer())
+            .unwrap();
+    }
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(knightbus_core::exporter::Group::default())
+    })
+    .unwrap();
+    let host = Host::new(engine, server, peers.clone());
+    let usb = TcpListener::bind("127.0.0.1:0").unwrap();
+    let usb_address = usb.local_addr().unwrap();
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let control_address = control.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(|| host.run(usb, control, None, None));
+        // A ticketless authenticated stream closes immediately, rather than
+        // waiting for the normal ticket receive timeout in a worker.
+        let stream = Stream::connect(
+            TcpStream::connect(usb_address).unwrap(),
+            &peer,
+            &peers,
+            server_id,
+            Channel::Usb,
+            TIMEOUT,
+        )
+        .unwrap();
+        let mut wire = Framed::new(stream).unwrap();
+        let result = wire.receive(TIMEOUT);
+        let remote = Remote::connect(
+            TcpStream::connect(control_address).unwrap(),
+            &peer,
+            &peers,
+            server_id,
+        );
+        let waiting = host.state.lock().unwrap().waiting_usb.len();
+        let management_admitted = remote.is_ok();
+        host.shutdown();
+        drop(remote);
+        runner.join().unwrap().unwrap();
+        assert!(matches!(result, Err(Error::Unavailable)));
+        assert_eq!(waiting, 0);
+        assert!(management_admitted);
     });
 }
