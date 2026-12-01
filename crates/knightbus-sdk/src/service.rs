@@ -10,7 +10,10 @@ use knightbus_transport::security::{self, Store};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,12 +22,15 @@ const CAPACITY_POLL: Duration = Duration::from_millis(20);
 const BROWSE_DURATION: Duration = Duration::from_secs(2);
 
 const HEX_DIGITS_PER_BYTE: usize = 2;
+mod mutation;
+use mutation::Mutations;
 
 #[derive(Clone)]
 struct Selection {
     runtime: Runtime,
     config: Configuration,
     lease: Option<ImportLease>,
+    retiring: Arc<AtomicBool>,
     /// Service IDs map only to subscriptions in this runtime, including across clones.
     subscriptions: Arc<Mutex<BTreeMap<u64, u64>>>,
 }
@@ -32,7 +38,7 @@ struct Selection {
 #[derive(Clone)]
 struct ImportLease {
     token: u64,
-    expires: u64,
+    expires: Arc<AtomicU64>,
 }
 impl ImportLease {
     fn new(token: &str, ttl_ms: u64, now: u64) -> Result<Self> {
@@ -42,13 +48,32 @@ impl ImportLease {
         }
         Ok(Self {
             token,
-            expires: now.saturating_add(ttl_ms),
+            expires: Arc::new(AtomicU64::new(now.saturating_add(ttl_ms))),
         })
     }
     fn owns(&self, token: &str) -> Result<()> {
         if crate::config::number(token)? != self.token {
             return Err(Error::Denied);
         }
+        Ok(())
+    }
+    fn expired(&self, now: u64) -> bool {
+        now >= self.expires.load(Ordering::Acquire)
+    }
+    fn expire(&self, now: u64) -> bool {
+        self.expires
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |expires| {
+                (now >= expires).then_some(0)
+            })
+            .is_ok()
+    }
+    fn renew(&self, replacement: &Self, now: u64) -> Result<()> {
+        let expires = replacement.expires.load(Ordering::Acquire);
+        self.expires
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+                (now < previous).then_some(expires)
+            })
+            .map_err(|_| Error::State)?;
         Ok(())
     }
 }
@@ -66,7 +91,8 @@ pub struct Service {
     driver: Option<host::DriverStatus>,
     epoch: u64,
     selected: Mutex<Option<Selection>>,
-    selection_changes: Mutex<()>,
+    selection_changes: Mutations,
+    enrollment_revision: AtomicU64,
     subscription: Mutex<u64>,
     stop: Cancellation,
     #[cfg(feature = "mdns")]
@@ -87,7 +113,8 @@ impl Service {
             driver: driver_status(),
             epoch: security::epoch()?,
             selected: Mutex::new(None),
-            selection_changes: Mutex::new(()),
+            selection_changes: Mutations::default(),
+            enrollment_revision: AtomicU64::new(0),
             subscription: Mutex::new(0),
             stop: Cancellation::default(),
             #[cfg(feature = "mdns")]
@@ -159,11 +186,11 @@ impl Service {
                     | host::Request::ReleaseImport { .. }
                     | host::Request::Clear
                     | host::Request::Revoke { .. }
+                    | host::Request::Pair { .. }
             );
             let _change = changes_selection
-                .then(|| self.selection_changes.lock())
-                .transpose()
-                .map_err(|_| Error::Internal)?;
+                .then(|| self.selection_changes.enter())
+                .transpose()?;
             if self.clock.elapsed().as_millis() as u64 >= deadline {
                 return Err(Error::Deadline);
             }
@@ -173,6 +200,20 @@ impl Service {
                 *self.selected.lock().map_err(|_| Error::Internal)? = selected;
             }
             return result;
+        }
+        // Read certificates before reserving mutation admission. A concurrent
+        // in-process enrollment change invalidates this observation below.
+        let revision = self.enrollment_revision.load(Ordering::Acquire);
+        if let Command::Authorize {
+            peer, allow: true, ..
+        }
+        | Command::LeaseGrant { peer, .. }
+        | Command::RenewGrant { peer, .. } = &command
+            && !Store::open_enrollment(&self.state)?
+                .peers()?
+                .contains(*peer)
+        {
+            return Err(Error::Denied);
         }
         // Admission and permission changes must finish before a selection can
         // be cleared or a peer revoked. Keep read-only queries independent.
@@ -185,22 +226,13 @@ impl Service {
                 | Command::Unshare(_)
                 | Command::Attach(_)
         )
-        .then(|| self.selection_changes.lock())
-        .transpose()
-        .map_err(|_| Error::Internal)?;
+        .then(|| self.selection_changes.enter())
+        .transpose()?;
         if self.clock.elapsed().as_millis() as u64 >= deadline {
             return Err(Error::Deadline);
         }
-        if let Command::Authorize {
-            peer, allow: true, ..
-        }
-        | Command::LeaseGrant { peer, .. }
-        | Command::RenewGrant { peer, .. } = &command
-            && !Store::open_enrollment(&self.state)?
-                .peers()?
-                .contains(*peer)
-        {
-            return Err(Error::Denied);
+        if _change.is_some() && revision != self.enrollment_revision.load(Ordering::Acquire) {
+            return Err(Error::Exhausted);
         }
         let selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
         let Some(selection) = selected.as_ref() else {
@@ -210,12 +242,24 @@ impl Service {
                 _ => Err(Error::State),
             };
         };
+        if selection.retiring.load(Ordering::Acquire)
+            && matches!(
+                command,
+                Command::Attach(_)
+                    | Command::Authorize { allow: true, .. }
+                    | Command::LeaseGrant { .. }
+                    | Command::RenewGrant { .. }
+            )
+        {
+            return Err(Error::State);
+        }
         let now = self.clock.elapsed().as_millis() as u64;
         if selection
             .lease
             .as_ref()
-            .is_some_and(|lease| now >= lease.expires)
+            .is_some_and(|lease| lease.expire(now))
         {
+            selection.retiring.store(true, Ordering::Release);
             selection.runtime.shutdown();
             if matches!(command, Command::Attach(_)) {
                 return Err(Error::State);
@@ -350,12 +394,14 @@ impl Service {
                     unhex(&certificate)?,
                     security::parse_fingerprint(&fingerprint)?,
                 )?;
+                self.enrollment_revision.fetch_add(1, Ordering::Release);
                 Ok(Reply::Done)
             }
             host::Request::Revoke { fingerprint } => {
                 let peer = security::parse_fingerprint(&fingerprint)?;
                 self.pairing.lock().map_err(|_| Error::Internal)?.take();
                 store.revoke(peer)?;
+                self.enrollment_revision.fetch_add(1, Ordering::Release);
                 // Push revocation to all live sessions without waiting for disk polling.
                 if let Some(selection) = selected.as_ref() {
                     selection.runtime.revoke(peer)?;
@@ -387,6 +433,9 @@ impl Service {
                     },
                 };
                 if let Some(selection) = selected.as_ref() {
+                    if selection.retiring.load(Ordering::Acquire) {
+                        return Err(Error::State);
+                    }
                     // Keep the listener pair, permissions and active native workers.
                     if !matches!(selection.config.role, Role::Exporter { .. })
                         || selection.config.usb != config.usb
@@ -454,17 +503,18 @@ impl Service {
                 let selection = selected.as_mut().ok_or(Error::NotFound)?;
                 let lease = selection.lease.as_mut().ok_or(Error::Denied)?;
                 lease.owns(&token)?;
-                if now >= lease.expires || selection.runtime.stopped() {
+                if selection.runtime.stopped() {
                     return Err(Error::State);
                 }
-                *lease = replacement;
+                lease.renew(&replacement, now)?;
                 Ok(Reply::Done)
             }
             host::Request::ReleaseImport { token } => {
                 if let Some(selection) = selected.as_mut() {
                     let lease = selection.lease.as_mut().ok_or(Error::Denied)?;
                     lease.owns(&token)?;
-                    lease.expires = 0;
+                    lease.expires.store(0, Ordering::Release);
+                    selection.retiring.store(true, Ordering::Release);
                     selection.runtime.shutdown();
                 }
                 Ok(Reply::Done)
@@ -643,6 +693,7 @@ impl Service {
             runtime: Runtime::start(&config)?,
             config,
             lease: None,
+            retiring: Arc::new(AtomicBool::new(false)),
             subscriptions: Default::default(),
         });
         Ok(Reply::Done)
@@ -667,7 +718,13 @@ impl Service {
             } else {
                 return Err(Error::Internal);
             }
+            s.retiring.store(true, Ordering::Release);
             s.runtime.shutdown();
+            // Retain the stopped selection while native cleanup progresses. A
+            // caller may retry Clear; no request waits inside a native join.
+            if !s.runtime.finished()? {
+                return Err(Error::Exhausted);
+            }
             s.runtime.join()?;
         }
         *selected = None;
@@ -675,18 +732,28 @@ impl Service {
     }
     /// Expire abandoned activities even when no management connection remains.
     fn retire_import(&self) -> Result<()> {
-        let Ok(_change) = self.selection_changes.try_lock() else {
-            return Ok(());
-        };
-        let mut selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
+        let selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
         let now = self.clock.elapsed().as_millis() as u64;
         if let Some(selection) = selected.as_ref()
             && selection
                 .lease
                 .as_ref()
-                .is_some_and(|lease| now >= lease.expires)
+                .is_some_and(|lease| lease.expire(now))
         {
+            selection.retiring.store(true, Ordering::Release);
             selection.runtime.shutdown();
+            let Ok(_change) = self.selection_changes.enter() else {
+                return Ok(());
+            };
+            // Another transition may have finished between the snapshot and
+            // admission. Re-read the current owner before retiring anything.
+            let mut selected = self.selected.lock().map_err(|_| Error::Internal)?.clone();
+            let Some(selection) = selected
+                .as_ref()
+                .filter(|s| s.lease.as_ref().is_some_and(|lease| lease.expired(now)))
+            else {
+                return Ok(());
+            };
             // Cancellation and closed sessions do not imply that the worker has exited.
             // Keep the listener responsive while it finishes native cleanup.
             if !selection.runtime.finished()? {

@@ -183,6 +183,12 @@ never grants device access. Runtime device grants remain core Authorize/Unshare
 operations. Setup exposes neither private key material nor arbitrary filesystem
 paths. Role selection uses the service's own identity directory and cannot spawn
 programs or install drivers. Clear refuses active/draining/quarantined sessions.
+Selection and authorization mutations reserve one transition slot. A concurrent
+mutation returns Exhausted immediately; it does not occupy an IPC worker waiting
+for another request. Clear requests shutdown only after sessions are closed, and
+returns Exhausted while the background worker is retiring. Retry Clear to finish;
+the retiring selection remains reserved and rejects new attachment/grant work.
+Import lease expiry still cancels its runtime while another mutation is running.
 
 The service's monotonic clock is independent of its selected native host. It
 translates remaining deadlines before forwarding an existing control command.
