@@ -73,8 +73,12 @@ needed for initial setup or repair. Existing pairings are preserved.
 
 If the Mac's desktop identity uses Keychain protection, capture setup reads it
 in your login session before requesting administrator installation. Setup uses
-a temporary owner-only credential snapshot and removes it when the installer
-finishes. The installed helper keeps its own root-only identity file, so it can
+a temporary owner-only credential snapshot. The installer deletes its plaintext
+records as soon as the copied identity and pairings are verified; the app removes
+the remaining directory. On startup, the app removes marked snapshots abandoned
+by exited apps and installers. Active snapshots are protected by a shared lock;
+unmarked directories from older versions are not automatically deleted.
+The installed helper keeps its own root-only identity file, so it can
 start independently of your login Keychain. The original desktop identity stays
 protected, and its fingerprint and paired computers are preserved.
 

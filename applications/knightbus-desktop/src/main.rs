@@ -227,6 +227,10 @@ fn main() {
         return;
     }
     knightbus_sdk::core::diagnostics::stderr();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = knightbus_sdk::macos::IdentityTransfer::cleanup_stale() {
+        eprintln!("Installation snapshot cleanup failed: {error}");
+    }
     tauri::Builder::default()
         .manage(State::default())
         .manage(companion::Launcher::default())

@@ -46,35 +46,28 @@ fn snapshot(source: &Path, uid: u32, target: &Path, expected: &str) -> Result<()
     // Desktop resolves protected credentials under the installing account and
     // passes IdentityTransfer's private snapshot. Never copy a user-Keychain
     // reference into root state: the helper cannot open that account's key.
-    let handle = File::from(
-        rustix::fs::open(
-            source,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| Error::Denied)?,
-    );
-    let metadata = handle.metadata().map_err(|_| Error::Denied)?;
-    if metadata.uid() != uid || metadata.mode() & NON_OWNER_ACCESS != 0 {
-        return Err(Error::Denied);
-    }
+    let source = knightbus_sdk::macos::TransferSource::open(source, uid)?;
+    let handle = source.directory();
     let directory = Directory::open(target)?;
-    for (index, entry) in fs::read_dir(source).map_err(|_| Error::Denied)?.enumerate() {
+    let mut count = 0;
+    for entry in rustix::fs::Dir::read_from(handle).map_err(|_| Error::Denied)? {
+        let entry = entry.map_err(|_| Error::Denied)?;
+        let name = entry.file_name().to_str().map_err(|_| Error::Invalid)?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let index = count;
+        count += 1;
         if index >= security::MAX_PEERS + IDENTITY_RECORDS {
             return Err(Error::Exhausted);
         }
-        let name = entry
-            .map_err(|_| Error::Denied)?
-            .file_name()
-            .into_string()
-            .map_err(|_| Error::Invalid)?;
         if name != "identity.bin" && name != "certificate.der" {
             security::parse_fingerprint(name.strip_prefix("peer-").ok_or(Error::Invalid)?)?;
         }
         let file = File::from(
             rustix::fs::openat(
-                &handle,
-                name.as_str(),
+                handle,
+                name,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             )
@@ -95,13 +88,14 @@ fn snapshot(source: &Path, uid: u32, target: &Path, expected: &str) -> Result<()
         if bytes.len() > MAX_STATE_FILE {
             return Err(Error::Exhausted);
         }
-        directory.create(&name, &bytes)?;
+        directory.create(name, &bytes)?;
     }
     let store = Store::open(target)?;
     if security::display_fingerprint(store.identity()?.peer()) != expected {
         return Err(Error::Denied);
     }
     store.peers()?;
+    source.remove_records()?;
     Ok(())
 }
 fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -291,7 +285,19 @@ mod tests {
         let transfer =
             knightbus_sdk::macos::IdentityTransfer::prepare(&source, &fingerprint).unwrap();
         let transfer_path = transfer.path().to_owned();
+        let wrong = parent.join("wrong-identity");
+        assert_eq!(
+            snapshot(
+                transfer.path(),
+                uid,
+                &wrong,
+                &security::display_fingerprint(peer.peer())
+            ),
+            Err(Error::Denied)
+        );
+        assert!(transfer.path().join("identity.bin").exists());
         snapshot(transfer.path(), uid, &target, &fingerprint).unwrap();
+        assert!(!transfer.path().join("identity.bin").exists());
         drop(transfer);
         assert!(!transfer_path.exists());
         let copied = Store::open(&target).unwrap();
