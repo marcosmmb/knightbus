@@ -161,6 +161,17 @@ fn start(directory: &Path, daemon: &Path, child: &mut Option<Child>) -> Result<V
         std::thread::sleep(CONTROL_POLL_INTERVAL);
     }
 }
+#[cfg(target_os = "macos")]
+pub(crate) fn restore(directory: &Path, daemon: &Path) -> Result<(), String> {
+    let mut child = None;
+    let result = start(directory, daemon, &mut child).map(|_| ());
+    if let Some(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    result
+}
 #[tauri::command]
 pub async fn start_service(
     app: tauri::AppHandle,

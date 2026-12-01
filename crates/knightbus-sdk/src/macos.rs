@@ -26,6 +26,28 @@ pub const CONTROL_ENDPOINT: &str = "/var/run/knightbus/control";
 pub const LEGACY_LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/io.knightbus.daemon.plist";
 /// System-domain label used to stop the previous launchd service.
 pub const LEGACY_LAUNCHD_LABEL: &str = "system/io.knightbus.daemon";
+/// Signing identifiers shared with the product packager.
+pub const DAEMON_IDENTIFIER: &str = "io.knightbus.daemon";
+/// Signing identifier of the restricted launcher.
+pub const LAUNCHER_IDENTIFIER: &str = "io.knightbus.launcher";
+
+/// The expected executable role, independent of its temporary filename.
+#[derive(Clone, Copy)]
+pub enum Helper {
+    /// Network service executable.
+    Daemon,
+    /// Restricted setuid launcher.
+    Launcher,
+}
+impl Helper {
+    /// Identifier assigned explicitly during packaging.
+    pub fn identifier(self) -> &'static str {
+        match self {
+            Self::Daemon => DAEMON_IDENTIFIER,
+            Self::Launcher => LAUNCHER_IDENTIFIER,
+        }
+    }
+}
 
 /// Short-lived owner-only credentials for the root installer's validated copy.
 /// Resolve the user's Keychain in the GUI login session, never in the root helper.
@@ -79,10 +101,14 @@ impl Drop for IdentityTransfer {
 /// Literal `codesign -R` argument pinned when the applications were built.
 /// Unsigned development builds cannot install or execute privileged helpers.
 #[cfg(target_os = "macos")]
-pub fn helper_requirement() -> crate::core::Result<String> {
+pub fn helper_requirement(helper: Helper) -> crate::core::Result<String> {
+    requirement(option_env!("KNIGHTBUS_TEAM_ID").unwrap_or_default(), helper)
+}
+
+#[cfg(target_os = "macos")]
+fn requirement(team: &str, helper: Helper) -> crate::core::Result<String> {
     use crate::core::Error;
     const TEAM_ID_LENGTH: usize = 10;
-    let team = option_env!("KNIGHTBUS_TEAM_ID").ok_or(Error::Denied)?;
     if team.len() != TEAM_ID_LENGTH
         || !team
             .bytes()
@@ -92,15 +118,16 @@ pub fn helper_requirement() -> crate::core::Result<String> {
     }
     // Without the leading '=', codesign treats this argument as a filename.
     Ok(format!(
-        "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
+        "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\" and identifier \"{}\"",
+        helper.identifier()
     ))
 }
 
 /// Verify a release helper against the Team ID pinned when the applications were built.
 #[cfg(target_os = "macos")]
-pub fn verify_helper(path: &std::path::Path) -> crate::core::Result<()> {
+pub fn verify_helper(path: &std::path::Path, helper: Helper) -> crate::core::Result<()> {
     use crate::core::Error;
-    let requirement = helper_requirement()?;
+    let requirement = helper_requirement(helper)?;
     let status = std::process::Command::new("/usr/bin/codesign")
         .args([
             "--verify",
@@ -116,5 +143,22 @@ pub fn verify_helper(path: &std::path::Path) -> crate::core::Result<()> {
         Ok(())
     } else {
         Err(Error::Denied)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_roles_require_distinct_identifiers_and_a_valid_team() {
+        let daemon = requirement("AAAAAAAAAA", Helper::Daemon).unwrap();
+        let launcher = requirement("AAAAAAAAAA", Helper::Launcher).unwrap();
+        assert!(daemon.contains(&format!("identifier \"{DAEMON_IDENTIFIER}\"")));
+        assert!(launcher.contains(&format!("identifier \"{LAUNCHER_IDENTIFIER}\"")));
+        assert_ne!(daemon, launcher);
+        for team in ["", "aaaaaaaaaa", "AAAAAAAAA\"", "AAAAAAAAAAA"] {
+            assert!(requirement(team, Helper::Daemon).is_err());
+        }
     }
 }

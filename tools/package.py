@@ -20,6 +20,16 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package
 MACOS_MINIMUM = "13.0"
 DRIVER_FILES = tuple(windows_driver.DRIVER_HASHES)
 
+def helper_identifier(name):
+    constant = {"knightbusd": "DAEMON_IDENTIFIER", "knightbus-launcher": "LAUNCHER_IDENTIFIER"}.get(name)
+    if constant is None:
+        return []
+    definitions = (ROOT / "crates/knightbus-sdk/src/macos.rs").read_text()
+    identifier = re.search(rf'^pub const {constant}: &str = "([a-z0-9.]+)";', definitions, re.MULTILINE)
+    if not identifier:
+        raise ValueError("Missing helper signing identifier")
+    return ["--identifier", identifier[1]]
+
 def verify_driver(source):
     windows_driver.verify(source)
 
@@ -83,7 +93,7 @@ def main():
         env["KNIGHTBUS_TEAM_ID"] = args.team_id
     def sign(path):
         options = ["--options", "runtime", "--timestamp"] if args.sign else []
-        run("codesign", "--force", "--sign", args.sign or "-", *options, str(path))
+        run("codesign", "--force", "--sign", args.sign or "-", *options, *helper_identifier(path.name), str(path))
         run("codesign", "--verify", "--strict", "--all-architectures", str(path))
     def sign_windows(path):
         if args.windows_certificate:

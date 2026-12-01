@@ -4,7 +4,7 @@ use knightbus_sdk::{
     core::{Error, Result},
     ipc::private::Directory,
     macos::{
-        DAEMON_FILE, ENDPOINT_DIR, IDENTITY_DIR, LAUNCHER_FILE, LEGACY_LAUNCHD_LABEL,
+        DAEMON_FILE, ENDPOINT_DIR, Helper, IDENTITY_DIR, LAUNCHER_FILE, LEGACY_LAUNCHD_LABEL,
         LEGACY_LAUNCHD_PLIST, OWNER_FILE, PROGRAM_DIR, STATE_DIR,
     },
 };
@@ -121,8 +121,11 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
     }
     security::parse_fingerprint(expected)?;
     let source_program = std::env::current_exe().map_err(|_| Error::Unavailable)?;
-    knightbus_sdk::macos::verify_helper(&source_program)?;
-    knightbus_sdk::macos::verify_helper(&source_program.with_file_name("knightbus-launcher"))?;
+    knightbus_sdk::macos::verify_helper(&source_program, Helper::Daemon)?;
+    knightbus_sdk::macos::verify_helper(
+        &source_program.with_file_name("knightbus-launcher"),
+        Helper::Launcher,
+    )?;
     // An existing listener must be stopped through authenticated IPC first.
     if Path::new(SYSTEM_ENDPOINT).symlink_metadata().is_ok() {
         return Err(Error::State);
@@ -144,11 +147,17 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
         }
         result?;
     }
-    install_program(&source_program, Path::new(DAEMON_FILE), PROGRAM_MODE)?;
+    install_program(
+        &source_program,
+        Path::new(DAEMON_FILE),
+        PROGRAM_MODE,
+        Helper::Daemon,
+    )?;
     install_program(
         &source_program.with_file_name("knightbus-launcher"),
         Path::new(LAUNCHER_FILE),
         LAUNCHER_MODE,
+        Helper::Launcher,
     )?;
     if Command::new("/bin/launchctl")
         .args(["print", LEGACY_LAUNCHD_LABEL])
@@ -219,7 +228,7 @@ pub(super) fn restart(uid: u32) -> Result<()> {
     install(uid, state, &fingerprint)
 }
 
-fn install_program(source: &Path, target: &Path, mode: u32) -> Result<()> {
+fn install_program(source: &Path, target: &Path, mode: u32, helper: Helper) -> Result<()> {
     let name = target.file_name().ok_or(Error::Invalid)?.to_string_lossy();
     let staged = Path::new(PROGRAM_DIR).join(format!("{name}-install-{}", std::process::id()));
     // Clean up every unsuccessful staging path, including copy, sync and rename.
@@ -234,7 +243,7 @@ fn install_program(source: &Path, target: &Path, mode: u32) -> Result<()> {
         std::io::copy(&mut input, &mut output).map_err(|_| Error::Unavailable)?;
         output.sync_all().map_err(|_| Error::Unavailable)?;
         drop(output);
-        knightbus_sdk::macos::verify_helper(&staged)?;
+        knightbus_sdk::macos::verify_helper(&staged, helper)?;
         fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
             .map_err(|_| Error::Denied)?;
         fs::rename(&staged, target).map_err(|_| Error::Unavailable)

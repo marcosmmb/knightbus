@@ -895,7 +895,7 @@ $("share").addEventListener("submit", (event) => {
             status.storage_consent_ready === false
         ) {
             notice(
-                "macOS authorization is required to take control of USB devices.",
+                "macOS authorization is required. Setup restarts the service and clears prepared sharing settings. Paired computers are retained; active devices must be disconnected first.",
             );
             const endpoint = await invoke("enable_capture", {
                 endpoint: $("endpoint").value.trim(),

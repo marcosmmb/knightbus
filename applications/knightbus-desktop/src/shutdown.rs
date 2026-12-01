@@ -9,6 +9,21 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
 const STOP_POLL: Duration = Duration::from_millis(200);
 
+#[cfg(target_os = "macos")]
+pub(crate) fn finish_pending(endpoint: &Path) -> Result<(), String> {
+    let mut stopping = STOPPING
+        .lock()
+        .map_err(|_| "Service shutdown lock failed.")?;
+    if let Some((previous, pid)) = stopping.as_ref() {
+        if previous != endpoint {
+            return Err("A different service is still stopping.".into());
+        }
+        wait_stopped(*pid)?;
+        *stopping = None;
+    }
+    Ok(())
+}
+
 pub(crate) fn stop(endpoint: &Path) -> Result<(), String> {
     let mut stopping = STOPPING
         .lock()
@@ -36,10 +51,12 @@ pub(crate) fn stop(endpoint: &Path) -> Result<(), String> {
     if status.process_id == 0 || status.process_id == std::process::id() {
         return Err("Update the service before using Quit KnightBus.".into());
     }
+    // A lost reply can follow a committed shutdown. Keep the process to wait
+    // for even on IPC failure, so recovery cannot launch a competing service.
+    *stopping = Some((endpoint.to_owned(), status.process_id));
     client
         .request(Command::Shutdown, CONTROL_TIMEOUT_MS)
         .map_err(super::failure)?;
-    *stopping = Some((endpoint.to_owned(), status.process_id));
     drop(client);
     wait_stopped(status.process_id)?;
     *stopping = None;

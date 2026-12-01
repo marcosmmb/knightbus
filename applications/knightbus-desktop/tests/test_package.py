@@ -136,8 +136,15 @@ class PackageTests(unittest.TestCase):
                 (release / name).write_bytes(name.encode())
             output = root / "package.review"
             args = ["package.py", "--skip-build", "--output", str(output), "--target-dir", str(target)]
-            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Darwin"), patch.object(package, "run"):
+            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Darwin"), patch.object(package, "run") as command:
                 package.main()
+                for name in ("knightbusd", "knightbus-launcher"):
+                    calls = [call.args for call in command.call_args_list
+                             if call.args[:2] == ("codesign", "--force") and Path(call.args[-1]).name == name]
+                    self.assertEqual(len(calls), 2)  # standalone and bundled helper
+                    for call in calls:
+                        index = call.index("--identifier")
+                        self.assertEqual(list(call[index:index + 2]), package.helper_identifier(name))
             archive = Path(str(output) + ".zip")
             self.assertEqual(archive.with_suffix(".zip.sha256").read_text(),
                              f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
