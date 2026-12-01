@@ -1,6 +1,7 @@
 //! A single deadline and cancellation signal for a multi-step network operation.
 use knightbus_core::{Error, Result};
 use std::{
+    io,
     net::{SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
@@ -51,6 +52,20 @@ impl<'a> Operation<'a> {
             remaining
         })
     }
+    /// Interrupted waits retry against the original operation deadline and
+    /// cancellation signal, never a renewed relative timeout.
+    pub(crate) fn poll(&self, poll: &mut mio::Poll, events: &mut mio::Events) -> Result<()> {
+        self.poll_with(|duration| poll.poll(events, Some(duration)))
+    }
+    fn poll_with(&self, mut poll: impl FnMut(Duration) -> io::Result<()>) -> Result<()> {
+        loop {
+            match poll(self.wait()?) {
+                Ok(()) => return self.check(),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Error::Unavailable),
+            }
+        }
+    }
     /// Connect without blocking the worker for the OS's TCP timeout.
     pub fn connect(&self, address: SocketAddr) -> Result<TcpStream> {
         self.check()?;
@@ -61,8 +76,7 @@ impl<'a> Operation<'a> {
             .register(&mut socket, mio::Token(0), mio::Interest::WRITABLE)
             .map_err(|_| Error::Unavailable)?;
         loop {
-            poll.poll(&mut events, Some(self.wait()?))
-                .map_err(|_| Error::Unavailable)?;
+            self.poll(&mut poll, &mut events)?;
             self.check()?;
             if socket
                 .take_error()
@@ -78,5 +92,63 @@ impl<'a> Operation<'a> {
                 return Ok(socket.into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    const TEST_TIMEOUT: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn interrupted_polls_retry_without_renewing_the_deadline() {
+        let operation = Operation::until(Instant::now() + TEST_TIMEOUT);
+        let mut waits = Vec::new();
+        assert_eq!(
+            operation.poll_with(|duration| {
+                waits.push(duration);
+                if waits.len() < 3 {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            }),
+            Ok(())
+        );
+        assert_eq!(waits.len(), 3);
+        assert!(waits.windows(2).all(|pair| pair[1] <= pair[0]));
+
+        let operation = Operation::until(Instant::now() + TEST_TIMEOUT);
+        let mut calls = 0;
+        assert_eq!(
+            operation.poll_with(|duration| {
+                calls += 1;
+                std::thread::sleep(duration);
+                Err(io::ErrorKind::Interrupted.into())
+            }),
+            Err(Error::Deadline)
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn interrupted_polls_still_observe_cancellation_and_real_failures() {
+        let calls = Cell::new(0);
+        let cancelled = || calls.get() == 2;
+        let operation = Operation::new(Instant::now() + TEST_TIMEOUT, &cancelled);
+        assert_eq!(
+            operation.poll_with(|_| {
+                calls.set(calls.get() + 1);
+                Err(io::ErrorKind::Interrupted.into())
+            }),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(calls.get(), 2);
+        let operation = Operation::until(Instant::now() + TEST_TIMEOUT);
+        assert_eq!(
+            operation.poll_with(|_| Err(io::ErrorKind::BrokenPipe.into())),
+            Err(Error::Unavailable)
+        );
     }
 }

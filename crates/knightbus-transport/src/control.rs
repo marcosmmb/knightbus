@@ -173,9 +173,17 @@ impl Framed {
                 .map_err(|_| Error::Unavailable)?;
             self.interest = interest;
         }
-        self.poll
-            .poll(&mut self.events, Some(duration))
-            .map_err(|_| Error::Unavailable)?;
+        let deadline = Instant::now().checked_add(duration).ok_or(Error::Invalid)?;
+        match Operation::until(deadline).poll(&mut self.poll, &mut self.events) {
+            Ok(()) => {}
+            // This is a housekeeping slice, not the enclosing frame's deadline.
+            // Clear possibly stale readiness after an interrupted expired slice.
+            Err(Error::Deadline) => {
+                self.events.clear();
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
         Ok(self
             .events
             .iter()

@@ -177,8 +177,7 @@ impl Stream {
             poll.registry()
                 .reregister(&mut stream.socket, SOCKET, interests)
                 .map_err(|_| Error::Unavailable)?;
-            poll.poll(&mut events, Some(operation.wait()?))
-                .map_err(|_| Error::Unavailable)?;
+            operation.poll(&mut poll, &mut events)?;
         }
         operation.check()?;
         stream.caller = Some(peers.verify(stream.tls.as_ref().unwrap(), channel)?);
