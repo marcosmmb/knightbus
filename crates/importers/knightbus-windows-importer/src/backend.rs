@@ -250,6 +250,24 @@ impl<D: Driver> importer::Driver for Channel<D> {
     // not bounded by KnightBus's userspace admission budget.
     const NATIVE_BYTES: usize = size_of::<Self>() + MAX_QUEUED * size_of::<Queued>();
     const SCRATCH_BYTES: usize = MAX_MESSAGE;
+    const ATTACH_BYTES: usize = MAX_MESSAGE;
+    fn pending(
+        &mut self,
+        mask: u32,
+        _: &knightbus_core::topology::Topology,
+    ) -> Result<Option<importer::PendingRequest>> {
+        // snapshot has already admitted native frames to these bounded slots.
+        // The worker alone mutates this queue between pending and fetch.
+        Ok(self.slots.iter().enumerate().find_map(|(index, slot)| {
+            slot.as_ref()
+                .filter(|slot| mask & (1 << index) != 0 && !slot.cancelled && slot.bytes.is_some())
+                .map(|slot| importer::PendingRequest {
+                    token: Some(u64::from(slot.header.sequence)),
+                    bytes: slot.header.length as usize,
+                    packets: slot.header.packets,
+                })
+        }))
+    }
     fn attach(&mut self, descriptors: &DescriptorSet, budget: &Budget) -> Result<()> {
         CAPABILITIES.descriptors(descriptors)?;
         self.input = Some(budget.buffer(MAX_MESSAGE)?);
@@ -616,12 +634,32 @@ mod tests {
         channel.driver.incoming.push_back(input);
         let snapshot = channel.snapshot().unwrap();
         assert_eq!(snapshot.tokens[2], 7);
+        assert!(
+            channel
+                .pending(0, descriptors.topology())
+                .unwrap()
+                .is_none()
+        );
+        let pending = channel
+            .pending(u32::MAX, descriptors.topology())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (pending.token, pending.bytes, pending.packets),
+            (Some(7), 8, 0)
+        );
         let mut scratch = vec![0; MAX_MESSAGE];
         let r = channel
             .fetch(u32::MAX, descriptors.topology(), &mut scratch)
             .unwrap()
             .unwrap();
         assert_eq!((r.token, r.flags, r.setup), (7, 0, [0; 8]));
+        assert!(
+            channel
+                .pending(u32::MAX, descriptors.topology())
+                .unwrap()
+                .is_none()
+        );
         let header = channel.slots[2].as_ref().unwrap().header;
         channel
             .complete(7, &completion(&budget, header, &[1, 2, 3]), &mut scratch)

@@ -58,6 +58,16 @@ pub struct Snapshot {
     /// Native identity for each slot; zero means absent.
     pub tokens: [u64; SLOTS],
 }
+/// Allocation-free admission hint for the next eligible native request.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingRequest {
+    /// Exact native token when the driver can promise stable queue selection.
+    pub token: Option<u64>,
+    /// Maximum bytes returned by the immediately following fetch.
+    pub bytes: usize,
+    /// Maximum ISO entries returned by the immediately following fetch.
+    pub packets: usize,
+}
 /// Native importer operations, invoked only on the device worker.
 pub trait Driver: Send + 'static {
     /// Native feature and resource limits.
@@ -68,6 +78,18 @@ pub trait Driver: Send + 'static {
     const NATIVE_BYTES: usize;
     /// Required scratch bytes, including native encoding overhead.
     const SCRATCH_BYTES: usize;
+    /// Additional fixed storage allocated by attach, beyond native and scratch storage.
+    const ATTACH_BYTES: usize = 0;
+    /// Inspect the next eligible request without consuming it. Implementations
+    /// without queue metadata conservatively reserve their advertised maximum.
+    /// Fetch must not return a different token or exceed the supplied bounds.
+    fn pending(&mut self, _mask: u32, _topology: &Topology) -> Result<Option<PendingRequest>> {
+        Ok(Some(PendingRequest {
+            token: None,
+            bytes: Self::CAPABILITIES.transfer_bytes,
+            packets: Self::CAPABILITIES.iso_packets,
+        }))
+    }
     /// Publish the validated descriptor set. Failure still requires detach.
     fn attach(&mut self, descriptors: &Descriptors, budget: &Budget) -> Result<()>;
     /// Return one request from the admitted slot mask, without blocking.
@@ -170,6 +192,19 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> Backend<D, F> {
             std::mem::size_of::<Shared<D::Signal>>() + ARC_COUNTERS * std::mem::size_of::<usize>(),
         )?;
         let wake = Arc::new(D::Signal::new(&budget)?);
+        // Reject an unusable custom budget before opening or publishing native
+        // hardware. Temporary shortage during an active attachment still waits.
+        let fixed_bytes = D::NATIVE_BYTES
+            .checked_add(D::SCRATCH_BYTES)
+            .and_then(|bytes| bytes.checked_add(D::ATTACH_BYTES))
+            .ok_or(Error::Exhausted)?;
+        let fixed = budget.reserve_memory(fixed_bytes)?;
+        let transfer = Transfer::reserve(
+            &budget,
+            D::CAPABILITIES.transfer_bytes,
+            D::CAPABILITIES.iso_packets,
+        )?;
+        drop((fixed, transfer));
         Ok(Self {
             factory: Some(factory),
             descriptors: Some(descriptors),
@@ -614,15 +649,21 @@ impl<'a, D: Driver> Pump<'a, D> {
             {
                 break;
             }
+            let Some(pending) = self.driver.pending(mask, &self.descriptors.topology)? else {
+                self.budget
+                    .cancel_notification(&Waker::from(self.shared.clone()));
+                break;
+            };
+            if pending.bytes > D::CAPABILITIES.transfer_bytes
+                || pending.packets > D::CAPABILITIES.iso_packets
+            {
+                return Err(Error::Invalid);
+            }
             // Subscribe before checking credit so a concurrent release cannot
             // be missed. Native requests remain queued until fully funded.
             let wake = Waker::from(self.shared.clone());
             self.budget.notify_available(wake.clone());
-            let reservation = match Transfer::reserve(
-                self.budget,
-                D::CAPABILITIES.transfer_bytes,
-                D::CAPABILITIES.iso_packets,
-            ) {
+            let reservation = match Transfer::reserve(self.budget, pending.bytes, pending.packets) {
                 Ok(credit) => {
                     self.budget.cancel_notification(&wake);
                     credit
@@ -645,6 +686,9 @@ impl<'a, D: Driver> Pump<'a, D> {
             } & usb::DIRECTION_IN
                 != 0;
             if request.token == 0
+                || pending.token.is_some_and(|token| token != request.token)
+                || request.length as usize > pending.bytes
+                || request.packets.len() > pending.packets
                 || request.length as usize > D::CAPABILITIES.transfer_bytes
                 || request.packets.len() > D::CAPABILITIES.iso_packets
                 || request.payload.len() != if input { 0 } else { request.length as usize }
