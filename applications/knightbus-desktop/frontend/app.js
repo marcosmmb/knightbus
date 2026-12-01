@@ -9,6 +9,7 @@ import {
 } from "./connection.js";
 
 const REFRESH_MS = 3000;
+const HIDDEN_REFRESH_MS = 30000;
 const MAX_ACTIONS = 40;
 const MAX_CONTACTS = 128;
 // Matches discovery's per-peer candidate bound; saved/manual addresses are independent.
@@ -41,6 +42,10 @@ let serviceFailure = "";
 let startupFailure = "";
 let localEndpoint = "";
 let backgroundRefresh = null;
+let observationRevision = 0;
+let observationSequence = 0;
+let fullRefreshes = 0;
+let pollTimer = null;
 let discoveryPreference = true;
 let discoveryApplied = "";
 let discoveryFailure = "";
@@ -259,15 +264,19 @@ async function act(label, fn, confirmation) {
         await backgroundRefresh;
         if (confirmation && !(await confirmAction(confirmation))) return;
         $("error").hidden = true;
+        observationRevision++;
         await fn();
+        observationRevision++;
         log(label);
         await refresh();
     } catch (e) {
         error(e);
         log(`${label} failed: ${e}`);
     } finally {
+        observationRevision++;
         busy = false;
         controls();
+        schedulePoll();
         if (pairingCancelQueued) {
             pairingCancelQueued = false;
             void cancelPairing();
@@ -585,6 +594,8 @@ async function loadPhysical() {
     }
 }
 async function refresh(includeInventory = false) {
+    fullRefreshes++;
+    observationRevision++;
     try {
         const info = await control("info");
         const changed = epoch !== info.epoch;
@@ -695,6 +706,7 @@ async function refresh(includeInventory = false) {
         );
         showServiceFailure(e);
     } finally {
+        fullRefreshes--;
         controls();
     }
 }
@@ -1211,8 +1223,9 @@ function rememberComputer(computer) {
     };
     save(PROFILE_KEY + profileIdentity, contacts);
 }
-async function pollPairing() {
+async function pollPairing(current = () => true) {
     const progress = (await host("pairing_status")).host.value;
+    if (!current()) return;
     if (progress.state === "waiting")
         $("pin-progress").textContent =
             `Waiting for the other computer. PIN expires in ${progress.expires_in}s. Attempts left: ${progress.attempts_left}.`;
@@ -1225,7 +1238,9 @@ async function pollPairing() {
         notice(
             `Paired with ${progress.computer.name}. You can now share devices with this computer.`,
         );
-        status = (await host("status")).host.value;
+        const pairedStatus = (await host("status")).host.value;
+        if (!current()) return;
+        status = pairedStatus;
         drawPeers();
         drawNearby();
         log("Computers paired with PIN; no devices shared");
@@ -1425,28 +1440,81 @@ async function quitKnightBus() {
         $("notice").hidden = true;
         error(e);
     } finally {
+        observationRevision++;
         busy = false;
         controls();
+        schedulePoll();
     }
 }
 $("quit-app").addEventListener("click", quitKnightBus);
 if (window.__TAURI__.event)
     await window.__TAURI__.event.listen("quit-requested", quitKnightBus);
+// This snapshot reads only session state while a mutation owns the UI. It never
+// selects a role, refreshes inventory, renews leases or changes discovery settings.
+async function observeSessions() {
+    const revision = observationRevision;
+    const sequence = ++observationSequence;
+    const endpoint = $("endpoint").value.trim();
+    const observedEpoch = epoch;
+    const current = () =>
+        fullRefreshes === 0 &&
+        revision === observationRevision &&
+        sequence === observationSequence &&
+        endpoint === $("endpoint").value.trim() &&
+        observedEpoch === epoch;
+    try {
+        const before = await control("info");
+        if (!current() || before.epoch !== observedEpoch) return;
+        const ids = (await control("sessions")).sessions;
+        const updated = [];
+        for (const id of ids) {
+            if (!current()) return;
+            updated.push(
+                (await control("status", id.epoch, id.serial)).session,
+            );
+        }
+        const after = await control("info");
+        if (!current() || after.epoch !== observedEpoch) return;
+        sessions = updated;
+        drawSessions();
+        drawDevices();
+        controls();
+        if (pairingActive) await pollPairing(current);
+    } catch {
+        /* A partial observation cannot replace the last complete snapshot. */
+    }
+}
+function refreshDelay() {
+    return document.hidden && !pairingActive ? HIDDEN_REFRESH_MS : REFRESH_MS;
+}
+function schedulePoll(delay = refreshDelay()) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, delay);
+}
 async function poll() {
+    // Visibility changes can request an immediate poll while another read is pending.
+    if (backgroundRefresh) return;
     if (
-        !busy &&
-        (!document.querySelector("dialog[open]") ||
-            (pairingActive && $("pairing").open && !$("consent").open))
+        busy ||
+        !document.querySelector("dialog[open]") ||
+        (pairingActive && $("pairing").open && !$("consent").open)
     ) {
-        backgroundRefresh = refresh();
+        backgroundRefresh = busy
+            ? connected && fullRefreshes === 0
+                ? observeSessions()
+                : Promise.resolve()
+            : refresh();
         try {
             await backgroundRefresh;
         } finally {
             backgroundRefresh = null;
         }
     }
-    setTimeout(poll, REFRESH_MS);
+    schedulePoll();
 }
+document.addEventListener("visibilitychange", () => {
+    schedulePoll(document.hidden ? refreshDelay() : 0);
+});
 const preferences = readSaved(PREFERENCES_KEY);
 discoveryPreference = preferences.discoverable !== false;
 const nameOverride =
@@ -1480,4 +1548,4 @@ try {
 } catch (e) {
     error(e);
 }
-setTimeout(poll, REFRESH_MS);
+schedulePoll();

@@ -748,3 +748,72 @@ test('manual destinations bypass a saturated discovery set and remain explicit',
   await expect.poll(()=>page.evaluate(()=>fixture.calls.find(c=>c.value.operation==='check_import')?.value.control)).toBe('192.168.88.23:3338');
   expect(await page.evaluate(()=>fixture.calls.some(c=>c.value.operation==='discover'))).toBe(false);
 });
+
+test('slow mutations keep session observations live and discard older replies on completion',async({page})=>{
+  await fixture(page,'importer');
+  await page.evaluate(()=>{
+    const original=window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke=async(command,args)=>{
+      const op=args?.request?.kind==='control' && args.request.value[0];
+      if(op==='attach') {
+        fixture.sessions=[{id:{epoch:fixture.epoch,serial:'1'},peer:fixture.peer,state:'Acquiring',devices:[fixture.devices[0].key]}];
+        await new Promise(resolve=>fixture.finishAttach=resolve);
+        return original(command,args);
+      }
+      if(op==='status' && fixture.holdObservation) {
+        fixture.holdObservation=false;
+        const snapshot=structuredClone(await original(command,args));
+        await new Promise(resolve=>fixture.releaseObservation=resolve);
+        fixture.observationReturned=true;
+        return snapshot;
+      }
+      return original(command,args);
+    };
+  });
+  await page.getByRole('button',{name:'Use device',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>typeof fixture.finishAttach)).toBe('function');
+  await expect(page.locator('#session-list')).toContainText('Connecting');
+  expect(await page.evaluate(()=>fixture.finishAttach!==undefined)).toBe(true);
+  await page.evaluate(()=>fixture.holdObservation=true);
+  await page.waitForFunction(()=>typeof fixture.releaseObservation==='function');
+  await page.evaluate(()=>fixture.finishAttach());
+  await expect(page.locator('#session-list')).toContainText('In use');
+  await expect(page.getByRole('button',{name:'Refresh remote devices',includeHidden:true})).toBeEnabled();
+  await page.evaluate(()=>fixture.releaseObservation());
+  await expect.poll(()=>page.evaluate(()=>fixture.observationReturned)).toBe(true);
+  await expect(page.locator('#session-list')).not.toContainText('Connecting');
+});
+
+test('hidden windows slow observations and showing them refreshes immediately',async({page})=>{
+  await page.clock.install();
+  await fixture(page,'idle');
+  await page.evaluate(()=>{
+    fixture.hidden=true;
+    Object.defineProperty(document,'hidden',{configurable:true,get:()=>fixture.hidden});
+    fixture.calls=[];
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.clock.runFor(4000);
+  expect(await page.evaluate(()=>fixture.calls.filter(c=>c.value[0]==='info').length)).toBe(0);
+  await page.clock.runFor(27000);
+  await expect.poll(()=>page.evaluate(()=>fixture.calls.filter(c=>c.value[0]==='info').length)).toBe(1);
+  await page.evaluate(()=>{fixture.hidden=false;document.dispatchEvent(new Event('visibilitychange'));});
+  await page.clock.runFor(1);
+  await expect.poll(()=>page.evaluate(()=>fixture.calls.filter(c=>c.value[0]==='info').length)).toBe(2);
+});
+
+test('hidden pairing still observes its normal expiry cadence',async({page})=>{
+  await page.clock.install();
+  await fixture(page,'idle');
+  await page.getByRole('button',{name:'Add a computer'}).click();
+  await page.getByRole('button',{name:'Show PIN',exact:true}).click();
+  await expect(page.locator('#pin-value')).toContainText('123456');
+  await page.evaluate(()=>{
+    Object.defineProperty(document,'hidden',{configurable:true,value:true});
+    fixture.pinProgress={state:'failed',error:'Deadline'};
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.clock.runFor(3100);
+  await expect(page.locator('#pin-progress')).toContainText('timed out');
+  await expect(page.locator('#pin-value')).toBeHidden();
+});
