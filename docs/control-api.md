@@ -444,7 +444,11 @@ The optional C++17 [wrapper](../crates/knightbus-ffi/include/knightbus.hpp) prov
 `knightbus::sdk::client` with absolute-path loading, ABI/facade negotiation,
 exception-safe buffer ownership, and synchronous cancellation. It has no Qt or JSON
 library dependency; applications encode requests and decode returned UTF-8 JSON.
-The library remains resident for Rust thread-local cleanup. Distribute both
+Calls on one handle must be serialized, but the handle may move between threads
+between calls. The ordinary `tests/sdk-client/run.py` regression compiles and runs
+both the C example and C++ wrapper against an isolated daemon; on Windows use a
+Visual Studio developer prompt with MSVC or clang-cl. The library remains resident
+for Rust thread-local cleanup. Distribute both
 `knightbus.h` and `knightbus.hpp` when supplying SDK headers. Raw and activity SDK
 service calls are paced centrally against the IPC request limit; applications
 should not add fixed sleeps or automatically retry failed mutations.

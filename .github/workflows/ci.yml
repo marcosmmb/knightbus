@@ -36,6 +36,20 @@ jobs:
         run: cargo +${{ matrix.rust }} clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
       - name: Tests
         run: cargo +${{ matrix.rust }} test --workspace --all-targets --all-features --locked --offline
+      - name: Build native SDK clients' dependencies
+        run: |
+          cargo +${{ matrix.rust }} build -p knightbus -p knightbusd --locked --offline
+          cargo +${{ matrix.rust }} build -p knightbus-ffi --locked --offline
+      - name: C and C++ SDK integration (Unix)
+        if: runner.os != 'Windows'
+        run: python3 tests/sdk-client/run.py
+      - name: C and C++ SDK integration (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          python tests/sdk-client/run.py
       - name: Release tests and doctests
         run: cargo +${{ matrix.rust }} test --workspace --all-features --release --locked --offline
       - name: Documentation

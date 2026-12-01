@@ -6,6 +6,8 @@
 #include <cassert>
 #include <string>
 #include <type_traits>
+#include <thread>
+#include <algorithm>
 
 /** @brief Require a stable SDK error from an operation. */
 template<class Function>
@@ -18,6 +20,7 @@ void fails(uint16_t expected, Function run) {
 int main(int argc, char** argv) {
     assert(argc == 3);
     static_assert(!std::is_copy_constructible_v<knightbus::sdk::client>);
+    assert(std::max(1, 2) == 2); // windows.h must not leak min/max macros.
     knightbus::sdk::client client;
     fails(KB_UNAVAILABLE, [&] { client.call("{}", 2000); });
     fails(KB_UNAVAILABLE, [&] { client.activity("{}", 2000); });
@@ -38,7 +41,12 @@ int main(int argc, char** argv) {
     assert(probed);
     fails(KB_CANCELLED, [&] { client.activity(R"({"operation":"stop"})", 2000, []() -> bool { throw 1; }); });
     assert(client.activity(R"({"operation":"stop"})", 2000) == R"({"active":false})");
-    assert(client.close() == KB_OK);
+    // The C contract permits sequential migration between threads, never overlap.
+    std::thread migrated([&] {
+        assert(client.call(R"({"kind":"control","value":["list"]})", 2000) == R"({"devices":[]})");
+        assert(client.close() == KB_OK);
+    });
+    migrated.join();
     assert(client.close() == KB_OK);
     fails(KB_UNAVAILABLE, [&] { client.activity("{}", 2000); });
     client.open(std::filesystem::u8path(argv[1]), argv[2]);
