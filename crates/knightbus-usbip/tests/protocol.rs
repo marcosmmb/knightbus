@@ -927,16 +927,25 @@ fn deterministic_mutation_corpus_never_panics_and_success_reencodes() {
 #[path = "../../../tests/fuzz/support.rs"]
 mod fuzz_support;
 
-fn fuzz_seeds() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
-    cases().into_iter().map(|(name, context)| {
+fn fuzz_seeds() -> impl Iterator<Item = (String, Vec<u8>)> {
+    use fuzz_support::ContextTag;
+    cases().into_iter().flat_map(|(name, context)| {
         let (selector, r) = match context {
-            Context::Management | Context::ManagementRequests | Context::ManagementReplies => {
-                (0, request(Direction::Out, 64, -1))
-            }
-            Context::Requests => (1, request(Direction::Out, 64, -1)),
+            Context::Management | Context::ManagementRequests | Context::ManagementReplies => (
+                ContextTag::Management as u8,
+                request(Direction::Out, 64, -1),
+            ),
+            Context::Requests => (ContextTag::Requests as u8, request(Direction::Out, 64, -1)),
             Context::Replies(r) => {
                 let r = r.unwrap_or(request(Direction::Out, 64, -1));
-                (if r.direction == Direction::In { 2 } else { 3 }, r)
+                (
+                    if r.direction == Direction::In {
+                        ContextTag::RepliesIn as u8
+                    } else {
+                        ContextTag::RepliesOut as u8
+                    },
+                    r,
+                )
             }
         };
         let mut seed = vec![selector];
@@ -944,7 +953,21 @@ fn fuzz_seeds() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
         seed.extend(r.transfer_buffer_length.to_be_bytes());
         seed.extend(r.number_of_packets.to_be_bytes());
         seed.extend(fixture(name));
-        (name, seed)
+        let mut seeds = vec![(name.to_owned(), seed.clone())];
+        if matches!(
+            context,
+            Context::Management | Context::ManagementRequests | Context::ManagementReplies
+        ) {
+            for (label, tag) in [
+                ("requests", ContextTag::ManagementRequests),
+                ("replies", ContextTag::ManagementReplies),
+            ] {
+                let mut directional = seed.clone();
+                directional[0] = tag as u8;
+                seeds.push((format!("{name}-{label}"), directional));
+            }
+        }
+        seeds
     })
 }
 

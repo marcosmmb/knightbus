@@ -449,3 +449,77 @@ fn grant_loss_closes_excess_links_and_invalidates_their_tickets() {
     state.enforce_link_limits(|_| true);
     assert_eq!(state.links.len(), MAX_UNGRANTED_LINKS);
 }
+
+#[test]
+fn a_waiting_usb_peer_does_not_block_a_later_peers_control_or_ticket() {
+    let server = Identity::generate().unwrap();
+    let first = Identity::generate().unwrap();
+    let later = Identity::generate().unwrap();
+    let server_id = server.peer();
+    let mut peers = Peers::default();
+    for identity in [&server, &first, &later] {
+        peers
+            .pair(identity.certificate().to_vec(), identity.peer())
+            .unwrap();
+    }
+    let engine = Engine::new(crate::Mono::default(), Config::default(), 1, |_| {
+        Ok(knightbus_core::exporter::Group::default())
+    })
+    .unwrap();
+    let host = Host::new(engine, server, peers.clone());
+    let usb = TcpListener::bind("127.0.0.1:0").unwrap();
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let usb_address = usb.local_addr().unwrap();
+    let control_address = control.local_addr().unwrap();
+    let connect = |address| TcpStream::connect(address).map_err(|_| Error::Unavailable);
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(|| host.run(usb, control, None, None));
+        let result = (|| -> Result<()> {
+            let first_control =
+                Remote::connect(connect(control_address)?, &first, &peers, server_id)?;
+            // Authenticate but withhold the ticket, keeping the actual host worker waiting.
+            let waiting = Stream::connect(
+                connect(usb_address)?,
+                &first,
+                &peers,
+                server_id,
+                Channel::Usb,
+                TIMEOUT,
+            )?;
+            let deadline = Instant::now() + TIMEOUT;
+            while host.state.lock().unwrap().waiting_usb.get(&first.peer()) != Some(&1) {
+                if Instant::now() >= deadline {
+                    return Err(Error::Deadline);
+                }
+                std::thread::yield_now();
+            }
+            let mut later_control =
+                Remote::connect(connect(control_address)?, &later, &peers, server_id)?;
+            let later_usb = later_control.usb(connect(usb_address)?, &later, &peers)?;
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let state = host.state.lock().unwrap();
+                if state
+                    .links
+                    .values()
+                    .any(|link| link.peer == later.peer() && link.ticket.is_none())
+                {
+                    assert_eq!(state.waiting_usb.get(&first.peer()), Some(&1));
+                    break;
+                }
+                drop(state);
+                if Instant::now() >= deadline {
+                    return Err(Error::Deadline);
+                }
+                std::thread::yield_now();
+            }
+            later_control.check()?;
+            drop((waiting, later_usb, first_control, later_control));
+            Ok(())
+        })();
+        host.shutdown();
+        runner.join().unwrap().unwrap();
+        result.unwrap();
+        assert!(host.state.lock().unwrap().waiting_usb.is_empty());
+    });
+}
