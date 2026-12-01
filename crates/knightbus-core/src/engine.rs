@@ -194,7 +194,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     }
     /// Isolated peer allowance. Reuse this budget across that peer's connections.
     pub fn peer_budget(&self) -> Budget {
-        self.budget.fair_sub_budget(self.config.peer_resources)
+        self.budget
+            .fair_sub_budget_with_headroom(self.config.peer_resources)
     }
     /// Bind a host scheduler to native progress.
     pub fn set_waker(&mut self, waker: Option<std::task::Waker>) {
@@ -510,6 +511,80 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                 .replies
                 .contains_sequence(&self.sessions[&id].replies, sequence)
     }
+    /// Correlate a bounded resource-rejection reply without creating native work.
+    /// The transport must serialize the reply before admitting another frame.
+    pub fn reject_submit(
+        &mut self,
+        caller: Caller,
+        id: SessionId,
+        header: &usbip::SubmitHeader,
+    ) -> Result<()> {
+        self.owner(caller, id)?;
+        let lease = &self.sessions[&id];
+        if self.stopped || lease.view.state != SessionState::Active {
+            return Err(Error::State);
+        }
+        if self.clock.now() >= lease.expires {
+            return Err(Error::Deadline);
+        }
+        if !usbip::sequence_after(header.seqnum, lease.last_sequence)
+            || self.sequence_in_use(id, header.seqnum)
+        {
+            return Err(Error::Invalid);
+        }
+        let device = lease
+            .view
+            .devices
+            .iter()
+            .filter_map(|key| self.inventory.get(&key.id).filter(|d| d.device.key == *key))
+            .find(|d| d.device.wire_id() == header.device_id)
+            .ok_or(Error::Invalid)?;
+        if !device.present
+            || !self.allowed(
+                Caller {
+                    peer: lease.view.peer,
+                    administrator: false,
+                },
+                device.device.key,
+            )
+        {
+            return Err(Error::Denied);
+        }
+        self.sessions.get_mut(&id).unwrap().last_sequence = header.seqnum;
+        Ok(())
+    }
+    fn peer_outstanding(&self, peer: PeerId) -> usize {
+        self.sessions
+            .iter()
+            .filter(|(_, lease)| lease.view.peer == peer)
+            .map(|(id, lease)| {
+                self.pending.range(Self::transfer_range(*id)).count() + lease.replies.len()
+            })
+            .sum()
+    }
+    fn queue_allowance(&self, peer: PeerId) -> usize {
+        // Include retained replies in the same fair-share policy as native
+        // requests, plus one future peer. Traversals are bounded by sessions.
+        let peers = || {
+            self.sessions.iter().filter(|(id, lease)| {
+                lease.view.state != SessionState::Closed
+                    && !self.sessions.range(..**id).any(|(_, earlier)| {
+                        earlier.view.state != SessionState::Closed
+                            && earlier.view.peer == lease.view.peer
+                    })
+            })
+        };
+        let guaranteed = self.config.resources.requests
+            / (peers().count() + 1)
+            / crate::resource::GUARANTEED_SHARE_DIVISOR;
+        let reserved = peers().filter(|(_, lease)| lease.view.peer != peer).fold(
+            guaranteed,
+            |reserved, (_, lease)| {
+                reserved + guaranteed.saturating_sub(self.peer_outstanding(lease.view.peer))
+            },
+        );
+        self.config.resources.requests.saturating_sub(reserved)
+    }
     /// Submit concurrently within global credits, preserving backend call order
     /// per endpoint. Sequences advance within the wrapping half-window and cannot
     /// reuse a live submit, unlink or queued reply.
@@ -557,7 +632,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         // Retired replies also occupy a slot: slow consumers backpressure even
         // zero-byte operations after native request credits have been released.
         let queued = self.replies.len();
-        if self.pending.len() + queued >= self.config.resources.requests {
+        if self.pending.len() + queued >= self.queue_allowance(l.view.peer) {
             return Err(Error::Exhausted);
         }
         let token = TransferId {
@@ -568,24 +643,17 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             return Err(Error::Invalid);
         }
         let peer = l.view.peer;
-        let requests: usize = self
-            .sessions
-            .iter()
-            .filter(|(_, lease)| lease.view.peer == peer)
-            .map(|(session, lease)| {
-                self.pending.range(Self::transfer_range(*session)).count() + lease.replies.len()
-            })
-            .sum();
+        let requests = self.peer_outstanding(peer);
         if requests >= self.config.peer_resources.requests {
             return Err(Error::Exhausted);
         }
         let credit = self
             .budget
             .reserve(std::mem::size_of::<(TransferId, Pending)>(), 0)?;
-        self.sessions.get_mut(&id).unwrap().last_sequence = sequence;
         transfer.bind(token)?;
         match self.backend.submit(token, transfer) {
             Ok(()) => {
+                self.sessions.get_mut(&id).unwrap().last_sequence = sequence;
                 self.pending.insert(
                     token,
                     Pending {

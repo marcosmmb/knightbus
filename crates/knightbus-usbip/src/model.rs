@@ -469,6 +469,16 @@ pub enum Frame<'a> {
         /// Completed ISO packet descriptors.
         packets: &'a [IsoPacket],
     },
+    /// A rejected SUBMIT with no native ownership or payload. Every ISO packet
+    /// preserves its range and receives the same failure status.
+    ReturnError {
+        /// Original request metadata.
+        header: &'a SubmitHeader,
+        /// Validated original ISO ranges.
+        packets: &'a [IsoPacket],
+        /// Negative protocol status.
+        status: i32,
+    },
     /// An ISO IN completion packed directly from native packet ranges.
     ReturnIso {
         /// Completion fields and original request bounds.

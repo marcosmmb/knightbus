@@ -53,6 +53,16 @@ const IO_STEPS: usize = 16;
 const IO_BYTES: usize = INPUT_BYTES * IO_STEPS;
 const USBIP_PREFIX_BYTES: usize = 8;
 const USBIP_SEQUENCE_OFFSET: usize = 4;
+// Raw rejected ISO ranges, decoded ranges and an encoded error reply can overlap.
+const CONTROL_ISO_COPIES: usize = 3;
+// Fixed decoder/header owners and allocator-reported spare metadata capacity.
+const CONTROL_METADATA_BYTES: usize = 4096;
+struct Discard {
+    header: usbip::SubmitHeader,
+    total: usize,
+    received: usize,
+}
+
 /// Bounded stream adapter. A partial frame has an absolute deadline; slow byte
 /// delivery cannot keep renewing it. A failed write poisons the whole connection.
 pub struct Connection {
@@ -65,6 +75,9 @@ pub struct Connection {
     read_blocked: bool,
     write_blocked: bool,
     budget: Budget,
+    control_budget: Budget,
+    rejected_iso: Buffer,
+    discard: Option<Discard>,
     input: Buffer,
     start: usize,
     end: usize,
@@ -87,6 +100,16 @@ impl Connection {
         let mut stream = stream;
         stream.socket.set_nodelay(true).map_err(net_error)?;
         let tls_storage = budget.reserve_memory(stream.storage_bytes())?;
+        let iso_bytes = limits
+            .iso_packets
+            .checked_mul(usbip::ISO_PACKET_BYTES)
+            .ok_or(Error::Invalid)?;
+        let control_bytes = iso_bytes
+            .checked_mul(CONTROL_ISO_COPIES)
+            .and_then(|bytes| bytes.checked_add(CONTROL_METADATA_BYTES))
+            .ok_or(Error::Invalid)?;
+        let control_budget = budget.reserve_control(control_bytes)?;
+        let rejected_iso = control_budget.buffer(iso_bytes)?;
         let input = budget.buffer(INPUT_BYTES)?;
         let storage = budget.reserve_memory(POLL_STORAGE_BYTES)?;
         let poll = mio::Poll::new().map_err(net_error)?;
@@ -107,6 +130,9 @@ impl Connection {
             read_blocked: true,
             write_blocked: false,
             budget,
+            control_budget,
+            rejected_iso,
+            discard: None,
             input,
             start: 0,
             end: 0,
@@ -182,13 +208,89 @@ impl Connection {
         if !self.writable() {
             return Err(Error::Exhausted);
         }
-        let bytes = self
-            .budget
+        let message = message.into();
+        let control = match &message {
+            usbip::Frame::Message(usbip::Message::ReturnUnlink { .. }) => true,
+            usbip::Frame::Message(usbip::Message::ReturnSubmit(reply)) => reply.data.is_empty(),
+            usbip::Frame::ReturnSubmit { data, .. } => data.is_empty(),
+            usbip::Frame::ReturnIso { header, .. } => header.actual_length == 0,
+            _ => false,
+        };
+        let budget = if control {
+            &self.control_budget
+        } else {
+            &self.budget
+        };
+        let bytes = budget
             .encode(message, self.limits)
+            .map_err(|error| match error {
+                usbip::Error::Limit("aggregate bytes") | usbip::Error::Allocation => {
+                    Error::Exhausted
+                }
+                _ => Error::Invalid,
+            })?;
+        self.output = Some((bytes, 0, Instant::now()));
+        self.progressed = true;
+        Ok(())
+    }
+    fn resource_error(
+        &mut self,
+        header: &usbip::SubmitHeader,
+        packets: &[usbip::IsoPacket],
+    ) -> Result<()> {
+        if self.failed {
+            return Err(Error::State);
+        }
+        if !self.writable() {
+            return Err(Error::Exhausted);
+        }
+        let bytes = self
+            .control_budget
+            .encode(
+                usbip::Frame::ReturnError {
+                    header,
+                    packets,
+                    status: usbip::status::NO_MEMORY,
+                },
+                self.limits,
+            )
             .map_err(|_| Error::Invalid)?;
         self.output = Some((bytes, 0, Instant::now()));
         self.progressed = true;
         Ok(())
+    }
+    fn reset_frame(&mut self) {
+        self.decoder = None;
+        self.prefix_len = 0;
+        self.frame_started = None;
+    }
+    fn recover_admission(&mut self) -> Result<bool> {
+        let decoder = self.decoder.as_mut().ok_or(Error::Internal)?;
+        if let Some((header, total)) = decoder.rejected_submit() {
+            let received = decoder.received_len();
+            let payload = if header.direction == usbip::Direction::Out {
+                header.transfer_buffer_length as usize
+            } else {
+                0
+            };
+            let body = decoder.transfer_body();
+            if body.len() > payload {
+                let iso = &body[payload..];
+                self.rejected_iso
+                    .as_mut_slice()
+                    .get_mut(..iso.len())
+                    .ok_or(Error::Invalid)?
+                    .copy_from_slice(iso);
+            }
+            self.discard = Some(Discard {
+                header,
+                total,
+                received,
+            });
+            self.decoder = None;
+            return Ok(true);
+        }
+        decoder.retry_header(&self.control_budget)
     }
     /// Advance short writes without blocking. No whole-frame retries after errors.
     pub fn flush(&mut self) -> Result<()> {
@@ -305,6 +407,19 @@ impl Connection {
         {
             return Err(Error::Deadline);
         }
+        if self
+            .discard
+            .as_ref()
+            .is_some_and(|discard| discard.received == discard.total)
+        {
+            let discard = self.discard.take().unwrap();
+            let count = discard.header.number_of_packets.max(0) as usize * usbip::ISO_PACKET_BYTES;
+            let message = self
+                .control_budget
+                .rejected_submit(discard.header, &self.rejected_iso.as_slice()[..count])?;
+            self.reset_frame();
+            return Ok((Some(message), true));
+        }
         if self.start == self.end
             && let Some(decoder) = self.decoder.as_mut()
             && decoder.has_transfer_body()
@@ -332,7 +447,13 @@ impl Connection {
                     self.read_blocked = true;
                     Ok((None, false))
                 }
-                Err(error) => Err(net_error(error)),
+                Err(error) => {
+                    if self.recover_admission()? {
+                        Ok((None, true))
+                    } else {
+                        Err(net_error(error))
+                    }
+                }
             };
         }
         if self.start == self.end {
@@ -355,6 +476,25 @@ impl Connection {
                 Err(e) => return Err(net_error(e)),
             }
         }
+        if let Some(discard) = &mut self.discard {
+            let count = (discard.total - discard.received).min(self.end - self.start);
+            let end = discard.received + count;
+            let payload = if discard.header.direction == usbip::Direction::Out {
+                discard.header.transfer_buffer_length as usize
+            } else {
+                0
+            };
+            let iso_start = usbip::TRANSFER_HEADER_LEN + payload;
+            if end > iso_start {
+                let start = discard.received.max(iso_start);
+                let source = self.start + start - discard.received;
+                self.rejected_iso.as_mut_slice()[start - iso_start..end - iso_start]
+                    .copy_from_slice(&self.input.as_slice()[source..self.start + count]);
+            }
+            discard.received = end;
+            self.start += count;
+            return Ok((None, true));
+        }
         if self.decoder.is_none() {
             if self.prefix_len == 0 {
                 self.frame_started = Some(Instant::now());
@@ -370,32 +510,53 @@ impl Connection {
             let command =
                 u32::from_be_bytes(self.prefix[..USBIP_SEQUENCE_OFFSET].try_into().unwrap());
             let seq = u32::from_be_bytes(self.prefix[USBIP_SEQUENCE_OFFSET..].try_into().unwrap());
-            let mut decoder = self.budget.decoder(context(command, seq)?, self.limits)?;
-            let (_, message) = decoder.push(&self.prefix).map_err(|_| Error::Invalid)?;
-            if message.is_some() {
-                self.prefix_len = 0;
-                self.frame_started = None;
-                return Ok((message, true));
-            }
-            self.decoder = Some(decoder);
+            let context = context(command, seq)?;
+            self.decoder = Some(match self.budget.decoder(context, self.limits) {
+                Err(Error::Exhausted) if context == Context::Requests => {
+                    self.control_budget.decoder(context, self.limits)?
+                }
+                result => result?,
+            });
         }
-        let (n, message) = self
+        let received = self.decoder.as_ref().unwrap().received_len();
+        if received < USBIP_PREFIX_BYTES {
+            let result = self
+                .decoder
+                .as_mut()
+                .unwrap()
+                .push(&self.prefix[received..]);
+            match result {
+                Ok((_, Some(message))) => {
+                    self.reset_frame();
+                    return Ok((Some(message), true));
+                }
+                Ok(_) => {}
+                Err(_) if self.recover_admission()? => return Ok((None, true)),
+                Err(_) => return Err(Error::Invalid),
+            }
+        }
+        let before = self.decoder.as_ref().unwrap().received_len();
+        let result = self
             .decoder
             .as_mut()
             .unwrap()
-            .push(&self.input.as_slice()[self.start..self.end])
-            .map_err(|_| Error::Invalid)?;
-        self.start += n;
-        if message.is_some() {
-            self.decoder = None;
-            self.prefix_len = 0;
-            self.frame_started = None;
+            .push(&self.input.as_slice()[self.start..self.end]);
+        self.start += self.decoder.as_ref().unwrap().received_len() - before;
+        match result {
+            Ok((_, message)) => {
+                if message.is_some() {
+                    self.reset_frame();
+                }
+                Ok((message, true))
+            }
+            Err(_) if self.recover_admission()? => Ok((None, true)),
+            Err(_) => Err(Error::Invalid),
         }
-        Ok((message, true))
     }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.budget.cancel_notification(&self.waker());
         self.close();
     }
 }

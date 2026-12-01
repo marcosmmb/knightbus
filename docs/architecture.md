@@ -65,6 +65,15 @@ or timeout does not prove that an OS callback has stopped: storage remains alive
 until native retirement is confirmed. Failed cleanup retains affected resources
 instead of freeing memory the OS may still access.
 
+Peer admission includes retained replies and reserves headroom for a later peer;
+existing native ownership is never revoked to rebalance shares. A late peer may
+still receive a temporary resource error when existing reservations exceed its
+new allowance. Each transport connection prepays bounded control storage. An
+unfunded SUBMIT is discarded within the normal frame deadline, with ISO ranges
+validated and retained for a correlated error reply. This keeps the stream
+synchronized so subsequent cancellation can proceed without closing the session.
+Malformed frames and unauthorized sequence/device references remain fatal.
+
 ## Native adapters
 
 On macOS, the exporter uses IOUSBHost to access the physical device. On Windows,

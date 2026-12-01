@@ -1513,7 +1513,7 @@ fn interleaved_completion_slots_reuse_capacity_and_cleanup_only_their_session() 
     let (mut e, mock, _) = fixture(Config {
         resources: ResourceLimits {
             bytes: 1024 * 1024,
-            requests: 8,
+            requests: 10, // Eight usable slots plus the future-peer reserve.
         },
         ..Config::default()
     });
@@ -2323,4 +2323,98 @@ fn scheduler_deadlines_follow_transfer_cancellation_and_native_retirement() {
     engine.disconnect(session).unwrap();
     engine.tick();
     assert_eq!(engine.next_wakeup(), None);
+}
+
+#[test]
+fn queued_replies_reserve_fair_capacity_for_late_peers() {
+    let (mut engine, native, _) = fixture(Config::default());
+    let mut sessions = vec![];
+    let mut queued = 0;
+    for number in 1..=3 {
+        let key = DeviceKey {
+            id: DeviceId(number),
+            generation: 1,
+        };
+        if number != 1 {
+            engine.register(device(key)).unwrap();
+        }
+        let peer = PeerId([number as u8; 32]);
+        grant(&mut engine, key, peer);
+        let caller = Caller {
+            peer,
+            administrator: false,
+        };
+        let Reply::Session(session) = engine
+            .execute(caller, Command::Attach(vec![key]), END)
+            .unwrap()
+        else {
+            panic!()
+        };
+        engine.tick();
+        let mut admitted = 0;
+        loop {
+            let mut header = header(admitted + 1, 0);
+            header.device_id = (1 << 16) | number as u32;
+            let transfer = Transfer::new(&engine.budget(), header, &[]).unwrap();
+            match engine.submit(caller, session.id, transfer, END) {
+                Ok(()) => {
+                    admitted += 1;
+                    ready(&native, session.id, admitted);
+                    engine.tick();
+                }
+                Err(knightbus_core::Error::Exhausted) => break,
+                other => panic!("unexpected admission: {other:?}"),
+            }
+        }
+        assert!(admitted > 0, "late peer {number} must have headroom");
+        assert!(admitted as usize <= Config::default().peer_resources.requests);
+        queued += admitted;
+        sessions.push((caller, session.id));
+    }
+    assert!((queued as usize) < Config::default().resources.requests);
+    for (caller, session) in sessions {
+        while engine
+            .next_transfer_event(caller, session)
+            .unwrap()
+            .is_some()
+        {}
+        assert!(matches!(
+            engine
+                .execute(caller, Command::Status(session), END)
+                .unwrap(),
+            Reply::Session(Session {
+                state: SessionState::Active,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn rejected_submit_preserves_sequence_and_owner_checks_without_native_admission() {
+    let (mut engine, native, _) = fixture(Config::default());
+    let session = active(&mut engine);
+    let rejected = header(1, 0);
+    assert_eq!(
+        engine.reject_submit(
+            Caller {
+                peer: OTHER,
+                administrator: false
+            },
+            session,
+            &rejected
+        ),
+        Err(knightbus_core::Error::Denied)
+    );
+    engine.reject_submit(USER, session, &rejected).unwrap();
+    assert_eq!(
+        engine.reject_submit(USER, session, &rejected),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert!(native.0.borrow().submitted.is_empty());
+    assert_eq!(engine.unlink(USER, session, 2, 1), Ok(UnlinkState::TooLate));
+    engine
+        .submit(USER, session, transfer(&engine, 3, 0), END)
+        .unwrap();
+    assert_eq!(native.0.borrow().submitted.len(), 1);
 }

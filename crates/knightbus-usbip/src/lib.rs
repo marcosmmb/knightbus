@@ -20,7 +20,7 @@
 mod codec;
 mod model;
 mod stream;
-pub use codec::{decode, encode};
+pub use codec::{decode, encode, submit_header, submit_iso};
 pub use model::*;
 pub use stream::{Decoder, read_message, write_message};
 
