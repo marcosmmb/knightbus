@@ -85,7 +85,7 @@ def main():
         parser.error("Official releases require publisher signing; omit --release-version for development packages")
     if args.driver_package:
         if system != "Windows": parser.error("--driver-package is only supported on Windows")
-        verify_driver(args.driver_package.resolve())
+        verify_driver(args.driver_package.absolute())
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     env["KNIGHTBUS_RELEASE"] = "1" if args.release_version else "0"
     env.pop("KNIGHTBUS_TEAM_ID", None)
@@ -148,11 +148,8 @@ def main():
         shutil.copy2(release / "knightbus-desktop.exe", output / "knightbus-desktop.exe")
         for name in ("knightbus.exe", "knightbusd.exe", "knightbus-desktop.exe"):
             sign_windows(output / name)
-        driver = output / "driver"
-        if args.driver_package:
-            shutil.copytree(args.driver_package.resolve(), driver)
-        else:
-            windows_driver.prepare(driver, target / "upstream-driver")
+        windows_driver.stage(output / "driver", target / "upstream-driver",
+                             args.driver_package.absolute() if args.driver_package else None)
         for name in ("install-windows.ps1", "install-driver.ps1", "windows-installation.ps1", "uninstall-windows.ps1"):
             shutil.copy2(ROOT / "tools/install" / name, output)
     if args.notary_profile:
@@ -188,6 +185,7 @@ def main():
         run("makensis", f"/DVERSION={VERSION}", f"/DBUILD_VERSION={build_version}", f"/DPAYLOAD={output}", f"/DOUTPUT={output / 'KnightBus-Setup-x64.exe'}",
             f"/DICON={ROOT / 'applications/knightbus-desktop/icons/icon.ico'}", *signing, str(ROOT / "tools/install/setup.nsi"), env=env)
         sign_windows(output / "KnightBus-Setup-x64.exe")
+        verify_driver(output / "driver")
         checksums()
     shutil.make_archive(str(output), "zip", output.parent, output.name)
     archive = Path(str(output) + ".zip")

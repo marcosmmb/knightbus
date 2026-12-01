@@ -196,7 +196,13 @@ class PackageTests(unittest.TestCase):
             for name in (*driver.DRIVER_HASHES, driver.SOURCE_NAME, "COPYING", "NOTICE.txt"):
                 (source / name).write_bytes(name.encode())
             hashes = {name: hashlib.sha256(name.encode()).hexdigest() for name in driver.DRIVER_HASHES}
-            source_hash = hashlib.sha256(driver.SOURCE_NAME.encode()).hexdigest()
+            with tarfile.open(source / driver.SOURCE_NAME, "w:gz") as archive:
+                member = tarfile.TarInfo(f"usbip-win2-{driver.COMMIT}/LICENSE.txt")
+                member.size = len(b"fixture license")
+                archive.addfile(member, io.BytesIO(b"fixture license"))
+            (source / "COPYING").write_bytes(b"fixture license")
+            (source / "NOTICE.txt").write_bytes(driver.notice().encode("utf-8"))
+            source_hash = hashlib.sha256((source / driver.SOURCE_NAME).read_bytes()).hexdigest()
             with patch.object(driver, "DRIVER_HASHES", hashes), patch.object(driver, "SOURCE_SHA256", source_hash):
                 from unittest.mock import Mock
                 command = Mock()
@@ -241,6 +247,52 @@ class PackageTests(unittest.TestCase):
                 driver.prepare(destination, cache)
             self.assertEqual({p.name for p in destination.iterdir()}, {*driver.DRIVER_HASHES, driver.SOURCE_NAME, "COPYING", "NOTICE.txt"})
 
+    def test_driver_staging_rejects_changes_links_extras_and_forged_notices(self):
+        from unittest.mock import Mock
+        original_verify = driver.verify
+        for mutation in (None, "after-check", "extra", "license", "notice", "link"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / "source"
+                source.mkdir()
+                for name in driver.DRIVER_HASHES: (source / name).write_bytes(name.encode())
+                with tarfile.open(source / driver.SOURCE_NAME, "w:gz") as archive:
+                    member = tarfile.TarInfo(f"usbip-win2-{driver.COMMIT}/LICENSE.txt")
+                    member.size = len(b"fixture license")
+                    archive.addfile(member, io.BytesIO(b"fixture license"))
+                (source / "COPYING").write_bytes(b"fixture license")
+                (source / "NOTICE.txt").write_bytes(driver.notice().encode("utf-8"))
+                hashes = {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in driver.DRIVER_HASHES}
+                source_hash = hashlib.sha256((source / driver.SOURCE_NAME).read_bytes()).hexdigest()
+                if mutation == "extra": (source / "injected.exe").write_bytes(b"unexpected")
+                if mutation == "license": (source / "COPYING").write_bytes(b"changed license")
+                if mutation == "notice": (source / "NOTICE.txt").write_bytes(b"changed notices")
+                if mutation == "link":
+                    target = source / "usbip2_ude.sys"
+                    outside = root / "outside"
+                    target.rename(outside)
+                    try: target.symlink_to(outside)
+                    except OSError:
+                        # Windows without Developer Mode cannot create test symlinks.
+                        continue
+                checked = []
+                def verify(path):
+                    checked.append(path)
+                    original_verify(path, Mock())
+                    if mutation == "after-check" and path == source:
+                        (source / "usbip2_ude.sys").write_bytes(b"changed after verification")
+                output = root / "published"
+                with patch.object(driver, "DRIVER_HASHES", hashes), patch.object(driver, "SOURCE_SHA256", source_hash), patch.object(driver, "verify", side_effect=verify):
+                    if mutation:
+                        with self.assertRaises(ValueError): driver.stage(output, root / "cache", source)
+                        self.assertFalse(output.exists())
+                    else:
+                        driver.stage(output, root / "cache", source)
+                        self.assertEqual({p.name for p in output.iterdir()}, set(driver.manifest()))
+                        self.assertEqual(len(checked), 2)
+                        self.assertNotEqual(checked[0], checked[1])
+                self.assertFalse(any(root.glob("knightbus-driver-*")))
+
     def test_windows_package_requires_driver_and_builds_installer(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -252,7 +304,7 @@ class PackageTests(unittest.TestCase):
             output = root / "package"
             args = ["package.py", "--skip-build", "--output", str(output), "--target-dir", str(target)]
             args += ["--windows-certificate", "A" * 40, "--timestamp-url", "https://timestamp.example.test"]
-            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Windows"), patch.object(package.platform, "machine", return_value="AMD64"), patch.object(driver, "prepare") as prepare, patch.object(package, "run") as command:
+            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Windows"), patch.object(package.platform, "machine", return_value="AMD64"), patch.object(driver, "stage") as prepare, patch.object(driver, "verify"), patch.object(package, "run") as command:
                 package.main()
                 prepare.assert_called_once()
                 self.assertTrue(any(call.args[0] == "makensis" for call in command.call_args_list))
@@ -271,7 +323,7 @@ class PackageTests(unittest.TestCase):
             self.assertFalse((output / "DRIVER-NOT-INCLUDED.txt").exists())
             self.assertTrue(output.with_suffix(".zip").is_file())
             args[args.index(str(output))] = str(root / "failed")
-            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Windows"), patch.object(package.platform, "machine", return_value="AMD64"), patch.object(driver, "prepare", side_effect=ValueError("driver unavailable")), patch.object(package, "run"):
+            with patch("sys.argv", args), patch.object(package.platform, "system", return_value="Windows"), patch.object(package.platform, "machine", return_value="AMD64"), patch.object(driver, "stage", side_effect=ValueError("driver unavailable")), patch.object(package, "run"):
                 with self.assertRaises(ValueError): package.main()
             self.assertFalse((root / "failed.zip").exists())
 

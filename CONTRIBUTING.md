@@ -104,7 +104,7 @@ directory:
 make package PACKAGE_OUTPUT=lab/packages/KnightBus-test
 ```
 
-Packaging needs Python 3 and the platform's native build tools. Windows also needs
+Packaging needs Python 3 (3.13 or newer on Windows for private staging ACLs) and the platform's native build tools. Windows also needs
 NSIS 3.08 or newer (`makensis`) and Windows SDK SignTool on PATH. Its signed usbip-win2 driver
 is downloaded and verified automatically, with its license and matching source.
 To use an already prepared driver package, pass
