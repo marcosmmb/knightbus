@@ -38,6 +38,7 @@ impl Notification {
 
 #[cfg(not(windows))]
 mod platform {
+    #![forbid(unsafe_code)]
     use super::*;
     use std::sync::{Condvar, Mutex};
 
@@ -69,6 +70,7 @@ mod platform {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // Owned event handles form this module's native boundary.
 mod platform {
     use super::*;
     use knightbus_core::Error;

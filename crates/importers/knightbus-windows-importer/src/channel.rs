@@ -1,4 +1,5 @@
 //! USB/IP framing for the signed usbip-win2 driver on a private loopback socket.
+#![forbid(unsafe_code)]
 use knightbus_core::{Error, Result, topology as usb, usbip};
 
 pub(crate) const WORD: usize = size_of::<u32>();

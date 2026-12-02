@@ -1,4 +1,5 @@
 //! USB definitions, setup packets and allocation-free descriptor validation.
+#![forbid(unsafe_code)]
 #![no_std]
 //! Class descriptors remain opaque. This is USB metadata, never USB/IP parsing.
 

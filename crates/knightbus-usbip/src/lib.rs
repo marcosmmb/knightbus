@@ -17,6 +17,7 @@
 //! assert_eq!(consumed, bytes.len());
 //! # Ok::<(), knightbus_usbip::Error>(())
 //! ```
+#![forbid(unsafe_code)]
 mod codec;
 mod model;
 mod stream;

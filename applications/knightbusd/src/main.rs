@@ -1,4 +1,5 @@
 //! Native companion process; its management endpoint never carries USB transfers.
+#![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 use knightbus_sdk::{Runtime, config::Configuration, core::Error, ipc::local::Listener};
 use std::path::Path;

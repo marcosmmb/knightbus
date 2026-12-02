@@ -1,4 +1,5 @@
 //! A single deadline and cancellation signal for a multi-step network operation.
+#![forbid(unsafe_code)]
 use knightbus_core::{Error, Result};
 use std::{
     io,

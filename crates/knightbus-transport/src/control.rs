@@ -1,4 +1,5 @@
 //! Bounded management framing, separate from USB/IP.
+#![forbid(unsafe_code)]
 use crate::Stream;
 use crate::operation::Operation;
 use knightbus_core::{CONTROL_VERSION, Error, Event, Reply, Response, Result};

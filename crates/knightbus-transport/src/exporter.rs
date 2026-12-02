@@ -1,5 +1,6 @@
 //! Shared USB/IP serving and native cleanup. Secure hosts bind TLS identity and
 //! control liveness before forwarding; raw serving is an explicit compatibility path.
+#![forbid(unsafe_code)]
 use knightbus_core::{
     usbip::{Context, Direction, Frame, Limits, Message, ReturnHeader, TRANSFER_HEADER_LEN},
     *,

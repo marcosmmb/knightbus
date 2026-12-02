@@ -1,4 +1,5 @@
 //! Authenticated sessions, peer liveness and shared exporter hosting.
+#![forbid(unsafe_code)]
 use crate::{
     Stream,
     control::{Framed, Message, Rate, TICKET_BYTES, TIMEOUT},

@@ -1,4 +1,5 @@
 //! Bounded adapter from usbip-win2 requests to the shared importer worker.
+#![forbid(unsafe_code)]
 use crate::{
     channel::{self, *},
     notification::Notification,

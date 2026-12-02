@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use knightbus_core::Clock;
 use std::time::Instant;
 

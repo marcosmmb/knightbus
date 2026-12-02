@@ -1,6 +1,7 @@
 //! Standard USB/IP stream, bounded framing and request correlation. The caller
 //! supplies a stream authenticated by the shared host, or an explicitly authorized
 //! raw compatibility connection.
+#![forbid(unsafe_code)]
 use crate::operation::Operation;
 use knightbus_core::{
     DescriptorSet as Descriptors,

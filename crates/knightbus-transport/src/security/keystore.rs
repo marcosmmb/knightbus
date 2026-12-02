@@ -49,6 +49,7 @@ pub(super) fn discard(sealed: &[u8]) {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // DPAPI owns its initialized output until LocalFree below.
 fn crypt(input: &[u8], protect: bool) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     use std::ptr;
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};

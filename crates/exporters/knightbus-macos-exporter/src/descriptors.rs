@@ -1,4 +1,5 @@
 //! IORegistry identity mapping and USB descriptor validation.
+#![forbid(unsafe_code)]
 pub use knightbus_core::descriptors::{MAX_CONFIGURATION, configuration};
 use knightbus_core::{Device, DeviceKey, Result};
 /// Build portable inventory from the physical registry location.

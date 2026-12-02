@@ -1,4 +1,5 @@
 //! Bounded pre-authentication work on the listener's poller; no handshake threads.
+#![forbid(unsafe_code)]
 use crate::{
     Stream,
     control::{Rate, TIMEOUT},

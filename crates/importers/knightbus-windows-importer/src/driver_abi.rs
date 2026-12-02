@@ -1,4 +1,5 @@
 //! Layouts from usbip-win2's pinned include/usbip/vhci.h, checked against MSVC.
+#![forbid(unsafe_code)]
 use knightbus_core::{Error, Result, topology::Speed, usbip};
 
 pub(crate) const WORD: usize = size_of::<u32>();

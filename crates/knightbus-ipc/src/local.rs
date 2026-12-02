@@ -1,4 +1,5 @@
 //! OS-authenticated local management. USB data never enters these endpoints.
+#![forbid(unsafe_code)]
 use crate::wire::{LENGTH_PREFIX_BYTES, MAX_FRAME};
 use interprocess::local_socket::{
     GenericFilePath, ListenerOptions,

@@ -6,7 +6,6 @@ use rustls::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-#[cfg_attr(windows, allow(unsafe_code))]
 mod keystore;
 
 /// Maximum certificate or private-key encoding accepted from storage.

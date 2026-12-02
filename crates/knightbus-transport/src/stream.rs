@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::operation::Operation;
 use crate::security::{Channel, Identity, Peers};
 use knightbus_core::{Caller, Error, PeerId, Result};

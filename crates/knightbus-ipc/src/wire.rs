@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use knightbus_core::*;
 /// Maximum complete control frame, including its length prefix.
 // Fits a maximum public certificate in hex plus paired-peer and physical metadata.

@@ -1,4 +1,5 @@
 //! Native resource policy.
+#![forbid(unsafe_code)]
 /// Resource and timeout limits for native USB operations.
 pub mod limits {
     use std::time::Duration;

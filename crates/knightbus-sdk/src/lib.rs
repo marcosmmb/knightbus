@@ -1,5 +1,6 @@
 //! Standalone and embedded hosting of the existing KnightBus engine and native
 //! backends. Management clients carry metadata only; USB streams stay in the host.
+#![forbid(unsafe_code)]
 pub mod activity;
 pub mod cli;
 pub mod config;

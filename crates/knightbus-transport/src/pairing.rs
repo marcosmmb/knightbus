@@ -1,5 +1,6 @@
 //! Short-lived PIN authentication using SPAKE2 and directional AEAD channels.
 //! Discovery supplies addresses only. Certificates are enrolled after PIN proof.
+#![forbid(unsafe_code)]
 use crate::{
     operation::Operation,
     security::{self, Identity, Peers, Store},
