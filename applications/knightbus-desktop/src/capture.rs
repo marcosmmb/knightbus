@@ -141,7 +141,13 @@ pub(crate) fn prepare(directory: std::path::PathBuf, endpoint: String) -> Result
     recover_on_failure(
         || {
             // Refuse to migrate while any connection still owns a device.
-            client.request(Command::Host(core::host::Request::Clear), CONTROL_TIMEOUT_MS).map_err(|_| "The USB sharing helper needs an update. Disconnect active devices, then try sharing again.".to_string())?;
+            client.clear_idle(CONTROL_TIMEOUT_MS).map_err(|error| {
+                if error == core::Error::State {
+                    "The USB sharing helper needs an update. Stop sharing and disconnect active devices, then try again.".to_string()
+                } else {
+                    super::failure(error)
+                }
+            })?;
             drop(client);
             super::shutdown::stop(Path::new(&endpoint))?;
             let transfer = if endpoint != SYSTEM_ENDPOINT {

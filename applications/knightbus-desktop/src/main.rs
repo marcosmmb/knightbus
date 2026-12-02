@@ -185,10 +185,12 @@ fn dispatch_request(
             )
     ) {
         let mut client = knightbus_sdk::connect_local(Path::new(endpoint)).map_err(failure)?;
-        return client
-            .request(command, timeout)
-            .map(present)
-            .map_err(failure);
+        let reply = if matches!(command, Command::Host(core::host::Request::Clear)) {
+            client.clear_idle(timeout).map(|()| Reply::Done)
+        } else {
+            client.request(command, timeout)
+        };
+        return reply.map(present).map_err(failure);
     }
     with_paced_link(state, |link| dispatch(link, endpoint, command, timeout))
 }

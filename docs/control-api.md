@@ -455,7 +455,10 @@ It returns `{"active":false}` only after the background runtime has retired. It
 refuses an active activity on the calling handle, grants belonging to any owner,
 any live/draining/quarantined session, or another activity's unexpired importer
 selection. `Exhausted` means retirement is in progress; retry this explicit
-request before beginning the new role. A lost reply is also safe to retry.
+request before beginning the new role. Rust `Client::clear_idle(timeout_ms)` and
+the desktop role-switch/migration flows perform these retries within one total
+budget, using normal IPC pacing; they never automatically retry an ambiguous I/O
+failure. A lost reply is also safe to retry.
 Prepared selections remain reusable after stop or client exit until this deliberate
 cleanup. Expired grant leases do not automatically discard prepared devices.
 Enrollment remains persistent and is removed only by explicit peer revocation.

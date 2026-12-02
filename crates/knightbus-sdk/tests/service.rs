@@ -683,3 +683,96 @@ fn candidate_check_authenticates_both_endpoints_without_selecting_a_role() {
         Ok(Reply::Sessions(vec![]))
     );
 }
+
+#[test]
+fn idle_cleanup_retries_only_busy_replies_with_one_deadline() {
+    use std::{
+        collections::VecDeque,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    const CLEANUP_MS: u64 = 300;
+    const UPPER_BOUND: Duration = Duration::from_secs(1);
+    const ACCEPT_BOUND: Duration = Duration::from_secs(3);
+    for (responses, expected, expected_calls) in [
+        (
+            vec![
+                Err(Error::Exhausted),
+                Err(Error::Exhausted),
+                Ok(Reply::Done),
+            ],
+            Ok(()),
+            Some(3),
+        ),
+        (vec![Err(Error::State)], Err(Error::State), Some(1)),
+        (
+            vec![Err(Error::Unavailable)],
+            Err(Error::Unavailable),
+            Some(1),
+        ),
+        (vec![], Err(Error::Deadline), None),
+    ] {
+        #[cfg(unix)]
+        let root = Fixture::new();
+        #[cfg(unix)]
+        let endpoint = root.0.join("socket");
+        #[cfg(windows)]
+        let endpoint = PathBuf::from(format!(
+            r"\\.\pipe\kb-clear-{}",
+            knightbus_transport::security::epoch().unwrap()
+        ));
+        let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+        let deadlines = Arc::new(Mutex::new(vec![]));
+        let observed = deadlines.clone();
+        let worker = std::thread::spawn(move || {
+            let end = Instant::now() + ACCEPT_BOUND;
+            let connection = loop {
+                if let Some(connection) = listener.accept().unwrap() {
+                    break connection;
+                }
+                assert!(Instant::now() < end);
+            };
+            let responses = Mutex::new(VecDeque::from(responses));
+            let _ = connection.serve(
+                &ipc::local::Cancellation::default(),
+                |_, command, deadline| match command {
+                    Command::Info => Ok(Reply::Info {
+                        version: CONTROL_VERSION,
+                        epoch: 1,
+                        now: 0,
+                    }),
+                    Command::Host(Setup::Clear) => {
+                        observed.lock().unwrap().push(deadline);
+                        responses
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or(Err(Error::Exhausted))
+                    }
+                    _ => panic!("cleanup must not replay another mutation"),
+                },
+            );
+        });
+        let mut client = Client::connect(&endpoint).unwrap();
+        let start = Instant::now();
+        let result = client.clear_idle(CLEANUP_MS);
+        let elapsed = start.elapsed();
+        drop(client);
+        worker.join().unwrap();
+        assert_eq!(result, expected);
+        assert!(
+            elapsed < UPPER_BOUND,
+            "cleanup exceeded its total budget: {elapsed:?}"
+        );
+        let deadlines = deadlines.lock().unwrap();
+        if let Some(count) = expected_calls {
+            assert_eq!(deadlines.len(), count);
+        } else {
+            assert!(deadlines.len() > 1);
+        }
+        assert!(
+            deadlines.windows(2).all(|pair| pair[0] == pair[1]),
+            "retries renewed the deadline"
+        );
+    }
+}

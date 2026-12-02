@@ -118,6 +118,20 @@ impl Client {
         let remaining = end.saturating_duration_since(Instant::now()).as_millis() as u64;
         self.request(command, remaining)
     }
+    /// Retire an idle selection within one total budget. Only an explicit busy
+    /// response is retried: Clear is idempotent while the native worker retires.
+    /// Other failures, including ambiguous I/O, return without reconnect or replay.
+    pub fn clear_idle(&mut self, timeout_ms: u64) -> Result<()> {
+        let deadline = self.clock.deadline(timeout_ms);
+        loop {
+            match self.paced_call(Command::Host(host::Request::Clear), deadline) {
+                Ok(Reply::Done) => return Ok(()),
+                Ok(_) => return Err(Error::Invalid),
+                Err(Error::Exhausted) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
     /// Call with a relative timeout in milliseconds; detach cancels an accepted attach.
     pub fn request(&mut self, command: Command, timeout_ms: u64) -> Result<Reply> {
         self.paced_call(command, self.clock.deadline(timeout_ms))
