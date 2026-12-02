@@ -190,8 +190,7 @@ impl Device {
         if self.key.id.0 == 0
             || self.key.generation == 0
             || self.wire.bus_id != self.key.id.bus_id()
-            || self.wire.bus_number > u16::MAX.into()
-            || self.wire.device_number > u16::MAX.into()
+            || self.wire.wire_id().is_err()
             || self.configurations.is_empty()
             || self.configurations.len() > crate::descriptors::limits::MAX_CONFIGURATIONS
             || self.configurations.len() != usize::from(self.wire.configurations)
@@ -268,7 +267,9 @@ impl Device {
             .find(|e| e.address == address)
     }
     pub(crate) fn wire_id(&self) -> u32 {
-        (self.wire.bus_number << usbip::DEVICE_BUS_SHIFT) | self.wire.device_number
+        self.wire
+            .wire_id()
+            .expect("registered device address was validated")
     }
 }
 /// Exporter lease lifecycle. Draining and quarantined leases retain ownership.

@@ -1380,3 +1380,33 @@ fn sparse_iso_output_packs_directly_and_validates_before_allocation() {
         .is_err()
     );
 }
+
+#[test]
+fn device_identifier_packing_rejects_truncation_and_field_overlap() {
+    let (
+        Message::ImportReply {
+            device: Some(mut device),
+            ..
+        },
+        _,
+    ) = decode(
+        &fixture("import-success"),
+        Context::Management,
+        Limits::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap()
+    else {
+        panic!()
+    };
+    for (bus, number, expected) in [(0, 0, 0), (1, 2, 0x0001_0002), (65535, 65535, u32::MAX)] {
+        device.bus_number = bus;
+        device.device_number = number;
+        assert_eq!(device.wire_id(), Ok(expected));
+    }
+    for (bus, number) in [(65536, 1), (1, 65536), (u32::MAX, 1), (1, u32::MAX)] {
+        device.bus_number = bus;
+        device.device_number = number;
+        assert!(device.wire_id().is_err());
+    }
+}

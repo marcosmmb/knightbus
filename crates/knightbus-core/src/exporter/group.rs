@@ -39,6 +39,7 @@ impl Group {
         {
             return Err(Error::State);
         }
+        let wire_id = device.wire.wire_id().map_err(|_| Error::Invalid)?;
         let credit = budget.reserve_memory(
             size_of::<(DeviceKey, Entry)>() + size_of::<((SessionId, u32), DeviceKey)>(),
         )?;
@@ -48,7 +49,7 @@ impl Group {
             device.key,
             Entry {
                 backend,
-                wire_id: device.wire_id(),
+                wire_id,
                 budget: budget.clone(),
                 session: None,
                 _credit: credit,

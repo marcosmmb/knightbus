@@ -237,11 +237,7 @@ impl Wire {
             } if d.bus_id == bus_id => (**d).clone(),
             _ => return Err(Error::Denied),
         };
-        if metadata.bus_number > u32::from(u16::MAX) || metadata.device_number > u32::from(u16::MAX)
-        {
-            return Err(Error::Invalid);
-        }
-        let id = (metadata.bus_number << u16::BITS) | metadata.device_number;
+        let id = metadata.wire_id().map_err(|_| Error::Invalid)?;
         let speed = Speed::try_from(metadata.speed).map_err(|_| Error::Unsupported)?;
         let (descriptors, config) = self.read_descriptors(id, speed, operation)?;
         self.capabilities.descriptors(&descriptors)?;
@@ -515,7 +511,7 @@ impl<B: ImporterBackend> Forwarder<B> {
             budget.clone(),
         )?;
         backend.set_waker(Some(wire.connection.waker()));
-        let device_id = (device.device.wire.bus_number << 16) | device.device.wire.device_number;
+        let device_id = device.device.wire.wire_id().map_err(|_| Error::Invalid)?;
         backend.attach(session, device.device, timeout.as_millis() as u64)?;
         Ok(Self {
             backend,

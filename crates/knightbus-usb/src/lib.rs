@@ -128,6 +128,9 @@ const ASSOCIATION_BYTES: usize = 8;
 const ASSOCIATION_FIRST_INTERFACE: usize = 2;
 const ASSOCIATION_INTERFACE_COUNT: usize = 3;
 const USB_REVISION_3_0: u16 = 0x0300;
+const MAX_SUPPORTED_USB_REVISION: u16 = 0x0320;
+// USB 3.x encodes the 512-byte endpoint-zero packet size as a base-two exponent.
+const SUPERSPEED_EP0_EXPONENT: u8 = 9;
 /// Required configuration attribute bit.
 pub const CONFIG_REQUIRED_BIT: u8 = 0x80;
 /// Configuration advertises remote wakeup.
@@ -368,10 +371,13 @@ pub fn validate(device: &[u8], config: &[u8], speed: Speed) -> Result<Topology, 
         Speed::Low => u16::from(device[device::EP0_PACKET]) == LOW_SPEED_MAX_PACKET,
         Speed::Full => FULL_SPEED_PACKET_SIZES.contains(&u16::from(device[device::EP0_PACKET])),
         Speed::High => u16::from(device[device::EP0_PACKET]) == FULL_SPEED_MAX_PACKET,
-        Speed::Super | Speed::SuperPlus => device[device::EP0_PACKET] == 9,
+        Speed::Super | Speed::SuperPlus => device[device::EP0_PACKET] == SUPERSPEED_EP0_EXPONENT,
     };
     let revision = u16_at(device, device::USB_REVISION);
-    if !ep0 || (speed.superspeed() != (revision >= USB_REVISION_3_0)) || revision > 0x0320 {
+    if !ep0
+        || (speed.superspeed() != (revision >= USB_REVISION_3_0))
+        || revision > MAX_SUPPORTED_USB_REVISION
+    {
         return Err("invalid endpoint zero or unsupported USB revision");
     }
     if !(configuration::BYTES..=MAX_CONFIGURATION).contains(&config.len())
@@ -393,6 +399,23 @@ pub fn validate(device: &[u8], config: &[u8], speed: Speed) -> Result<Topology, 
         iso_endpoints: 0,
     };
     ConfigurationParser::new(topology, speed).parse(&config[configuration::BYTES..])
+}
+
+/// Read one length-prefixed USB descriptor without interpreting its class/type.
+/// The returned record includes its two-byte header. Offsets, truncation and
+/// non-progressing lengths are checked before any consumer accesses fields.
+pub fn descriptor_at(bytes: &[u8], offset: usize) -> Result<&[u8], &'static str> {
+    let remaining = bytes
+        .get(offset..)
+        .ok_or("descriptor offset out of bounds")?;
+    if remaining.len() < DESCRIPTOR_HEADER_BYTES {
+        return Err("truncated descriptor header");
+    }
+    let length = usize::from(remaining[0]);
+    if length < DESCRIPTOR_HEADER_BYTES || length > remaining.len() {
+        return Err("invalid descriptor length");
+    }
+    Ok(&remaining[..length])
 }
 
 struct ConfigurationParser {
@@ -418,14 +441,8 @@ impl ConfigurationParser {
     }
     fn parse(mut self, mut bytes: &[u8]) -> Result<Topology, &'static str> {
         while !bytes.is_empty() {
-            if bytes.len() < DESCRIPTOR_HEADER_BYTES {
-                return Err("truncated descriptor header");
-            }
-            let length = bytes[0] as usize;
-            if length < DESCRIPTOR_HEADER_BYTES || length > bytes.len() {
-                return Err("invalid descriptor length");
-            }
-            let (d, remaining) = bytes.split_at(length);
+            let d = descriptor_at(bytes, 0)?;
+            let remaining = &bytes[d.len()..];
             if self.companion.is_some() && d[DESCRIPTOR_TYPE] != companion::TYPE {
                 return Err("missing SuperSpeed endpoint companion");
             }
@@ -622,17 +639,11 @@ pub fn validate_bos(bytes: &[u8], speed: Speed) -> Result<(), &'static str> {
     let mut count = 0;
     let mut super_capability = false;
     while offset < bytes.len() {
-        if bytes.len() - offset < CAPABILITY_HEADER_BYTES {
-            return Err("truncated capability");
-        }
-        let length = usize::from(bytes[offset]);
-        if length < CAPABILITY_HEADER_BYTES
-            || length > bytes.len() - offset
-            || bytes[offset + DESCRIPTOR_TYPE] != CAPABILITY_DESCRIPTOR_TYPE
-        {
+        let d = descriptor_at(bytes, offset)?;
+        let length = d.len();
+        if length < CAPABILITY_HEADER_BYTES || d[DESCRIPTOR_TYPE] != CAPABILITY_DESCRIPTOR_TYPE {
             return Err("invalid capability");
         }
-        let d = &bytes[offset..offset + length];
         if d[CAPABILITY_KIND] == SUPERSPEED_CAPABILITY {
             if length != SUPERSPEED_CAPABILITY_BYTES
                 || super_capability
@@ -693,6 +704,19 @@ fn validate_packet(speed: Speed, kind: u8, packet: u16, interval: u8) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn descriptor_records_reject_truncation_nonprogress_and_unbounded_offsets() {
+        let bytes = [2, 0x24, 3, 0x25, 7];
+        assert_eq!(super::descriptor_at(&bytes, 0), Ok(&bytes[..2]));
+        assert_eq!(super::descriptor_at(&bytes, 2), Ok(&bytes[2..]));
+        for offset in [bytes.len(), bytes.len() + 1, usize::MAX] {
+            assert!(super::descriptor_at(&bytes, offset).is_err());
+        }
+        for invalid in [&[][..], &[2], &[0, 1], &[1, 1], &[3, 1]] {
+            assert!(super::descriptor_at(invalid, 0).is_err());
+        }
+    }
+
     extern crate std;
     use super::*;
     use std::vec;

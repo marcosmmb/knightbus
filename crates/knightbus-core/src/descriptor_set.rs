@@ -100,7 +100,7 @@ impl DescriptorSet {
         let mut offset = descriptors::configuration::BYTES;
         let mut selected = false;
         while offset < config.len() {
-            let d = &config[offset..offset + config[offset] as usize];
+            let d = descriptors::descriptor_at(config, offset).map_err(|_| Error::Invalid)?;
             if d[descriptors::DESCRIPTOR_TYPE] == descriptors::interface::TYPE {
                 selected = alternates[d[descriptors::interface::NUMBER] as usize]
                     == d[descriptors::interface::ALTERNATE];
@@ -118,7 +118,10 @@ impl DescriptorSet {
                 let packet = descriptors::u16_at(d, descriptors::endpoint::MAX_PACKET);
                 let service_bytes = if self.speed.superspeed() && kind != crate::TransferKind::Bulk
                 {
-                    u32::from(descriptors::u16_at(&config[offset + d.len()..], 4))
+                    u32::from(descriptors::u16_at(
+                        &config[offset + d.len()..],
+                        descriptors::companion::BYTES_PER_INTERVAL,
+                    ))
                 } else {
                     u32::from(packet & descriptors::PACKET_SIZE_MASK)
                         * (1 + u32::from(
@@ -223,5 +226,21 @@ mod tests {
         assert_eq!(set.interval(0x81, &alternates), Ok(8));
         assert_eq!(endpoint.allowed_flags, crate::usbip::ISO_ASAP);
         assert_ne!(set.topology().iso_endpoints, 0);
+        // Owned topology and the native raw-descriptor view must interpret the
+        // same records identically, including endpoint reuse across alternates.
+        let parsed = crate::descriptors::configuration(&config).unwrap();
+        for interface in &parsed.interfaces {
+            alternates[interface.number as usize] = interface.alternate;
+            for endpoint in &interface.endpoints {
+                assert_eq!(
+                    set.endpoint(endpoint.address, &alternates).unwrap(),
+                    *endpoint
+                );
+            }
+        }
+        let mut invalid = config;
+        invalid[descriptors::configuration::BYTES] = 0;
+        assert!(crate::descriptors::configuration(&invalid).is_err());
+        assert!(DescriptorSet::new(&budget, &device, &invalid, &[], Speed::High).is_err());
     }
 }

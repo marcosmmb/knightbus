@@ -366,7 +366,7 @@ fn run<E: Access>(
         .find(|d| d.device.bus_id == bus)
         .ok_or(Error::Denied)?
         .device;
-    let wire_id = (device.bus_number << 16) | device.device_number;
+    let wire_id = device.wire_id().map_err(|_| Error::Invalid)?;
     wire.connection.send(&Message::ImportReply {
         status: 0,
         device: Some(Box::new(device)),
