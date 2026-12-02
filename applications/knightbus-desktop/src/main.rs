@@ -160,26 +160,37 @@ async fn request(
                 .map(present)
                 .map_err(|error| export_failure(error, storage));
         }
-        if matches!(
-            command,
-            Command::Attach(_)
-                | Command::Host(
-                    core::host::Request::Discover
-                        | core::host::Request::Browse
-                        | core::host::Request::Export { .. }
-                        | core::host::Request::Clear
-                )
-        ) {
-            let mut client = knightbus_sdk::connect_local(Path::new(&endpoint)).map_err(failure)?;
-            return client
-                .request(command, timeout)
-                .map(present)
-                .map_err(failure);
-        }
-        with_paced_link(&state, |link| dispatch(link, &endpoint, command, timeout))
+        dispatch_request(&state, &endpoint, command, timeout)
     })
     .await
     .map_err(|_| failure(core::Error::Internal))?
+}
+// Network setup and native lifecycle calls use separate IPC clients so a slow
+// operation cannot hold the metadata link needed for live status observations.
+fn dispatch_request(
+    state: &Mutex<Link>,
+    endpoint: &str,
+    command: Command,
+    timeout: u64,
+) -> Result<Value, String> {
+    if matches!(
+        command,
+        Command::Attach(_)
+            | Command::Host(
+                core::host::Request::CheckImport { .. }
+                    | core::host::Request::Discover
+                    | core::host::Request::Browse
+                    | core::host::Request::Export { .. }
+                    | core::host::Request::Clear
+            )
+    ) {
+        let mut client = knightbus_sdk::connect_local(Path::new(endpoint)).map_err(failure)?;
+        return client
+            .request(command, timeout)
+            .map(present)
+            .map_err(failure);
+    }
+    with_paced_link(state, |link| dispatch(link, endpoint, command, timeout))
 }
 fn key(key: core::DeviceKey) -> Value {
     json!({"id":key.id.0.to_string(),"generation":key.generation.to_string()})
@@ -328,6 +339,107 @@ fn main() {
 #[cfg(test)]
 mod pacing_tests {
     use super::*;
+    #[test]
+    fn candidate_authentication_does_not_block_metadata_dispatch() {
+        use knightbus_sdk::ipc::{
+            local::{Cancellation, Listener},
+            private::Directory,
+        };
+        use std::{path::PathBuf, sync::mpsc, time::Duration};
+        const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+        const METADATA_WINDOW: Duration = Duration::from_millis(750);
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("kb-ui-{nonce}"));
+        Directory::open(&root).unwrap();
+        #[cfg(unix)]
+        let endpoint: PathBuf = root.join("ipc");
+        #[cfg(windows)]
+        let endpoint = PathBuf::from(format!(r"\\.\pipe\kb-ui-{nonce}"));
+        let listener = Listener::bind(&endpoint).unwrap();
+        let endpoint = endpoint.to_str().unwrap();
+        let state = Mutex::new(Link::default());
+        let cancellation = Cancellation::default();
+        let (started, receiving) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                std::thread::scope(|scope| {
+                    for _ in 0..2 {
+                        let deadline = Instant::now() + TEST_TIMEOUT;
+                        let connection = loop {
+                            assert!(Instant::now() < deadline);
+                            if let Some(connection) = listener.accept().unwrap() {
+                                break connection;
+                            }
+                        };
+                        scope.spawn(|| {
+                            let _ = connection.serve(&cancellation, |_, command, _| {
+                                Ok(match command {
+                                    Command::Info => Reply::Info {
+                                        epoch: 1,
+                                        now: 0,
+                                        version: core::CONTROL_VERSION,
+                                    },
+                                    Command::Host(core::host::Request::CheckImport { .. }) => {
+                                        started.send(()).unwrap();
+                                        released
+                                            .lock()
+                                            .unwrap()
+                                            .recv_timeout(TEST_TIMEOUT)
+                                            .unwrap();
+                                        Reply::Done
+                                    }
+                                    _ => panic!("unexpected fixture command"),
+                                })
+                            });
+                        });
+                    }
+                });
+            });
+            let authentication = scope.spawn(|| {
+                dispatch_request(
+                    &state,
+                    endpoint,
+                    Command::Host(core::host::Request::CheckImport {
+                        fingerprint: "a".repeat(64),
+                        usb: "192.0.2.1:3337".into(),
+                        control: "192.0.2.1:3338".into(),
+                    }),
+                    CONTROL_TIMEOUT_MS,
+                )
+            });
+            receiving.recv_timeout(TEST_TIMEOUT).unwrap();
+            let (completed, result) = mpsc::channel();
+            let metadata_state = &state;
+            scope.spawn(move || {
+                completed
+                    .send(dispatch_request(
+                        metadata_state,
+                        endpoint,
+                        Command::Info,
+                        CONTROL_TIMEOUT_MS,
+                    ))
+                    .unwrap();
+            });
+            let metadata = result.recv_timeout(METADATA_WINDOW);
+            release.send(()).unwrap();
+            assert!(authentication.join().unwrap().is_ok());
+            cancellation.cancel();
+            server.join().unwrap();
+            assert!(metadata.unwrap().is_ok());
+        });
+        drop(listener);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn concurrent_metadata_requests_keep_the_dispatch_interval() {
         const CLIENTS: usize = 4;
