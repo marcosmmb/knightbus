@@ -36,6 +36,10 @@ pub struct Config {
     /// Cleanup deadline in milliseconds, after which resources quarantine.
     pub cleanup_ms: u64,
 }
+impl Config {
+    /// Default inventory capacity shared with native-broker admission.
+    pub const DEFAULT_DEVICE_LIMIT: usize = 256;
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -47,7 +51,7 @@ impl Default for Config {
                 bytes: 8 * 1024 * 1024,
                 requests: 128,
             },
-            devices: 256,
+            devices: Self::DEFAULT_DEVICE_LIMIT,
             sessions: 64,
             grants: 1024,
             batch: 16,

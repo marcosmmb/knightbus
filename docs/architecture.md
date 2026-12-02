@@ -93,8 +93,14 @@ a small root-owned setuid launcher with one fixed operation: start the installed
 daemon for the installing account. It rejects other accounts, arbitrary arguments
 and writable executables, and clears inherited environment and file descriptors.
 The app invokes this launcher directly, retaining its user-session identity for
-removable-drive consent. The daemon itself is not setuid. The control socket still
-verifies the root server and the delegated local account. A system launch daemon
+removable-drive consent. The daemon itself is not setuid. The elevated supervisor owns native USB handles and starts a worker as the
+installing user. TLS, pairing, discovery, policy and management run in that worker.
+An inherited, bounded private channel carries validated USB operations to the
+supervisor, which drains native requests before terminating the worker. The
+control socket authenticates the installing account; its fixed root-owned alias
+points to a private directory created for each worker launch. On Windows, the
+supervisor similarly creates a medium-integrity worker with administrator groups
+disabled and privileges removed, retaining native controller ownership itself. A system launch daemon
 has no logged-in user session and cannot request this consent on the app's behalf.
 Closing the UI leaves the helper running. After a reboot or full quit, start the
 helper from the app. Administrator authorization is needed for installation or repair.
@@ -206,9 +212,11 @@ A failed initialization does not silently replace a partial identity.
 
 `knightbusd --desktop STATE ENDPOINT` uses account-bound storage on macOS user
 sessions and Windows, with an explicit `--identity-protection account|owner-only`
-override for headless deployments. The macOS root helper uses root-owned filesystem
-storage, not the installing user's login Keychain. Installation resolves the user
-identity before elevation and verifies the private transfer snapshot under root.
+override for headless deployments. The macOS network worker owns identity storage
+as the installing user and uses that user's Keychain in desktop app context.
+Installation resolves the user identity before elevation and verifies the private
+transfer snapshot under root; supervisor startup transfers validated private records
+to the worker account before launching it.
 Windows DPAPI binds to the scheduled task's account; changing that account requires
 an explicit identity migration, not copying the envelope. Root/headless filesystem
 protection and Linux's owner-only storage do not provide equivalent encryption at

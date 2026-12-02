@@ -331,7 +331,7 @@ impl Client {
     pub fn connect(path: &Path) -> Result<Self> {
         Self::connect_account(path, false, IO_TIMEOUT)
     }
-    /// Connect to an explicitly installed root-owned local service, verifying its UID.
+    /// Connect to the installed account worker, accepting a legacy root peer for upgrades.
     #[cfg(target_os = "macos")]
     pub fn connect_system(path: &Path) -> Result<Self> {
         Self::connect_account(path, true, IO_TIMEOUT)
@@ -363,14 +363,15 @@ impl Client {
             .map_err(|_| Error::Deadline)?
             .map_err(|_| Error::Unavailable)?;
         #[cfg(unix)]
-        if stream.peer_creds().map_err(|_| Error::Denied)?.euid()
-            != Some(if system {
-                ROOT_UID
-            } else {
-                rustix::process::geteuid().as_raw()
-            })
         {
-            return Err(Error::Denied);
+            let peer = stream.peer_creds().map_err(|_| Error::Denied)?.euid();
+            // Installed services now run as the authorized account. Accept the
+            // legacy root peer only for authenticated shutdown during upgrades.
+            if peer != Some(rustix::process::geteuid().as_raw())
+                && !(system && peer == Some(ROOT_UID))
+            {
+                return Err(Error::Denied);
+            }
         }
         #[cfg(windows)]
         {

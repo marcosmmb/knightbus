@@ -72,6 +72,34 @@ pub trait ImporterBackend {
     /// Cancel all native requests and retire the virtual attachment.
     fn detach(&mut self, session: SessionId) -> Poll<Result<()>>;
 }
+impl<B: ImporterBackend + ?Sized> ImporterBackend for Box<B> {
+    fn set_waker(&mut self, waker: Option<Waker>) {
+        (**self).set_waker(waker);
+    }
+    fn attach(&mut self, session: SessionId, device: &Device) -> Poll<Result<()>> {
+        (**self).attach(session, device)
+    }
+    fn next_transfer(
+        &mut self,
+        session: SessionId,
+        budget: &crate::Budget,
+    ) -> Option<Result<Transfer>> {
+        (**self).next_transfer(session, budget)
+    }
+    fn next_cancellation(&mut self, session: SessionId) -> Option<u32> {
+        (**self).next_cancellation(session)
+    }
+    fn complete(
+        &mut self,
+        session: SessionId,
+        completion: Completion,
+    ) -> std::result::Result<(), Completion> {
+        (**self).complete(session, completion)
+    }
+    fn detach(&mut self, session: SessionId) -> Poll<Result<()>> {
+        (**self).detach(session)
+    }
+}
 /// Importer lifecycle tracker; native detach confirmation gates reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImporterState {

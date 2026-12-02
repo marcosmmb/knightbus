@@ -37,6 +37,9 @@ pub fn list() -> Result<Vec<PhysicalDevice>> {
 /// OS-owned interface can be captured; that is determined on authorized import.
 #[cfg(target_os = "macos")]
 pub fn inspect(registry: u64) -> Result<Device> {
+    if let Some(broker) = knightbus_broker::client::inherited() {
+        return broker.inspect(registry);
+    }
     use knightbus_macos_exporter::native;
     let id = native::enumerate()?
         .into_iter()

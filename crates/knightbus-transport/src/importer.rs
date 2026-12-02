@@ -102,6 +102,29 @@ pub fn connect_until<
 }
 
 /// Imported inventory and the budget credits for its heap-backed topology.
+/// Import with a backend factory after descriptor validation, supporting native
+/// workers hosted behind a process boundary without changing forwarding policy.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_backend_until<B: ImporterBackend>(
+    stream: crate::Stream,
+    bus_id: usbip::WireString<USBIP_BUS_ID_BYTES>,
+    session: SessionId,
+    budget: Budget,
+    timeout: Duration,
+    operation: &Operation<'_>,
+    capabilities: knightbus_core::Capabilities,
+    factory: impl FnOnce(&Device, Descriptors, Budget) -> Result<B>,
+) -> Result<Forwarder<B>> {
+    operation.check()?;
+    let mut wire = Wire::new(stream, budget.clone(), timeout, capabilities)?;
+    let (device, descriptors) = wire.import_until(bus_id, operation)?;
+    operation.check()?;
+    let backend = factory(device.device(), descriptors, budget)?;
+    operation.check()?;
+    Forwarder::new(backend, wire, device, session)
+}
+
+/// Imported inventory and the budget credits for its heap-backed topology.
 /// Keep this owner alive while using its device metadata.
 pub struct ImportedDevice {
     device: Device,

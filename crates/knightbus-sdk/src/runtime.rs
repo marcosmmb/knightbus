@@ -310,6 +310,32 @@ impl Managed for MacExporter {
         if grants.iter().any(|peer| !peers.contains(*peer)) {
             return Err(Error::Denied);
         }
+        if let Some(broker) = knightbus_broker::client::inherited() {
+            let (device, backend) =
+                broker.exporter(*registry, *storage_unmounted, self.budget.clone())?;
+            let key = device.key;
+            let name = native::enumerate().ok().and_then(|devices| {
+                devices
+                    .into_iter()
+                    .find(|id| id.registry_id == *registry)
+                    .and_then(native::display_name)
+            });
+            self.host.register_backend(device.clone(), name, |group| {
+                group.insert(&device, Box::new(backend), &self.budget)
+            })?;
+            for peer in grants {
+                self.host.execute(
+                    ADMIN,
+                    Command::Authorize {
+                        device: key,
+                        peer: *peer,
+                        allow: true,
+                    },
+                    u64::MAX,
+                )?;
+            }
+            return Ok(());
+        }
         let id = native::enumerate()?
             .into_iter()
             .find(|d| d.registry_id == *registry)

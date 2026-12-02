@@ -19,7 +19,13 @@ its OS account. Normal same-account management requires no elevation. Both hosti
 modes require the native USB permissions and any drivers or extensions needed by
 the selected backend. Running the daemon under a different account does not
 automatically grant other accounts access to its endpoint; use a supported
-account and backend permission arrangement.
+account and backend permission arrangement. On macOS, use the installed desktop
+launcher for privileged native access; ordinary daemon invocations require an
+unprivileged account. An elevated Windows invocation starts a filtered worker for
+networking while retaining native access in its supervisor. SYSTEM, service
+accounts and the built-in Administrator account are not supported for that mode;
+use the installing user's account. Embedded library hosts choose and manage their
+own process privileges.
 
 ## Paths and local endpoints
 

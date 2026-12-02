@@ -356,7 +356,7 @@ pub(crate) mod windows {
     }
 
     // The caller keeps the OS-owned SID alive throughout conversion.
-    pub(super) unsafe fn sid_string(sid: PSID) -> Result<String> {
+    pub(crate) unsafe fn sid_string(sid: PSID) -> Result<String> {
         let mut text = ptr::null_mut();
         // SAFETY: The caller keeps the valid SID alive; the API initializes text with an owned string.
         if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {

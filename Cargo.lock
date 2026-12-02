@@ -394,6 +394,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "knightbus-broker"
+version = "0.1.0"
+dependencies = [
+ "knightbus-core",
+ "knightbus-ipc",
+ "knightbus-macos-exporter",
+ "knightbus-windows-importer",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "knightbus-core"
 version = "0.1.0"
 dependencies = [
@@ -453,6 +465,7 @@ dependencies = [
 name = "knightbus-sdk"
 version = "0.1.0"
 dependencies = [
+ "knightbus-broker",
  "knightbus-core",
  "knightbus-ipc",
  "knightbus-macos-exporter",
@@ -507,6 +520,7 @@ name = "knightbusd"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "knightbus-broker",
  "knightbus-sdk",
  "knightbus-transport",
  "rustix",

@@ -165,7 +165,7 @@ fn host_schema_roundtrips_and_rejects_oversize_and_unknown_fields() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_same_account_daemon_cannot_impersonate_the_root_service() {
+fn installed_service_authenticates_the_authorized_worker_account() {
     let root = Fixture::new();
     let endpoint = root.0.join("socket");
     // Normal tests run unprivileged. Root-only integration is kept in the lab.
@@ -175,17 +175,23 @@ fn a_same_account_daemon_cannot_impersonate_the_root_service() {
         Err(error) => panic!("Unexpected endpoint failure: {error}"),
     }
     let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+    let service = Arc::new(
+        Service::open_with_protection(
+            &root.0.join("identity"),
+            knightbus_sdk::service::IdentityProtection::OwnerOnly,
+        )
+        .unwrap(),
+    );
+    let serving = service.clone();
     let worker = std::thread::spawn(move || {
-        loop {
-            if listener.accept().unwrap().is_some() {
-                break;
-            }
-        }
+        serving.serve(&listener).unwrap();
     });
+    let mut client = Client::connect_system(&endpoint).unwrap();
     assert!(matches!(
-        Client::connect_system(&endpoint),
-        Err(Error::Denied)
+        client.call(Command::Host(Setup::Status), TIMEOUT_MS),
+        Ok(Reply::Host(SetupReply::Status(_)))
     ));
+    service.shutdown();
     worker.join().unwrap();
 }
 

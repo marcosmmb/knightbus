@@ -148,7 +148,7 @@ impl Service {
             pairing: Mutex::new(None),
         })
     }
-    /// Open the privileged desktop helper after the app authorizes its startup.
+    /// Open the desktop worker after the app authorizes supervisor startup.
     #[cfg(target_os = "macos")]
     pub fn open_desktop(state: &Path) -> Result<Self> {
         if !capture_ready() {
@@ -386,7 +386,7 @@ impl Service {
                     discovery: cfg!(feature = "mdns"),
                     pin_pairing: true,
                     grant_leases: true,
-                    process_id: std::process::id(),
+                    process_id: knightbus_broker::client::owner_pid(),
                     capture_ready: capture_ready(),
                     storage_consent_ready: capture_ready() && self.app_context,
                     driver: self.driver,
@@ -933,7 +933,7 @@ fn unhex(value: &str) -> Result<Vec<u8>> {
 fn capture_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
-        rustix::process::geteuid().is_root()
+        knightbus_broker::client::inherited().is_some()
     }
     #[cfg(not(target_os = "macos"))]
     {

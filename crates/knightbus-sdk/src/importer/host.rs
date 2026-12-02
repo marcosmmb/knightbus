@@ -274,14 +274,25 @@ impl Host {
         );
         let (stream, remote) = self.connect(&operation)?;
         let budget = self.budget.clone();
-        let mut forwarding = knightbus_windows_importer::backend::connect_until(
+        let mut forwarding = knightbus_transport::importer::connect_backend_until(
             stream,
             key.id.bus_id(),
             id,
             budget,
             Duration::from_millis(deadline.saturating_sub(self.now()).min(ATTACH_TIMEOUT_MS)),
             &operation,
-            || Ok(knightbus_windows_importer::native::Controller::owned()),
+            knightbus_windows_importer::backend::CAPABILITIES,
+            |device, descriptors, budget| -> Result<Box<dyn ImporterBackend>> {
+                if let Some(broker) = knightbus_broker::client::inherited() {
+                    Ok(Box::new(broker.importer(device, &descriptors, budget)?))
+                } else {
+                    Ok(Box::new(knightbus_windows_importer::backend::new(
+                        || Ok(knightbus_windows_importer::native::Controller::owned()),
+                        descriptors,
+                        budget,
+                    )?))
+                }
+            },
         )?;
         loop {
             let expired = self.now() >= deadline && forwarding.state() == ImporterState::Attaching;

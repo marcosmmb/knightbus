@@ -1,6 +1,5 @@
 //! Explicit macOS administrator installation. Only the daemon is privileged.
 use knightbus_sdk::{
-    SYSTEM_ENDPOINT,
     core::{Error, Result},
     ipc::private::Directory,
     macos::{
@@ -120,16 +119,15 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
         &source_program.with_file_name("knightbus-launcher"),
         Helper::Launcher,
     )?;
-    // An existing listener must be stopped through authenticated IPC first.
-    if Path::new(SYSTEM_ENDPOINT).symlink_metadata().is_ok() {
-        return Err(Error::State);
-    }
     protected_directory(Path::new(PROGRAM_DIR), PROGRAM_MODE)?;
     protected_directory(Path::new(STATE_DIR), PRIVATE_MODE)?;
-    protected_directory(Path::new(ENDPOINT_DIR), PROGRAM_MODE)?;
+    let _guard = super::supervisor::installation_guard(uid)?;
+    if !Path::new(ENDPOINT_DIR).exists() {
+        protected_directory(Path::new(ENDPOINT_DIR), PROGRAM_MODE)?;
+    }
     let identity = Path::new(IDENTITY_DIR);
     if identity.exists() {
-        if security::display_fingerprint(Store::open(identity)?.identity()?.peer()) != expected {
+        if installed_fingerprint(identity, uid)? != expected {
             return Err(Error::Denied);
         }
     } else {
@@ -218,7 +216,7 @@ pub(super) fn restart(uid: u32) -> Result<()> {
         return Err(Error::Denied);
     }
     let state = Path::new(IDENTITY_DIR);
-    let fingerprint = security::display_fingerprint(Store::open(state)?.identity()?.peer());
+    let fingerprint = installed_fingerprint(state, uid)?;
     install(uid, state, &fingerprint)
 }
 
@@ -248,12 +246,49 @@ fn install_program(source: &Path, target: &Path, mode: u32, helper: Helper) -> R
     result
 }
 
-/// Recreate the volatile root-owned endpoint directory after a reboot.
-pub(super) fn prepare_endpoint() -> Result<()> {
-    if !rustix::process::geteuid().is_root() {
+// The installed identity belongs to the worker account after migration. Root
+// needs only the bounded public certificate to compare upgrade identity; it
+// must never open the user's key store or interpret its private-key reference.
+fn installed_fingerprint(state: &Path, uid: u32) -> Result<String> {
+    let directory = File::from(
+        rustix::fs::open(
+            state,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::Denied)?,
+    );
+    let metadata = directory.metadata().map_err(|_| Error::Denied)?;
+    if ![ROOT_UID, uid].contains(&metadata.uid()) || metadata.mode() & NON_OWNER_ACCESS != 0 {
         return Err(Error::Denied);
     }
-    protected_directory(Path::new(ENDPOINT_DIR), PROGRAM_MODE)
+    let certificate = File::from(
+        rustix::fs::openat(
+            &directory,
+            "certificate.der",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::Denied)?,
+    );
+    let file = certificate.metadata().map_err(|_| Error::Denied)?;
+    if !file.is_file()
+        || file.uid() != metadata.uid()
+        || file.nlink() != 1
+        || file.mode() & NON_OWNER_ACCESS != 0
+        || file.len() > security::MAX_CREDENTIAL_BYTES as u64
+    {
+        return Err(Error::Denied);
+    }
+    let mut bytes = Vec::new();
+    certificate
+        .take(security::MAX_CREDENTIAL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Denied)?;
+    if bytes.is_empty() || bytes.len() > security::MAX_CREDENTIAL_BYTES {
+        return Err(Error::Denied);
+    }
+    Ok(security::display_fingerprint(security::fingerprint(&bytes)))
 }
 
 #[cfg(test)]
@@ -310,6 +345,17 @@ mod tests {
             fs::read(source.join("identity.bin")).unwrap(),
             fs::read(target.join("identity.bin")).unwrap()
         );
+        assert_eq!(installed_fingerprint(&source, uid).unwrap(), fingerprint);
+        fs::remove_file(source.join("certificate.der")).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(source.join("certificate.der"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(installed_fingerprint(&source, uid), Err(Error::Denied));
         fs::remove_file(source.join("certificate.der")).unwrap();
         symlink(
             peer_dir.join("certificate.der"),
