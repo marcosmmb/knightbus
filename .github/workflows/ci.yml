@@ -100,6 +100,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Select Python with private Windows staging ACL support
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
       - run: cargo +1.88.0 fmt --manifest-path applications/knightbus-desktop/Cargo.toml --check
       - run: cargo +1.88.0 clippy --manifest-path applications/knightbus-desktop/Cargo.toml --all-targets --locked -- -D warnings
