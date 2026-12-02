@@ -853,7 +853,17 @@ impl Native {
                         wake.notify();
                     },
                 );
-                pipe(&self.interfaces, &self.routes, address).ok_or(Error::Unavailable)?.enqueueIORequestWithData_transactionList_transactionListCount_firstFrameNumber_options_error_completionHandler(&op.data,NonNull::new(op.iso.as_mut_ptr()).unwrap(),op.iso.len(),0,IOUSBHostIsochronousTransferOptions::None,Some(&mut error),RcBlock::as_ptr(&iso_callback))
+                let pipe =
+                    pipe(&self.interfaces, &self.routes, address).ok_or(Error::Unavailable)?;
+                pipe.enqueueIORequestWithData_transactionList_transactionListCount_firstFrameNumber_options_error_completionHandler(
+                    &op.data,
+                    NonNull::new(op.iso.as_mut_ptr()).unwrap(),
+                    op.iso.len(),
+                    0,
+                    IOUSBHostIsochronousTransferOptions::None,
+                    Some(&mut error),
+                    RcBlock::as_ptr(&iso_callback),
+                )
             }
         };
         Ok((accepted, error))

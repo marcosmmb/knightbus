@@ -50,6 +50,46 @@ fn failure(error: core::Error) -> String {
     format!("{error}: {}", knightbus_sdk::guidance(error))
 }
 
+#[cfg(target_os = "macos")]
+fn export_failure(error: core::Error, storage: bool) -> String {
+    match error {
+        core::Error::Denied if storage => concat!(
+            "macOS blocked removable-drive access; the device was not shared. ",
+            "Check Removable Volumes under System Settings → Privacy & Security → Files & Folders → KnightBus. ",
+            "If it is already allowed, quit KnightBus completely and restart its helper from the app."
+        ).into(),
+        core::Error::Deadline => "Sharing timed out. Refresh local devices before trying again.".into(),
+        other => failure(other),
+    }
+}
+
+fn dispatch(
+    link: &mut Link,
+    endpoint: &str,
+    command: Command,
+    timeout: u64,
+) -> Result<Value, String> {
+    if link.endpoint != endpoint {
+        link.client = None;
+        link.endpoint = endpoint.to_owned();
+    }
+    if link.client.is_none() {
+        link.client = Some(knightbus_sdk::connect_local(Path::new(endpoint)).map_err(failure)?);
+    }
+    let result = link
+        .client
+        .as_mut()
+        .ok_or_else(|| failure(core::Error::Unavailable))?
+        .request(command, timeout);
+    match result {
+        Ok(reply) => Ok(present(reply)),
+        Err(error) => {
+            link.client = None;
+            Err(failure(error))
+        }
+    }
+}
+
 // Hold the client lock across pacing and dispatch. Concurrent invocations must
 // observe the previous completed request before choosing their send time.
 fn with_paced_link<T>(
@@ -102,18 +142,23 @@ async fn request(
                 endpoint.clone(),
             )?;
             // Helper migration replaces the socket; discard the previous metadata link.
-            state.lock().map_err(|_| failure(core::Error::Internal))?.client = None;
+            state
+                .lock()
+                .map_err(|_| failure(core::Error::Internal))?
+                .client = None;
             let storage = matches!(
                 command,
-                Command::Host(core::host::Request::Export { storage_unmounted: true, .. })
+                Command::Host(core::host::Request::Export {
+                    storage_unmounted: true,
+                    ..
+                })
             );
-            let mut client = knightbus_sdk::Client::connect_system(Path::new(&endpoint))
-                .map_err(failure)?;
-            return client.request_export(command).map(present).map_err(|error| match error {
-                core::Error::Denied if storage => "macOS blocked removable-drive access; the device was not shared. Check Removable Volumes under System Settings → Privacy & Security → Files & Folders → KnightBus. If it is already allowed, quit KnightBus completely and restart its helper from the app.".into(),
-                core::Error::Deadline => "Sharing timed out. Refresh local devices before trying again.".into(),
-                other => failure(other),
-            });
+            let mut client =
+                knightbus_sdk::Client::connect_system(Path::new(&endpoint)).map_err(failure)?;
+            return client
+                .request_export(command)
+                .map(present)
+                .map_err(|error| export_failure(error, storage));
         }
         if matches!(
             command,
@@ -126,30 +171,12 @@ async fn request(
                 )
         ) {
             let mut client = knightbus_sdk::connect_local(Path::new(&endpoint)).map_err(failure)?;
-            return client.request(command, timeout).map(present).map_err(failure);
+            return client
+                .request(command, timeout)
+                .map(present)
+                .map_err(failure);
         }
-        with_paced_link(&state, |link| {
-        if link.endpoint != endpoint {
-            link.client = None;
-            link.endpoint = endpoint.clone();
-        }
-        if link.client.is_none() {
-            let client = knightbus_sdk::connect_local(Path::new(&endpoint));
-            link.client = Some(client.map_err(failure)?);
-        }
-        let result = link
-            .client
-            .as_mut()
-            .ok_or_else(|| failure(core::Error::Unavailable))?
-            .request(command, timeout);
-        match result {
-            Ok(reply) => Ok(present(reply)),
-            Err(error) => {
-                link.client = None;
-                Err(failure(error))
-            }
-        }
-        })
+        with_paced_link(&state, |link| dispatch(link, &endpoint, command, timeout))
     })
     .await
     .map_err(|_| failure(core::Error::Internal))?
@@ -218,8 +245,16 @@ async fn defaults(app: tauri::AppHandle) -> Result<Value, String> {
     let endpoint = "/run/knightbus/control";
     let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        json!({"version":core::VERSION,"endpoint":endpoint,"localEndpoint":companion::endpoint(&directory),"name":computer::name(),"address":computer::address()})
-    }).await.map_err(|e| e.to_string())
+        json!({
+            "version": core::VERSION,
+            "endpoint": endpoint,
+            "localEndpoint": companion::endpoint(&directory),
+            "name": computer::name(),
+            "address": computer::address(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 fn main() {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
