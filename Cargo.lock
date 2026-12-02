@@ -481,6 +481,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "knightbus-native-linux-test"
+version = "0.1.0"
+dependencies = [
+ "knightbus-core",
+ "knightbus-linux-importer",
+ "knightbus-transport",
+]
+
+[[package]]
 name = "knightbus-sdk"
 version = "0.1.0"
 dependencies = [

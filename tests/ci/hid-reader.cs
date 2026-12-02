@@ -88,25 +88,31 @@ public static class KnightBusHidOracle {
         return data;
     }
 
-    public static string[] Run() {
+    public static string[] Run() { return Run(true); }
+
+    public static string[] Run(bool features) {
         var checks = new List<string>();
         using (var handle = Find()) {
             Check(handle != null, "fixture is visible through the Windows HID API");
             checks.Add("windows_hid_vid_pid_enumerated");
             var initial = Report(0x4b, 0x42, 1, 0x23, 0x45, 0x67, 0x89, 0xab);
             var received = new byte[ReportWithIdBytes];
+            if (features) {
             Check(HidD_GetFeature(handle, received, received.Length), "feature input completed");
             Check(received.SequenceEqual(initial), "initial feature payload exact");
             checks.Add("windows_control_input_payload_exact");
+            }
             using (var stream = new FileStream(handle, FileAccess.ReadWrite, StreamBufferBytes, true)) {
                 Check(Read(stream, handle).SequenceEqual(initial), "initial interrupt payload exact");
                 checks.Add("windows_interrupt_input_payload_exact");
                 var output = Report(0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87);
+                if (features) {
                 Check(HidD_SetFeature(handle, output, output.Length), "feature output completed");
                 received = new byte[ReportWithIdBytes];
                 Check(HidD_GetFeature(handle, received, received.Length), "feature echo completed");
                 Check(received.SequenceEqual(output), "feature output reached Mac peripheral");
                 checks.Add("windows_control_output_echo_exact");
+                }
                 var interrupt = Report(0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88);
                 var pending = stream.BeginWrite(interrupt, 0, interrupt.Length, null, null);
                 if (!pending.AsyncWaitHandle.WaitOne(TimeoutMs)) {

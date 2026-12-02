@@ -1,0 +1,15 @@
+[package]
+name = "knightbus-native-linux-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+knightbus-core = { path = "../../crates/knightbus-core" }
+knightbus-transport = { path = "../../crates/knightbus-transport" }
+knightbus-linux-importer = { path = "../../crates/importers/knightbus-linux-importer" }
+
+[lints]
+workspace = true

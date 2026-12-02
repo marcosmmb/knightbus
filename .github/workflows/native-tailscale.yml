@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
+      - tests/native-linux/**
+      - applications/knightbus*/**
       - crates/**
       - Cargo.*
       - rust-toolchain.toml
@@ -14,6 +16,8 @@ on:
     paths:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
+      - tests/native-linux/**
+      - applications/knightbus*/**
       - crates/**
       - Cargo.*
       - rust-toolchain.toml
@@ -36,14 +40,56 @@ jobs:
         include:
           - os: macos-15-intel
             role: mac
+            side: exporter
+            pair: mac-windows
             package: knightbus-macos-exporter
             cache: native-usb
           - os: windows-2022
             role: windows
+            side: importer
+            pair: mac-windows
             package: knightbus-windows-importer
             cache: native-importer
+          - os: macos-15-intel
+            role: mac
+            side: exporter
+            pair: mac-linux
+            package: knightbus-macos-exporter
+            cache: native-usb
+          - os: ubuntu-24.04
+            role: linux
+            side: importer
+            pair: mac-linux
+            package: knightbus-native-linux-test
+            cache: native-linux
+          - os: ubuntu-24.04
+            role: linux
+            side: exporter
+            pair: linux-windows
+            package: knightbusd
+            cache: native-linux
+          - os: windows-2022
+            role: windows
+            side: importer
+            pair: linux-windows
+            package: knightbus-windows-importer
+            cache: native-importer
+          - os: ubuntu-24.04
+            role: linux
+            side: exporter
+            pair: linux-linux
+            package: knightbusd
+            cache: native-linux
+          - os: ubuntu-24.04
+            role: linux
+            side: importer
+            pair: linux-linux
+            package: knightbus-native-linux-test
+            cache: native-linux
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
+    env:
+      NATIVE_PAIR: ${{ matrix.pair }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -72,6 +118,12 @@ jobs:
             target
           key: ${{ matrix.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo build -p ${{ matrix.package }} --locked
+      - name: Prepare native Linux tools
+        if: matrix.role == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-tools-$(uname -r) linux-modules-extra-$(uname -r)
+          cargo build -p knightbus -p knightbusd -p knightbus-native-linux-test --locked
       - name: Build OS-visible Mac USB peripheral
         if: matrix.role == 'mac'
         run: clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework IOUSBHost tests/ci/usb-fixture.m -o "$PROBE_DIR/usb-fixture"
@@ -112,7 +164,7 @@ jobs:
           oauth-client-id: ${{ vars.TS_CLIENT_ID }}
           audience: ${{ vars.TS_AUDIENCE }}
           tags: tag:knightbus-ci
-          hostname: kb-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.role }}
+          hostname: kb-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.pair }}-${{ matrix.side }}
           version: 1.104.4
           retry: 1
           args: --accept-dns=false
@@ -131,30 +183,30 @@ jobs:
         run: |
           echo "TAILSCALE_IP=$(tailscale ip -4)" >> "$GITHUB_ENV"
           tailscale status
-      - name: Start real macOS exporter
-        if: matrix.role == 'mac'
+      - name: Start real exporter
+        if: matrix.side == 'exporter'
         env:
           KNIGHTBUS_NATIVE_TEST_SEED: ${{ secrets.KNIGHTBUS_NATIVE_TEST_SEED }}
         run: python3 tests/ci/hosted_native.py start
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: matrix.role == 'mac'
+        if: matrix.side == 'exporter'
         with:
-          name: native-endpoint-${{ github.run_attempt }}
+          name: native-endpoint-${{ matrix.pair }}-${{ github.run_attempt }}
           path: ${{ env.PROBE_DIR }}/endpoint.json
           retention-days: 1
-      - name: Exercise real Windows importer and HID APIs
-        if: matrix.role == 'windows'
+      - name: Exercise real importer and HID APIs
+        if: matrix.side == 'importer'
         env:
           GH_TOKEN: ${{ github.token }}
           KNIGHTBUS_NATIVE_TEST_SEED: ${{ secrets.KNIGHTBUS_NATIVE_TEST_SEED }}
         run: python tests/ci/hosted_native.py client
       - name: Verify both native hosts completed
-        if: matrix.role == 'mac'
+        if: matrix.side == 'exporter'
         run: python3 tests/ci/hosted_native.py wait
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: native-tailscale-result-${{ matrix.role }}
+          name: native-tailscale-result-${{ matrix.pair }}-${{ matrix.side }}
           path: |
             ${{ env.PROBE_DIR }}/*.json
             ${{ env.PROBE_DIR }}/*.log
