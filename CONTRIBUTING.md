@@ -52,15 +52,23 @@ API docs describe individual types and methods; keep those comments beside the c
 
 ## Native USB CI
 
-The native USB workflows use disposable GitHub-hosted runners. A macOS fixture
-creates an OS-visible USB HID peripheral through IOUSBHostControllerInterface;
-the real macOS exporter captures it. The Windows test installs the pinned,
-signed USB/IP controller and runs the real importer. Windows HID API calls
-check control and interrupt transfers, payload integrity, device removal, and
-resource cleanup. These tests exercise the native adapters without physical USB
-hardware. The fixture implements peripheral behavior, not forwarding logic.
+The native USB workflows use disposable GitHub-hosted runners for macOS → Windows,
+macOS → Linux, Linux → Windows, and Linux → Linux. Each pair uses separate hosts.
+The macOS fixture creates an OS-visible HID peripheral through
+IOUSBHostControllerInterface. The Linux fixture uses a kernel HID gadget and a
+loopback-only system USB/IP connection to expose that peripheral to the real
+libusb exporter. The system tool is a fixture dependency, not a KnightBus runtime
+dependency. The Windows importer uses the pinned, signed USB/IP controller;
+the Linux importer uses the kernel `vhci_hcd` controller.
 
-The two runners communicate over Tailscale using the normal KnightBus TLS
+Native HID APIs check exact interrupt IN/OUT payloads, device removal, and zero
+retained importer resources. Exporter shutdown must complete, and Linux must
+restore the original local HID driver. The macOS fixture also checks HID feature
+control transfers; the kernel HID gadget does not implement feature echo. These
+fixtures implement peripheral behavior, not forwarding logic, and do not establish
+physical-device compatibility.
+
+The paired runners communicate over Tailscale using the normal KnightBus TLS
 connection. Configure repository variables `TS_CLIENT_ID` and `TS_AUDIENCE`
 for a Tailscale OIDC trust credential with Auth Keys write access and
 `tag:knightbus-ci`. Grant tagged peers TCP access to ports 39472 (test
@@ -68,7 +76,7 @@ coordination), 39473 (KnightBus data), and 39474 (KnightBus control).
 Keep this CI tag isolated from unrelated tailnet nodes in the tailnet policy.
 Configure the Actions secret `KNIGHTBUS_NATIVE_TEST_SEED` as 32 random bytes
 encoded as 64 hexadecimal characters. The harness derives an authorization token
-bound to repository, run ID and attempt; both runner jobs receive the seed through
+bound to repository, run ID, attempt, and platform pair; both jobs receive the seed through
 Actions secrets, and remove it from the environment before launching native hosts.
 Tokens are not included in endpoint artifacts or logs. Every coordination endpoint
 requires this token and an overlay source address; the first authenticated peer
@@ -99,7 +107,7 @@ identity keys are excluded. The macOS component workflow also checks native
 transfers independently, without Tailscale. Neither workflow depends on `lab/`.
 Native fixtures require privileges provided by the hosted runner images; they
 are separate from the unprivileged workspace tests. Current device coverage is
-a vendor-defined USB 2 full-speed HID peripheral with control and interrupt
+vendor-defined USB 2 HID peripherals with control and interrupt
 IN/OUT endpoints. Bulk, isochronous, desktop UI, and physical-hardware behavior
 require separate coverage.
 

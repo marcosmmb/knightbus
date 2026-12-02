@@ -24,7 +24,8 @@ and SDK. Physical-device validation of the Linux directions is pending.
 | Linux KnightBus exporter → Windows 11 Pro x64 (10.0.26300) importer | Paired TLS; native HID enumeration; exact interrupt IN/OUT round trip; detach with no retained request or byte credits |
 | Linux KnightBus exporter → external Linux `usbip` / `vhci_hcd` | Native HID enumeration, cancellation, detach, and restoration of the original local interface driver |
 | External Linux `usbipd` / kernel USB gadget → Linux KnightBus importer | Native HID enumeration, exact interrupt IN/OUT round trip, and confirmed virtual-port retirement with no retained byte or request credits |
-| macOS exporter → Linux importer | Not yet validated |
+| macOS exporter → Linux importer | Paired TLS; native HID enumeration; exact interrupt IN/OUT round trip; confirmed removal with no retained byte or request credits |
+| Linux exporter → Linux importer on a separate host | Paired TLS; native HID enumeration; exact interrupt IN/OUT round trip; confirmed removal and restoration of the exporter interface driver |
 
 External peers are system installations used for interoperability, never bundled
 or invoked by the KnightBus adapters. Virtual fixtures do not establish physical
