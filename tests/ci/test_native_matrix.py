@@ -1,5 +1,8 @@
 """Pair isolation and required native evidence cannot silently lose coverage."""
 import unittest
+import tempfile
+from pathlib import Path
+from linux_native import usb_device_path
 from unittest.mock import patch
 from hosted_native import pair, required_checks, WINDOWS_REQUIRED
 from coordination import authorization
@@ -27,6 +30,16 @@ class NativeMatrixTests(unittest.TestCase):
             self.assertIn('linux_interrupt_round_trip_payload_exact', checks)
             self.assertIn('native_linux_importer_budget_zero_after_detach', checks)
             self.assertIn('linux_hid_device_removed_after_detach', checks)
+
+    def test_source_exclusion_does_not_exclude_an_entire_root_hub(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary) / 'usb4'
+            source = hub / '4-1'
+            hid = source / '4-1:1.0' / 'hidraw0'
+            hid.mkdir(parents=True)
+            (hub / 'idVendor').write_text('1d6b')
+            (source / 'idVendor').write_text('1209')
+            self.assertEqual(usb_device_path(hid), source.resolve())
 
     def test_unknown_pair_is_rejected_everywhere(self):
         with patch.dict('os.environ', {'NATIVE_PAIR': 'unknown'}):

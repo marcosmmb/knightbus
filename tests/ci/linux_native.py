@@ -25,6 +25,11 @@ REQUIRED = frozenset({
 })
 
 
+def usb_device_path(hid):
+    """Exclude the physical source device, never its parent USB root hub."""
+    return next((p for p in hid.resolve().parents if (p / 'idVendor').exists()), None)
+
+
 class LinuxHost(NativeHost):
     def __init__(self, root, listen_host, advertised_host):
         super().__init__(root, listen_host, advertised_host)
@@ -121,7 +126,9 @@ def importer(root, config, enroll):
         excluded = root / 'existing-hid.json'
         existing = []
         for hid in Path('/sys/class/hidraw').glob('hidraw*'):
-            existing.extend(str(p) for p in hid.resolve().parents if (p / 'idVendor').exists())
+            device = usb_device_path(hid)
+            if device is not None:
+                existing.append(str(device))
         excluded.write_text(json.dumps(existing))
         with (root / 'importer.log').open('w') as log:
             process = subprocess.Popen([executable, remote['data'], remote['control'], state,
