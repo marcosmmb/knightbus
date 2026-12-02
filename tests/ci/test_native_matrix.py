@@ -1,6 +1,8 @@
 """Pair isolation and required native evidence cannot silently lose coverage."""
 import unittest
 import tempfile
+import json
+from linux_fixture import cleanup
 from pathlib import Path
 from linux_native import usb_device_path
 from unittest.mock import patch
@@ -40,6 +42,19 @@ class NativeMatrixTests(unittest.TestCase):
             (hub / 'idVendor').write_text('1d6b')
             (source / 'idVendor').write_text('1209')
             self.assertEqual(usb_device_path(hid), source.resolve())
+
+    def test_fixture_cleanup_never_detaches_a_reused_kernel_port(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'fixture-state.json').write_text(json.dumps({
+                'processes': [], 'port': 0, 'kernel_device': '00010001'}))
+            (root / 'status').write_text('hub port sta spd dev sockfd local_busid\n'
+                                       'hs 0000 006 003 00020002 000000 4-1\n')
+            with patch('linux_fixture.CONTROLLER', root), patch('linux_fixture.run') as command:
+                with self.assertRaisesRegex(RuntimeError, 'port was reused'):
+                    cleanup(root)
+                command.assert_not_called()
+            self.assertTrue((root / 'fixture-state.json').exists())
 
     def test_unknown_pair_is_rejected_everywhere(self):
         with patch.dict('os.environ', {'NATIVE_PAIR': 'unknown'}):

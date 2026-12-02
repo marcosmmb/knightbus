@@ -25,6 +25,12 @@ LIFETIME = 1200
 CONTROLLER = Path('/sys/devices/platform/vhci_hcd.0')
 GADGET = Path('/sys/kernel/config/usb_gadget/knightbus-ci')
 UDC = 'usbip-vudc.0'
+# Kernel vhci status columns: hub, port, state, speed, device, socket, bus ID.
+PORT_COLUMN = 1
+STATE_COLUMN = 2
+DEVICE_COLUMN = 4
+EMPTY_PORT_STATE = '004'
+PERMISSION_BITS = 0o777
 
 
 def run(*args):
@@ -73,7 +79,7 @@ def create(root, uid):
                 raise RuntimeError('Fixture controller is already in use')
         attach = CONTROLLER / 'attach'
         info = attach.stat()
-        state['attach'] = [info.st_uid, info.st_gid, info.st_mode & 0o777]
+        state['attach'] = [info.st_uid, info.st_gid, info.st_mode & PERMISSION_BITS]
         os.chown(attach, uid, -1)
         save()
         GADGET.mkdir()
@@ -104,7 +110,7 @@ def create(root, uid):
             server = subprocess.Popen([tool('usbipd'), '-4', '-e', '--tcp-port', str(PORT)], stdout=log, stderr=log, start_new_session=True)
         state['processes'].append(server.pid)
         save()
-        occupied = {line.split()[1] for line in (CONTROLLER / 'status').read_text().splitlines()[1:] if line.split()[2] != '004'}
+        occupied = {line.split()[PORT_COLUMN] for line in (CONTROLLER / 'status').read_text().splitlines()[1:] if line.split()[STATE_COLUMN] != EMPTY_PORT_STATE}
         deadline = time.monotonic() + TIMEOUT
         while True:
             try:
@@ -115,11 +121,11 @@ def create(root, uid):
                     raise
                 time.sleep(POLL)
         attached = [line.split() for line in (CONTROLLER / 'status').read_text().splitlines()[1:]
-                    if line.split()[2] != '004' and line.split()[1] not in occupied]
+                    if line.split()[STATE_COLUMN] != EMPTY_PORT_STATE and line.split()[PORT_COLUMN] not in occupied]
         if len(attached) != 1:
             raise RuntimeError('Fixture attachment was not uniquely identified')
-        state['port'] = int(attached[0][1])
-        state['kernel_device'] = attached[0][4]
+        state['port'] = int(attached[0][PORT_COLUMN])
+        state['kernel_device'] = attached[0][DEVICE_COLUMN]
         save()
         while not devices():
             if time.monotonic() >= deadline:
@@ -155,9 +161,9 @@ def cleanup(root):
             pass
     if state.get('port') is not None:
         rows = [line.split() for line in (CONTROLLER / 'status').read_text().splitlines()[1:]]
-        current = next((row for row in rows if int(row[1]) == state['port']), None)
-        if current and current[2] != '004':
-            if current[4] != state['kernel_device']:
+        current = next((row for row in rows if int(row[PORT_COLUMN]) == state['port']), None)
+        if current and current[STATE_COLUMN] != EMPTY_PORT_STATE:
+            if current[DEVICE_COLUMN] != state['kernel_device']:
                 raise RuntimeError('Fixture port was reused; refusing to detach it')
             run(tool('usbip'), 'detach', '-p', state['port'])
     if state.get('gadget') and GADGET.exists():
