@@ -878,6 +878,19 @@ mod tests {
             .unwrap();
         assert_eq!(importer.next_cancellation(SESSION), None);
     }
+    struct ObserveEof {
+        stream: UnixStream,
+        observed: mpsc::SyncSender<()>,
+    }
+    impl Read for ObserveEof {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let length = self.stream.read(buffer)?;
+            if length == 0 {
+                let _ = self.observed.send(());
+            }
+            Ok(length)
+        }
+    }
     struct Notify(std::thread::Thread);
     impl std::task::Wake for Notify {
         fn wake(self: Arc<Self>) {
@@ -901,14 +914,27 @@ mod tests {
         let native = Arc::new(Mutex::new(NativeState::default()));
         let factory = Fake(native.clone());
         let worker = std::thread::spawn(move || {
-            crate::server::serve_with(
+            let end = parent.try_clone().unwrap();
+            let result = crate::server::serve_with(
                 factory,
                 parent.try_clone().unwrap(),
                 parent,
                 crate::server::Stop::default(),
-            )
+            );
+            // UnixStream clones share both directions, unlike inherited pipes.
+            // End the write side even while the request reader still owns a clone.
+            end.shutdown(std::net::Shutdown::Write).unwrap();
+            result
         });
-        let client = Client::new(child.try_clone().unwrap(), child).unwrap();
+        let (observed, eof) = mpsc::sync_channel(1);
+        let client = Client::new(
+            ObserveEof {
+                stream: child.try_clone().unwrap(),
+                observed,
+            },
+            child,
+        )
+        .unwrap();
         let budget = budget();
         let (device, proxy) = client.exporter(1, false, budget.clone()).unwrap();
         let mut backend = exporter::Group::default();
@@ -972,6 +998,9 @@ mod tests {
         drop(backend);
         client.shutdown().unwrap();
         assert_eq!(worker.join().unwrap(), Ok(()));
+        // Joining the sender proves the frame was flushed, not that the client
+        // reader processed it. EOF follows the terminal event on this stream.
+        eof.recv_timeout(TEST_TIMEOUT).unwrap();
         assert!(client.retired());
     }
 }
