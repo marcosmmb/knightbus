@@ -30,7 +30,7 @@ pub trait Signal: Send + Sync + 'static {
     /// Park until signaled; normal work has no polling timer.
     fn wait(&self) -> Result<()>;
 }
-/// One native request, borrowing scratch storage until the next native call.
+/// One native request, borrowing driver-owned or scratch storage until the next native call.
 pub struct Request<'a> {
     /// Snapshot slot. ISO may use its endpoint slot or an unused descriptor slot.
     pub slot: usize,

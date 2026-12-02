@@ -1,10 +1,5 @@
 //! Signed usbip-win2 controller and a bounded, private loopback USB/IP adapter.
-use crate::{
-    DriverWake,
-    backend::Driver,
-    channel::{MAX_MESSAGE, ReadFrame},
-    driver_abi as abi,
-};
+use crate::{DriverWake, backend::Driver, channel::ReadFrame, driver_abi as abi};
 use knightbus_core::diagnostics::{self, FailurePhase};
 use knightbus_core::{Budget, Buffer, DescriptorSet, Error, Result, topology as usb, usbip};
 use std::{
@@ -178,7 +173,6 @@ pub struct Controller {
     budget: Option<Budget>,
     stream: Option<TcpStream>,
     listener: Option<TcpListener>,
-    reader: Option<Buffer>,
     frame: ReadFrame,
     wake: Option<Arc<DriverWake>>,
     location: Option<[u8; abi::LOCATION_BYTES]>,
@@ -192,7 +186,6 @@ impl Controller {
             budget: None,
             stream: None,
             listener: None,
-            reader: None,
             frame: ReadFrame::default(),
             wake: None,
             location: None,
@@ -374,12 +367,6 @@ impl Driver for Controller {
         Ok(())
     }
     fn notifications(&mut self, wake: Arc<DriverWake>) -> Result<()> {
-        self.reader = Some(
-            self.budget
-                .as_ref()
-                .ok_or(Error::State)?
-                .buffer(MAX_MESSAGE)?,
-        );
         let socket = self.stream.as_ref().ok_or(Error::State)?.as_raw_socket() as SOCKET;
         // WSAEventSelect keeps this socket nonblocking; the worker owns reads.
         // SAFETY: The live socket and retained event outlive the registered notifications.
@@ -410,24 +397,7 @@ impl Driver for Controller {
         {
             return Err(Error::Unavailable);
         }
-        let buffer = self.reader.as_mut().ok_or(Error::State)?;
-        loop {
-            match stream.read(&mut buffer.as_mut_slice()[self.frame.remaining()]) {
-                Ok(0) => return Err(Error::NotFound),
-                Ok(count) => {
-                    if let Some(length) = self.frame.advance(buffer.as_slice(), count)? {
-                        output
-                            .get_mut(..length)
-                            .ok_or(Error::Invalid)?
-                            .copy_from_slice(&buffer.as_slice()[..length]);
-                        return Ok(length);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(0),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(Error::Unavailable),
-            }
-        }
+        self.frame.read(stream, output)
     }
     fn write(&mut self, input: &[u8]) -> Result<()> {
         write_all_until(
@@ -466,7 +436,6 @@ impl Driver for Controller {
             self.location = None;
         }
         self.listener = None;
-        self.reader = None;
         self.wake = None;
         self.handle = None;
         self.budget = None;
@@ -846,6 +815,7 @@ fn last_error(phase: FailurePhase) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::MAX_MESSAGE;
 
     #[test]
     fn unrelated_loopback_clients_do_not_abort_driver_bootstrap() {
