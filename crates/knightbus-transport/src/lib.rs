@@ -789,7 +789,15 @@ mod tests {
         // The closed socket must no longer make the poller continuously ready.
         let quiet = Duration::from_millis(30);
         let started = Instant::now();
-        connection.wait_backend(quiet).unwrap();
+        // Deregistration can leave already queued OS readiness notifications.
+        // Permit a bounded drain of those events, but reject continuous readiness.
+        const MAX_QUIET_WAITS: usize = 4;
+        for _ in 0..MAX_QUIET_WAITS {
+            connection.wait_backend(quiet).unwrap();
+            if started.elapsed() >= quiet {
+                break;
+            }
+        }
         assert!(started.elapsed() >= quiet);
     }
 
