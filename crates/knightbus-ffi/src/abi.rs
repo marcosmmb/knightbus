@@ -328,7 +328,17 @@ pub unsafe extern "C" fn kb_activity_json(
             timeout_ms,
             &mut |command, timeout| match mode {
                 Mode::Embedded { control, .. } => control.request(command, timeout),
-                Mode::Service(control) => control.request(command, timeout),
+                Mode::Service(control) => {
+                    if matches!(
+                        command,
+                        Command::ReleaseGrant { .. }
+                            | Command::Host(host::Request::ReleaseImport { .. })
+                    ) {
+                        control.release_activity(command, timeout)
+                    } else {
+                        control.request(command, timeout)
+                    }
+                }
             },
             &|| {
                 cancelled.is_some_and(|probe| {
@@ -404,7 +414,17 @@ pub unsafe extern "C" fn kb_close(handle: *mut KbHandle) -> u16 {
             knightbus_sdk::activity::MAX_TIMEOUT_MS,
             &mut |command, timeout| match mode {
                 Mode::Embedded { control, .. } => control.request(command, timeout),
-                Mode::Service(control) => control.request(command, timeout),
+                Mode::Service(control) => {
+                    if matches!(
+                        command,
+                        Command::ReleaseGrant { .. }
+                            | Command::Host(host::Request::ReleaseImport { .. })
+                    ) {
+                        control.release_activity(command, timeout)
+                    } else {
+                        control.request(command, timeout)
+                    }
+                }
             },
             &|| false,
         );
@@ -451,6 +471,48 @@ mod tests {
                 "header drift: {name}"
             );
         }
+    }
+    #[test]
+    fn handles_support_sequential_thread_migration() {
+        fn assert_send<T: Send>() {}
+        assert_send::<KbHandle>();
+        assert_send::<KbBuffer>();
+    }
+    #[test]
+    fn c_status_values_match_every_rust_error() {
+        let header = include_str!("../include/knightbus.h");
+        let statuses = header
+            .split("typedef enum KbStatus {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        let values: Vec<_> = statuses
+            .split(',')
+            .map(|entry| {
+                let (name, value) = entry.trim().split_once('=').unwrap();
+                (name.trim(), value.trim().parse::<u16>().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("KB_OK", 0),
+                ("KB_INVALID", Error::Invalid as u16),
+                ("KB_STATE", Error::State as u16),
+                ("KB_UNSUPPORTED", Error::Unsupported as u16),
+                ("KB_UNAVAILABLE", Error::Unavailable as u16),
+                ("KB_DENIED", Error::Denied as u16),
+                ("KB_NOT_FOUND", Error::NotFound as u16),
+                ("KB_VERSION", Error::Version as u16),
+                ("KB_DEADLINE", Error::Deadline as u16),
+                ("KB_CANCELLED", Error::Cancelled as u16),
+                ("KB_EXHAUSTED", Error::Exhausted as u16),
+                ("KB_INTERNAL", Error::Internal as u16),
+                ("KB_CLEANUP", Error::Cleanup as u16),
+            ]
+        );
     }
     #[test]
     fn version_null_and_panic_boundaries_are_explicit() {
@@ -530,7 +592,11 @@ mod tests {
         };
         let root = std::env::temp_dir().join(format!("kb-activity-{}", security::epoch().unwrap()));
         let _directory = ipc::private::Directory::open(&root).unwrap();
-        let service = knightbus_sdk::service::Service::open(&root.join("state")).unwrap();
+        let service = knightbus_sdk::service::Service::open_with_protection(
+            &root.join("state"),
+            knightbus_sdk::service::IdentityProtection::OwnerOnly,
+        )
+        .unwrap();
         let Reply::Host(host::Reply::Status(mut status)) = service
             .execute(
                 Caller {
@@ -605,6 +671,11 @@ mod tests {
         unsafe {
             assert_eq!(kb_activity_version(), knightbus_sdk::activity::VERSION);
             assert_eq!(kb_identity_validate(identity.as_ptr(), identity.len()), 0);
+            let extra = format!("{},\"extra\":true}}", &identity[..identity.len() - 1]);
+            assert_eq!(
+                kb_identity_validate(extra.as_ptr(), extra.len()),
+                Error::Invalid as u16
+            );
             assert_eq!(
                 kb_identity_validate(std::ptr::null(), 0),
                 Error::Invalid as u16

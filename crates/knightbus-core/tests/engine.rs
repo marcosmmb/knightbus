@@ -501,7 +501,9 @@ fn completion_wins_and_stale_sequences_are_rejected() {
     ));
     assert!(e.submit(USER, id, transfer(&e, u32::MAX, 1), END).is_err());
     e.submit(USER, id, transfer(&e, 3, 1), END).unwrap();
-    assert!(e.unlink(USER, id, 4, 5).is_err());
+    // Unknown and already-retired targets both have no live operation to cancel;
+    // their numeric position cannot distinguish them after wrapping.
+    assert_eq!(e.unlink(USER, id, 4, 5), Ok(UnlinkState::TooLate));
 }
 
 #[test]
@@ -1513,7 +1515,7 @@ fn interleaved_completion_slots_reuse_capacity_and_cleanup_only_their_session() 
     let (mut e, mock, _) = fixture(Config {
         resources: ResourceLimits {
             bytes: 1024 * 1024,
-            requests: 8,
+            requests: 10, // Eight usable slots plus the future-peer reserve.
         },
         ..Config::default()
     });
@@ -1956,6 +1958,68 @@ fn sequences_wrap_without_reusing_pending_requests() {
 }
 
 #[test]
+fn unlink_accepts_old_live_targets_without_weakening_sequence_ownership() {
+    let (mut engine, mock, _) = fixture(Config::default());
+    let id = active(&mut engine);
+    // Each admission advances less than half the sequence space, but the oldest
+    // target remains live while the other endpoints advance beyond that window.
+    for sequence in [1, 0x7000_0000, 0xe000_0000] {
+        engine
+            .submit(USER, id, transfer(&engine, sequence, 8), END)
+            .unwrap();
+    }
+    let unlink = 0xe000_0001;
+    assert!(!sequence_after(unlink, 1));
+    assert_eq!(
+        engine.unlink(USER, id, 0, 1),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, unlink, 0),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, unlink, unlink),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, 1, 0x7000_0000),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, 0x7000_0001, 1),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert_eq!(
+        engine.unlink(
+            Caller {
+                peer: OTHER,
+                administrator: false
+            },
+            id,
+            unlink,
+            1
+        ),
+        Err(knightbus_core::Error::Denied)
+    );
+    assert!(mock.0.borrow().cancelled.is_empty());
+    assert_eq!(engine.unlink(USER, id, unlink, 1), Ok(UnlinkState::Pending));
+    assert!(mock.0.borrow().cancelled.contains(&TransferId {
+        session: id,
+        sequence: 1
+    }));
+    ready(&mock, id, 1);
+    engine.tick();
+    assert!(
+        matches!(engine.next_transfer_event(USER, id).unwrap(), Some(TransferEvent::Unlinked { sequence }) if sequence == unlink)
+    );
+    assert_eq!(
+        engine.unlink(USER, id, unlink + 1, 1),
+        Ok(UnlinkState::TooLate)
+    );
+}
+
+#[test]
 fn first_unlink_after_deadline_joins_native_retirement() {
     let (mut engine, mock, time) = fixture(Config::default());
     let id = active(&mut engine);
@@ -2296,5 +2360,391 @@ fn expired_grant_is_denied_before_the_next_tick_and_all_lease_commands_roundtrip
     assert_eq!(
         e.execute(ADMIN, commands[0].clone(), END),
         Err(knightbus_core::Error::NotFound)
+    );
+}
+
+#[test]
+fn scheduler_deadlines_follow_transfer_cancellation_and_native_retirement() {
+    use std::time::Duration;
+    let (mut engine, native, clock) = fixture(Config::default());
+    assert_eq!(engine.next_wakeup(), None);
+    let session = active(&mut engine);
+    let request = transfer(&engine, 1, 0);
+    engine.submit(USER, session, request, 100).unwrap();
+    assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(100)));
+    clock.0.set(100);
+    engine.tick();
+    assert_eq!(
+        engine.next_wakeup(),
+        Some(Duration::from_millis(Config::default().cleanup_ms))
+    );
+    ready(&native, session, 1);
+    engine.tick();
+    assert_eq!(
+        engine.next_wakeup(),
+        Some(Duration::from_millis(Config::default().lease_ms - 100))
+    );
+    engine.disconnect(session).unwrap();
+    engine.tick();
+    assert_eq!(engine.next_wakeup(), None);
+}
+
+#[test]
+fn queued_replies_reserve_fair_capacity_for_late_peers() {
+    let (mut engine, native, _) = fixture(Config::default());
+    let mut sessions = vec![];
+    let mut queued = 0;
+    for number in 1..=3 {
+        let key = DeviceKey {
+            id: DeviceId(number),
+            generation: 1,
+        };
+        if number != 1 {
+            engine.register(device(key)).unwrap();
+        }
+        let peer = PeerId([number as u8; 32]);
+        grant(&mut engine, key, peer);
+        let caller = Caller {
+            peer,
+            administrator: false,
+        };
+        let Reply::Session(session) = engine
+            .execute(caller, Command::Attach(vec![key]), END)
+            .unwrap()
+        else {
+            panic!()
+        };
+        engine.tick();
+        let mut admitted = 0;
+        loop {
+            let mut header = header(admitted + 1, 0);
+            header.device_id = (1 << 16) | number as u32;
+            let transfer = Transfer::new(&engine.budget(), header, &[]).unwrap();
+            match engine.submit(caller, session.id, transfer, END) {
+                Ok(()) => {
+                    admitted += 1;
+                    ready(&native, session.id, admitted);
+                    engine.tick();
+                }
+                Err(knightbus_core::Error::Exhausted) => break,
+                other => panic!("unexpected admission: {other:?}"),
+            }
+        }
+        assert!(admitted > 0, "late peer {number} must have headroom");
+        assert!(admitted as usize <= Config::default().peer_resources.requests);
+        queued += admitted;
+        sessions.push((caller, session.id));
+    }
+    assert!((queued as usize) < Config::default().resources.requests);
+    for (caller, session) in sessions {
+        while engine
+            .next_transfer_event(caller, session)
+            .unwrap()
+            .is_some()
+        {}
+        assert!(matches!(
+            engine
+                .execute(caller, Command::Status(session), END)
+                .unwrap(),
+            Reply::Session(Session {
+                state: SessionState::Active,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn rejected_submit_preserves_sequence_and_owner_checks_without_native_admission() {
+    let (mut engine, native, _) = fixture(Config::default());
+    let session = active(&mut engine);
+    let rejected = header(1, 0);
+    assert_eq!(
+        engine.reject_submit(
+            Caller {
+                peer: OTHER,
+                administrator: false
+            },
+            session,
+            &rejected
+        ),
+        Err(knightbus_core::Error::Denied)
+    );
+    engine.reject_submit(USER, session, &rejected).unwrap();
+    assert_eq!(
+        engine.reject_submit(USER, session, &rejected),
+        Err(knightbus_core::Error::Invalid)
+    );
+    assert!(native.0.borrow().submitted.is_empty());
+    assert_eq!(engine.unlink(USER, session, 2, 1), Ok(UnlinkState::TooLate));
+    engine
+        .submit(USER, session, transfer(&engine, 3, 0), END)
+        .unwrap();
+    assert_eq!(native.0.borrow().submitted.len(), 1);
+}
+
+#[test]
+fn subscription_wakes_are_owned_visible_and_cover_registration_and_overflow() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Wake, Waker};
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (mut engine, _, _) = fixture(Config {
+        events: 1,
+        ..Config::default()
+    });
+    let stranger = Caller {
+        peer: OTHER,
+        administrator: false,
+    };
+    let Reply::Subscription(sub) = engine.execute(USER, Command::Subscribe, END).unwrap() else {
+        panic!()
+    };
+    grant(&mut engine, KEY, PEER); // Queued before wake registration.
+    let count = Arc::new(Count::default());
+    assert_eq!(
+        engine.set_subscription_waker(stranger, sub, Some(Waker::from(count.clone()))),
+        Err(knightbus_core::Error::Denied)
+    );
+    assert_eq!(count.0.load(Ordering::SeqCst), 0);
+    engine
+        .set_subscription_waker(USER, sub, Some(Waker::from(count.clone())))
+        .unwrap();
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    engine.execute(USER, Command::Poll(sub), END).unwrap();
+    grant(&mut engine, KEY, OTHER); // Not visible to this subscription.
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    let id = attach(&mut engine, vec![KEY]);
+    engine.tick(); // Multiple visible lifecycle changes overflow the one-event queue.
+    assert!(count.0.load(Ordering::SeqCst) > 1);
+    assert!(matches!(
+        engine.execute(USER, Command::Poll(sub), END),
+        Ok(Reply::Event(Some(Event {
+            kind: EventKind::Resync,
+            ..
+        })))
+    ));
+    engine
+        .execute(USER, Command::Unsubscribe(sub), END)
+        .unwrap();
+    let before = count.0.load(Ordering::SeqCst);
+    engine.execute(USER, Command::Detach(id), END).unwrap();
+    engine.tick();
+    assert_eq!(count.0.load(Ordering::SeqCst), before);
+    assert_eq!(Arc::strong_count(&count), 1);
+}
+
+#[test]
+fn grant_expiry_renewal_replaces_deadlines_without_retained_growth() {
+    use std::time::Duration;
+    let (mut engine, _, time) = fixture(Config::default());
+    let baseline = engine.budget().usage();
+    let lease = |renew, ttl_ms, token| {
+        if renew {
+            Command::RenewGrant {
+                device: KEY,
+                peer: PEER,
+                token,
+                ttl_ms,
+            }
+        } else {
+            Command::LeaseGrant {
+                device: KEY,
+                peer: PEER,
+                token,
+                ttl_ms,
+            }
+        }
+    };
+    engine.execute(ADMIN, lease(false, 10, 1), END).unwrap();
+    let charged = engine.budget().usage();
+    for ttl in 11..1000 {
+        engine.execute(ADMIN, lease(true, ttl, 1), END).unwrap();
+        assert_eq!(engine.budget().usage(), charged);
+        assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(ttl)));
+    }
+    assert_eq!(
+        engine.execute(ADMIN, lease(true, 1, 2), END),
+        Err(knightbus_core::Error::Denied)
+    );
+    time.0.set(10);
+    engine.tick();
+    assert!(engine.has_grants(PEER));
+    assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(989)));
+    // Renewal to an earlier deadline replaces the future entry too.
+    engine.execute(ADMIN, lease(true, 1, 1), END).unwrap();
+    time.0.set(11);
+    engine.tick();
+    assert!(!engine.has_grants(PEER));
+    assert_eq!(engine.next_wakeup(), None);
+    assert_eq!(engine.budget().usage(), baseline);
+}
+
+#[test]
+fn same_deadline_grants_expire_together_and_every_removal_clears_the_index() {
+    use std::time::Duration;
+    let (mut engine, _, time) = fixture(Config::default());
+    let second = DeviceKey {
+        id: DeviceId(2),
+        generation: 1,
+    };
+    engine.register(device(second)).unwrap();
+    grant(&mut engine, second, OTHER); // Persistent grants have no deadline.
+    let baseline = engine.budget().usage();
+    for value in 1..=16 {
+        engine
+            .execute(
+                ADMIN,
+                Command::LeaseGrant {
+                    device: KEY,
+                    peer: PeerId([value; PEER_ID_BYTES]),
+                    token: 1,
+                    ttl_ms: 10,
+                },
+                END,
+            )
+            .unwrap();
+    }
+    assert_eq!(engine.next_wakeup(), Some(Duration::from_millis(10)));
+    time.0.set(10);
+    engine.tick();
+    assert_eq!(engine.next_wakeup(), None);
+    assert_eq!(engine.budget().usage(), baseline);
+    assert!(engine.has_grants(OTHER));
+    for removal in 0..5 {
+        engine
+            .execute(
+                ADMIN,
+                Command::LeaseGrant {
+                    device: KEY,
+                    peer: PEER,
+                    token: 1,
+                    ttl_ms: 100,
+                },
+                END,
+            )
+            .unwrap();
+        match removal {
+            0 => {
+                engine
+                    .execute(
+                        ADMIN,
+                        Command::ReleaseGrant {
+                            device: KEY,
+                            peer: PEER,
+                            token: 1,
+                        },
+                        END,
+                    )
+                    .unwrap();
+            }
+            1 => {
+                engine
+                    .execute(
+                        ADMIN,
+                        Command::Authorize {
+                            device: KEY,
+                            peer: PEER,
+                            allow: false,
+                        },
+                        END,
+                    )
+                    .unwrap();
+            }
+            2 => {
+                engine.execute(ADMIN, Command::Unshare(KEY), END).unwrap();
+            }
+            3 => engine.revoke_peer(PEER),
+            4 => {
+                engine.remove(KEY).unwrap();
+                engine
+                    .register(device(DeviceKey {
+                        generation: KEY.generation + 1,
+                        ..KEY
+                    }))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(engine.next_wakeup(), None);
+        assert_eq!(engine.budget().usage(), baseline);
+        assert!(engine.has_grants(OTHER));
+    }
+}
+
+#[test]
+fn releasing_an_absent_generation_never_changes_a_replacement_grant() {
+    let (mut engine, _, _) = fixture(Config::default());
+    const OWNER: u64 = 41;
+    const REPLACEMENT_OWNER: u64 = 42;
+    let release = Command::ReleaseGrant {
+        device: KEY,
+        peer: PEER,
+        token: OWNER,
+    };
+    engine
+        .execute(
+            ADMIN,
+            Command::LeaseGrant {
+                device: KEY,
+                peer: PEER,
+                token: OWNER,
+                ttl_ms: 100,
+            },
+            END,
+        )
+        .unwrap();
+    engine.remove(KEY).unwrap();
+    assert_eq!(
+        engine.execute(ADMIN, release.clone(), END),
+        Err(knightbus_core::Error::NotFound)
+    );
+    let replacement = DeviceKey {
+        generation: KEY.generation + 1,
+        ..KEY
+    };
+    engine.register(device(replacement)).unwrap();
+    engine
+        .execute(
+            ADMIN,
+            Command::LeaseGrant {
+                device: replacement,
+                peer: PEER,
+                token: REPLACEMENT_OWNER,
+                ttl_ms: 100,
+            },
+            END,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.execute(ADMIN, release, END),
+        Err(knightbus_core::Error::NotFound)
+    );
+    assert_eq!(
+        engine.execute(ADMIN, Command::Permissions(replacement), END),
+        Ok(Reply::Peers(vec![PEER]))
+    );
+    assert_eq!(
+        engine.execute(
+            ADMIN,
+            Command::ReleaseGrant {
+                device: replacement,
+                peer: PEER,
+                token: OWNER
+            },
+            END
+        ),
+        Err(knightbus_core::Error::Denied)
     );
 }

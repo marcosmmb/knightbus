@@ -14,10 +14,13 @@ pub const MAX_TIMEOUT_MS: u64 = 3_000;
 /// Renew early enough to allow bounded operations during multi-device setup.
 pub const RENEW_INTERVAL_MS: u64 = 3_000;
 const HEX_WIDTH: usize = 2;
+/// Minimum interval between importer inventory refreshes; renewal is independent.
+pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
 const TTL_MS: u64 = MAX_GRANT_LEASE_MS;
 
 /// Public peer identity. Receiving this value alone does not authenticate a peer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Identity {
     /// Canonical lowercase hex DER certificate.
     pub certificate: String,
@@ -97,6 +100,9 @@ pub enum Request {
     Poll {},
     /// Release only this activity; native retirement remains asynchronous.
     Stop {},
+    /// Deliberately retire an idle prepared selection before switching roles.
+    /// Refuses any active activity, grant or session; never revokes enrollment.
+    ClearIdle {},
 }
 
 /// Decode a bounded activity request, rejecting trailing data and unknown fields.
@@ -136,12 +142,15 @@ struct Grant {
 }
 struct State {
     token: u64,
+    stopping: bool,
     peer: PeerId,
     identity: Identity,
     importer: Option<Instant>,
     grants: Vec<Grant>,
     attempted: Vec<DeviceId>,
     sessions: Vec<Session>,
+    observation_errors: Vec<Value>,
+    discovered: Option<Instant>,
 }
 impl State {
     fn renew(&mut self, ctx: &mut Context<'_>) -> Result<()> {
@@ -188,55 +197,79 @@ impl State {
         ctx.request(command)
     }
     fn stop(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        // Cleanup ignores cancellation, attempts every owned grant, and never
-        // replaces a token after an ambiguous mutation. Expiry is the fallback.
+        // Retain only unacknowledged ownership for explicit cleanup retry.
+        // All releases share one budget, including reconnect/negotiation.
+        self.stopping = true;
+        let end = (ctx.now)() + Duration::from_millis(ctx.timeout);
+        let mut release = |command| {
+            let remaining = end.saturating_duration_since((ctx.now)()).as_millis() as u64;
+            if remaining == 0 {
+                return Err(Error::Deadline);
+            }
+            (ctx.call)(command, remaining).map(|_| ())
+        };
         let mut error = None;
-        if self.importer.take().is_some()
-            && let Err(e) = (ctx.call)(
-                Command::Host(host::Request::ReleaseImport {
-                    token: self.token.to_string(),
-                }),
-                ctx.timeout,
-            )
-        {
-            error = Some(e);
-        }
-        for grant in self.grants.drain(..) {
-            if let Err(e) = (ctx.call)(
-                Command::ReleaseGrant {
-                    device: grant.key,
-                    peer: self.peer,
-                    token: self.token,
-                },
-                ctx.timeout,
-            ) {
-                error.get_or_insert(e);
+        if self.importer.is_some() {
+            match release(Command::Host(host::Request::ReleaseImport {
+                token: self.token.to_string(),
+            })) {
+                Ok(()) => self.importer = None,
+                Err(e) => error = Some(e),
             }
         }
+        self.grants.retain(|grant| {
+            match release(Command::ReleaseGrant {
+                device: grant.key,
+                peer: self.peer,
+                token: self.token,
+            }) {
+                // A missing physical generation cannot retain a usable grant.
+                // This is definitive cleanup, not an ambiguous transport failure.
+                Ok(()) | Err(Error::NotFound) => false,
+                Err(e) => {
+                    error.get_or_insert(e);
+                    true
+                }
+            }
+        });
         error.map_or(Ok(()), Err)
     }
     fn poll(&mut self, ctx: &mut Context<'_>) -> Result<Value> {
+        if self.stopping {
+            return Err(Error::State);
+        }
         self.renew(ctx)?;
         if self.importer.is_some() {
+            self.observation_errors.clear();
             for index in 0..self.sessions.len() {
-                let Reply::Session(session) =
-                    self.request(ctx, Command::Status(self.sessions[index].id))?
-                else {
-                    return Err(Error::Invalid);
-                };
-                if let Some(error) = session.error {
-                    return Err(error);
+                let id = self.sessions[index].id;
+                match self.request(ctx, Command::Status(id)) {
+                    Ok(Reply::Session(session)) => self.sessions[index] = session,
+                    Err(error @ (Error::Unavailable | Error::NotFound)) => {
+                        // An observation failure does not establish that native
+                        // ownership ended. Preserve the last known session.
+                        self.observation_errors.push(json!({
+                            "operation":"status", "session":id.serial.to_string(),
+                            "error":error as u16
+                        }));
+                    }
+                    Err(error) => return Err(error),
+                    _ => return Err(Error::Invalid),
                 }
-                if session.state == SessionState::Quarantined {
-                    return Err(Error::Cleanup);
-                }
-                self.sessions[index] = session;
             }
+            if self.attempted.len() >= MAX_IMPORT_ATTACHMENTS
+                || self.discovered.is_some_and(|last| {
+                    (ctx.now)().saturating_duration_since(last) < DISCOVERY_INTERVAL
+                })
+            {
+                return self.snapshot();
+            }
+            self.discovered = Some((ctx.now)());
             let inventory = match self.request(ctx, Command::List) {
                 Ok(Reply::Devices(devices)) => devices,
-                Err(Error::Unavailable | Error::Denied | Error::NotFound)
-                    if self.sessions.is_empty() =>
-                {
+                Err(error @ (Error::Unavailable | Error::Denied | Error::NotFound)) => {
+                    self.observation_errors
+                        .push(json!({"operation":"list", "error":error as u16}));
                     vec![]
                 }
                 Err(error) => return Err(error),
@@ -249,13 +282,23 @@ impl State {
                 {
                     continue;
                 }
-                self.attempted.push(device.key.id);
-                let Reply::Session(session) =
-                    self.request(ctx, Command::Attach(vec![device.key]))?
-                else {
-                    return Err(Error::Invalid);
-                };
-                self.sessions.push(session);
+                match self.request(ctx, Command::Attach(vec![device.key])) {
+                    Ok(Reply::Session(session)) => {
+                        self.attempted.push(device.key.id);
+                        self.sessions.push(session);
+                    }
+                    // These errors definitively reject admission. A later poll
+                    // refreshes the key and policy before trying again. Never
+                    // replay an ambiguous timeout or transport failure.
+                    Err(error @ (Error::NotFound | Error::Exhausted)) => {
+                        self.observation_errors.push(json!({
+                            "operation":"attach", "device":device.key.id.0.to_string(),
+                            "error":error as u16
+                        }));
+                    }
+                    Err(error) => return Err(error),
+                    _ => return Err(Error::Invalid),
+                }
             }
         }
         self.snapshot()
@@ -271,7 +314,9 @@ impl State {
                 Ok(value["session"].clone())
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"active":true, "identity":self.identity, "sessions":sessions}))
+        Ok(
+            json!({"active":true, "identity":self.identity, "sessions":sessions, "observation_errors":self.observation_errors}),
+        )
     }
 }
 fn export_budget(devices: usize, timeout: u64) -> Result<()> {
@@ -324,8 +369,19 @@ impl Activity {
             now,
             timeout,
         };
+        let stopping = matches!(request, Request::Stop {});
+        if !stopping && self.state.as_ref().is_some_and(|state| state.stopping) {
+            return Err(Error::State);
+        }
         let result = match request {
             Request::Stop {} => self.stop(&mut ctx).map(|()| json!({"active":false})),
+            Request::ClearIdle {} => {
+                if self.state.is_some() {
+                    return Err(Error::State);
+                }
+                ctx.request(Command::Host(host::Request::Clear))
+                    .map(|_| json!({"active":false}))
+            }
             Request::Poll {} => match self.state.as_mut() {
                 Some(state) => state.poll(&mut ctx),
                 None => Err(Error::State),
@@ -342,15 +398,19 @@ impl Activity {
                 serde_json::to_vec(&value).map_err(|_| Error::Internal)
             }
             result => {
-                let _ = self.stop(&mut ctx);
+                if !stopping {
+                    let _ = self.stop(&mut ctx);
+                }
                 Err(result.err().unwrap_or(Error::Cancelled))
             }
         }
     }
     fn stop(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        self.state
-            .take()
-            .map_or(Ok(()), |mut state| state.stop(ctx))
+        if let Some(state) = self.state.as_mut() {
+            state.stop(ctx)?;
+            self.state = None;
+        }
+        Ok(())
     }
     fn begin(&mut self, request: Request, ctx: &mut Context<'_>) -> Result<Value> {
         let (peer, usb, control, selections) = match request {
@@ -419,26 +479,64 @@ impl Activity {
                 return Err(Error::State);
             }
         }
+        // Validate all selections before publishing persistent peer enrollment.
+        // Native setup still validates each physical generation when it opens it.
+        let mut inspected = std::collections::BTreeMap::new();
+        let physical = if let Some(selections) = &selections {
+            let Reply::Host(host::Reply::Physical(physical)) =
+                ctx.request(Command::Host(host::Request::Physical))?
+            else {
+                return Err(Error::Invalid);
+            };
+            for selection in selections {
+                let device = physical
+                    .iter()
+                    .find(|device| {
+                        device.id == selection.id
+                            && device.vendor == selection.vendor
+                            && device.product == selection.product
+                    })
+                    .ok_or(Error::NotFound)?;
+                let Reply::Inspection(descriptors) =
+                    ctx.request(Command::Host(host::Request::Inspect {
+                        registry: device.registry.clone(),
+                    }))?
+                else {
+                    return Err(Error::Invalid);
+                };
+                inspected.insert(selection.id.clone(), descriptors.key);
+                // This facade carries neither storage-unmount nor privacy consent.
+                if descriptors
+                    .configurations
+                    .iter()
+                    .flat_map(|c| &c.interfaces)
+                    .any(|i| i.class.class == topology::CLASS_MASS_STORAGE)
+                {
+                    return Err(Error::Unsupported);
+                }
+            }
+            physical
+        } else {
+            vec![]
+        };
         ctx.request(Command::Host(host::Request::Pair {
             certificate: peer.certificate,
             fingerprint: peer.fingerprint.clone(),
         }))?;
         self.state = Some(State {
             token: security::epoch()?,
+            stopping: false,
             peer: peer_id,
             identity,
             importer: None,
             grants: vec![],
             attempted: vec![],
             sessions: vec![],
+            observation_errors: vec![],
+            discovered: None,
         });
         let state = self.state.as_mut().ok_or(Error::Internal)?;
         if let Some(selections) = selections {
-            let Reply::Host(host::Reply::Physical(physical)) =
-                state.request(ctx, Command::Host(host::Request::Physical))?
-            else {
-                return Err(Error::Invalid);
-            };
             for selection in selections {
                 let device = physical
                     .iter()
@@ -448,22 +546,6 @@ impl Activity {
                             && d.product == selection.product
                     })
                     .ok_or(Error::NotFound)?;
-                let inspect = Command::Host(host::Request::Inspect {
-                    registry: device.registry.clone(),
-                });
-                let Reply::Inspection(descriptors) = state.request(ctx, inspect.clone())? else {
-                    return Err(Error::Invalid);
-                };
-                // This activity API has no storage-unmount or privacy consent
-                // token. Storage remains available through the explicit workflow.
-                if descriptors
-                    .configurations
-                    .iter()
-                    .flat_map(|c| &c.interfaces)
-                    .any(|i| i.class.class == topology::CLASS_MASS_STORAGE)
-                {
-                    return Err(Error::Unsupported);
-                }
                 let id = DeviceId(crate::config::number(&device.id)?);
                 let mut key = None;
                 let Reply::Devices(inventory) = state.request(ctx, Command::List)? else {
@@ -500,10 +582,16 @@ impl Activity {
                     key = inventory.iter().find(|d| d.key.id == id).map(|d| d.key);
                 }
                 let key = key.ok_or(Error::NotFound)?;
-                let Reply::Inspection(current) = state.request(ctx, inspect)? else {
+                let Reply::Inspection(current) = state.request(
+                    ctx,
+                    Command::Host(host::Request::Inspect {
+                        registry: device.registry.clone(),
+                    }),
+                )?
+                else {
                     return Err(Error::Invalid);
                 };
-                if current.key != descriptors.key || current.key.id != key.id {
+                if inspected.get(&selection.id) != Some(&current.key) || current.key.id != key.id {
                     return Err(Error::State);
                 }
                 state.renew(ctx)?;
@@ -643,6 +731,7 @@ mod tests {
         fail: Option<&'static str>,
         storage: bool,
         replug: bool,
+        absent_grants: bool,
         cancelled: Cell<bool>,
         cancel_at: Option<&'static str>,
         clock: Cell<Instant>,
@@ -656,6 +745,7 @@ mod tests {
     fn operation(command: &Command) -> &'static str {
         match command {
             Command::Host(host::Request::Status) => "host_status",
+            Command::Host(host::Request::Clear) => "clear",
             Command::Host(host::Request::Pair { .. }) => "pair",
             Command::Host(host::Request::LeaseImport { .. }) => "lease_import",
             Command::Host(host::Request::RenewImport { .. }) => "renew_import",
@@ -683,6 +773,7 @@ mod tests {
                 fail: None,
                 storage: false,
                 replug: false,
+                absent_grants: false,
                 cancelled: Cell::new(false),
                 cancel_at: None,
                 clock: Cell::new(Instant::now()),
@@ -709,9 +800,26 @@ mod tests {
             if self.fail == Some(op) {
                 return Err(Error::Unavailable);
             }
+            if self.absent_grants
+                && matches!(
+                    command,
+                    Command::RenewGrant { .. } | Command::ReleaseGrant { .. }
+                )
+            {
+                return Err(Error::NotFound);
+            }
             match command {
                 Command::Host(host::Request::Status) => {
                     Ok(Reply::Host(host::Reply::Status(self.status.clone())))
+                }
+                Command::Host(host::Request::Clear) => {
+                    if !self.leases.is_empty() {
+                        return Err(Error::State);
+                    }
+                    self.devices.clear();
+                    self.endpoints = None;
+                    self.status.role = host::Role::Idle;
+                    Ok(Reply::Done)
                 }
                 Command::Host(host::Request::Physical) => {
                     Ok(Reply::Host(host::Reply::Physical(self.physical.clone())))
@@ -818,6 +926,18 @@ mod tests {
     fn identity_checks_canonical_encoding_der_fingerprint_and_bounds() {
         let good = identity();
         good.validate().unwrap();
+        let mut extra = serde_json::to_value(&good).unwrap();
+        extra["unexpected"] = json!(true);
+        assert_eq!(
+            validate_identity(&serde_json::to_vec(&extra).unwrap()),
+            Err(Error::Invalid)
+        );
+        let mut nested = json!({"operation":"begin_import","peer":good,"usb":"127.0.0.1:3337","control":"127.0.0.1:3338"});
+        nested["peer"] = extra;
+        assert!(matches!(
+            request(&serde_json::to_vec(&nested).unwrap()),
+            Err(Error::Invalid)
+        ));
         for field in ["certificate", "fingerprint"] {
             for value in [
                 "".to_string(),
@@ -946,29 +1066,133 @@ mod tests {
         fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(fake.count("attach"), MAX_IMPORT_ATTACHMENTS);
         fake.state = SessionState::Quarantined;
+        let snapshot = fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(
-            fake.run(&mut activity, Request::Poll {}),
-            Err(Error::Cleanup)
+            snapshot["sessions"].as_array().unwrap().len(),
+            MAX_IMPORT_ATTACHMENTS
         );
-        assert_eq!(fake.count("release_import"), 1);
+        assert_eq!(fake.count("release_import"), 0);
+        assert_eq!(
+            activity.state.as_ref().unwrap().attempted.len(),
+            MAX_IMPORT_ATTACHMENTS
+        );
     }
     #[test]
-    fn waiting_for_exporter_is_tolerated_only_before_attachments() {
+    fn discovery_failure_preserves_existing_attachments() {
         let mut fake = Fake::default();
         let mut activity = Activity::default();
         fake.run(&mut activity, import()).unwrap();
         fake.fail = Some("list");
         fake.run(&mut activity, Request::Poll {}).unwrap();
         fake.fail = None;
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
         fake.devices = vec![device(1)];
         fake.run(&mut activity, Request::Poll {}).unwrap();
         fake.fail = Some("list");
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
+        let snapshot = fake.run(&mut activity, Request::Poll {}).unwrap();
         assert_eq!(
-            fake.run(&mut activity, Request::Poll {}),
-            Err(Error::Unavailable)
+            snapshot["observation_errors"][0]["error"],
+            Error::Unavailable as u16
         );
-        assert_eq!(fake.count("release_import"), 1);
+        assert_eq!(fake.count("release_import"), 0);
     }
+    #[test]
+    fn one_failed_session_preserves_seven_healthy_sessions() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, import()).unwrap();
+        fake.devices = (1..=8).map(device).collect();
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        let result = activity
+            .execute(
+                Request::Poll {},
+                2000,
+                &mut |command, timeout| {
+                    if let Command::Status(id) = command {
+                        return Ok(Reply::Session(Session {
+                            id,
+                            peer: PeerId([0; 32]),
+                            devices: vec![],
+                            state: if id.serial == 1 {
+                                SessionState::Quarantined
+                            } else {
+                                SessionState::Active
+                            },
+                            error: (id.serial == 1).then_some(Error::Cleanup),
+                        }));
+                    }
+                    fake.call(command, timeout)
+                },
+                &|| false,
+            )
+            .unwrap();
+        let snapshot: Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(snapshot["active"], true);
+        let state = activity.state.as_ref().unwrap();
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .filter(|s| s.state == SessionState::Active)
+                .count(),
+            7
+        );
+        assert_eq!(state.sessions[0].error, Some(Error::Cleanup));
+        assert_eq!(fake.count("release_import"), 0);
+    }
+
+    #[test]
+    fn stale_attach_rejection_does_not_consume_activity_capacity() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, import()).unwrap();
+        fake.devices = vec![device(1)];
+        activity
+            .execute(
+                Request::Poll {},
+                2000,
+                &mut |command, timeout| {
+                    if matches!(command, Command::Attach(_)) {
+                        return Err(Error::NotFound);
+                    }
+                    fake.call(command, timeout)
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert!(activity.state.as_ref().unwrap().attempted.is_empty());
+        fake.clock
+            .set(activity.state.as_ref().unwrap().discovered.unwrap() + DISCOVERY_INTERVAL);
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(activity.state.as_ref().unwrap().sessions.len(), 1);
+        fake.fail = Some("status");
+        let snapshot = fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(snapshot["observation_errors"][0]["operation"], "status");
+        assert_eq!(activity.state.as_ref().unwrap().sessions.len(), 1);
+        assert_eq!(fake.count("release_import"), 0);
+    }
+
+    #[test]
+    fn discovery_is_throttled_and_stops_at_capacity_without_stopping_renewal() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, import()).unwrap();
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        fake.devices = (1..=MAX_IMPORT_ATTACHMENTS as u64).map(device).collect();
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(fake.count("list"), 1);
+        assert_eq!(fake.count("attach"), 0);
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(fake.count("attach"), MAX_IMPORT_ATTACHMENTS);
+        let renewals = fake.count("renew_import");
+        fake.clock.set(fake.clock.get() + DISCOVERY_INTERVAL);
+        fake.run(&mut activity, Request::Poll {}).unwrap();
+        assert_eq!(fake.count("list"), 2);
+        assert!(fake.count("renew_import") > renewals);
+    }
+
     #[test]
     fn slow_eight_device_import_batches_renew_between_operations() {
         let mut fake = Fake::default();
@@ -1032,6 +1256,43 @@ mod tests {
         assert_ne!(grants[0], grants[1]);
     }
     #[test]
+    fn explicit_idle_cleanup_allows_role_switch_without_revoking_enrollment() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, export(&[1])).unwrap();
+        assert_eq!(
+            fake.run(&mut activity, Request::ClearIdle {}),
+            Err(Error::State)
+        );
+        assert_eq!(fake.count("clear"), 0);
+        assert!(activity.state.is_some());
+        fake.run(&mut activity, Request::Stop {}).unwrap();
+        assert_eq!(fake.count("clear"), 0); // Stop keeps prepared devices reusable.
+        assert!(!fake.devices.is_empty());
+        // Another application's grant prevents even deliberate cleanup.
+        fake.leases
+            .insert(DeviceId(2), fake.clock.get() + Duration::from_secs(15));
+        assert_eq!(
+            fake.run(&mut activity, Request::ClearIdle {}),
+            Err(Error::State)
+        );
+        assert!(!fake.devices.is_empty());
+        fake.leases.clear();
+        fake.fail = Some("clear");
+        assert_eq!(
+            fake.run(&mut activity, Request::ClearIdle {}),
+            Err(Error::Unavailable)
+        );
+        assert!(!fake.devices.is_empty());
+        fake.fail = None;
+        fake.run(&mut activity, Request::ClearIdle {}).unwrap();
+        assert!(fake.devices.is_empty());
+        fake.run(&mut activity, import()).unwrap();
+        assert_eq!(fake.count("lease_import"), 1);
+        assert_eq!(fake.count("pair"), 2);
+    }
+
+    #[test]
     fn exporter_rejects_storage_wrong_model_missing_or_shared_devices() {
         for scenario in [
             "storage",
@@ -1071,14 +1332,16 @@ mod tests {
         }
     }
     #[test]
-    fn exporter_rolls_back_partial_setup_and_attempts_every_release() {
+    fn exporter_preflights_all_devices_and_attempts_every_release() {
         let mut fake = Fake::default();
         let mut activity = Activity::default();
         assert_eq!(
             fake.run(&mut activity, export(&[1, 2])),
             Err(Error::NotFound)
         );
-        assert_eq!(fake.count("release_grant"), 1);
+        assert_eq!(fake.count("release_grant"), 0);
+        assert_eq!(fake.count("pair"), 0);
+        assert_eq!(fake.count("export"), 0);
         fake.physical.push(physical(2));
         fake.run(&mut activity, export(&[1, 2])).unwrap();
         fake.fail = Some("release_grant");
@@ -1086,9 +1349,45 @@ mod tests {
             fake.run(&mut activity, Request::Stop {}),
             Err(Error::Unavailable)
         );
-        assert_eq!(fake.count("release_grant"), 3);
+        assert_eq!(fake.count("release_grant"), 2);
+        let token = activity.state.as_ref().unwrap().token;
+        assert!(activity.state.as_ref().unwrap().stopping);
+        fake.fail = None;
+        fake.run(&mut activity, Request::Stop {}).unwrap();
         assert!(activity.state.is_none());
+        assert!(fake.calls.iter().rev().take(2).all(|call| matches!(call, Command::ReleaseGrant { token: original, .. } if *original == token)));
     }
+    #[test]
+    fn unplugged_export_grants_do_not_strand_activity_cleanup_or_reuse() {
+        for poll in [false, true] {
+            let mut fake = Fake::default();
+            let mut activity = Activity::default();
+            fake.run(&mut activity, export(&[1])).unwrap();
+            // Removal invalidates that generation and its grant; release and
+            // renewal now return the real engine's definitive NotFound result.
+            fake.absent_grants = true;
+            fake.leases.clear();
+            fake.devices.clear();
+            if poll {
+                fake.clock.set(fake.clock.get() + Duration::from_secs(3));
+                assert_eq!(
+                    fake.run(&mut activity, Request::Poll {}),
+                    Err(Error::NotFound)
+                );
+            } else {
+                fake.run(&mut activity, Request::Stop {}).unwrap();
+            }
+            assert!(activity.state.is_none());
+            assert_eq!(fake.count("release_grant"), 1);
+            fake.run(&mut activity, Request::Stop {}).unwrap();
+            assert_eq!(fake.count("release_grant"), 1);
+            fake.run(&mut activity, Request::ClearIdle {}).unwrap();
+            fake.absent_grants = false;
+            fake.run(&mut activity, export(&[1])).unwrap();
+            assert!(activity.state.is_some());
+        }
+    }
+
     #[test]
     fn exporter_checks_expiry_instead_of_resurrecting_grants() {
         let mut fake = Fake::default();
@@ -1149,9 +1448,37 @@ mod tests {
         fake.run(&mut activity, export(&[1, 2])).unwrap();
         assert!(fake.count("renew_grant") > 0);
         assert_eq!(fake.count("lease_grant"), 2);
+        fake.cost = Duration::ZERO;
         fake.run(&mut activity, Request::Stop {}).unwrap();
         assert_eq!(fake.count("release_grant"), 2);
     }
+    #[test]
+    fn cleanup_deadline_retains_only_unacknowledged_tokens() {
+        let mut fake = Fake {
+            physical: vec![physical(1), physical(2)],
+            ..Fake::default()
+        };
+        let mut activity = Activity::default();
+        fake.run(&mut activity, export(&[1, 2])).unwrap();
+        let token = activity.state.as_ref().unwrap().token;
+        fake.cost = Duration::from_secs(2);
+        assert_eq!(
+            fake.run(&mut activity, Request::Stop {}),
+            Err(Error::Deadline)
+        );
+        assert_eq!(fake.count("release_grant"), 1);
+        let state = activity.state.as_ref().unwrap();
+        assert_eq!(state.token, token);
+        assert_eq!(state.grants.len(), 1);
+        assert!(state.stopping);
+        assert_eq!(fake.run(&mut activity, Request::Poll {}), Err(Error::State));
+        assert_eq!(fake.count("release_grant"), 1);
+        fake.cost = Duration::ZERO;
+        fake.run(&mut activity, Request::Stop {}).unwrap();
+        assert!(activity.state.is_none());
+        assert_eq!(fake.count("release_grant"), 2);
+    }
+
     #[test]
     fn maximum_export_rejects_unsafe_budgets_before_mutation() {
         let ids: Vec<_> = (1..=MAX_IMPORT_ATTACHMENTS as u64).collect();
@@ -1189,6 +1516,9 @@ mod tests {
             fake.run(&mut activity, Request::Poll {}),
             Err(Error::Invalid)
         );
+        assert!(activity.state.as_ref().unwrap().stopping);
+        fake.cost = Duration::ZERO;
+        fake.run(&mut activity, Request::Stop {}).unwrap();
         assert!(activity.state.is_none());
     }
 

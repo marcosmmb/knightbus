@@ -1,4 +1,5 @@
 //! OS-authenticated local management. USB data never enters these endpoints.
+#![forbid(unsafe_code)]
 use crate::wire::{LENGTH_PREFIX_BYTES, MAX_FRAME};
 use interprocess::local_socket::{
     GenericFilePath, ListenerOptions,
@@ -7,7 +8,7 @@ use interprocess::local_socket::{
 use knightbus_core::*;
 use std::sync::Arc;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -162,6 +163,19 @@ impl Listener {
     pub fn try_accept(&self) -> Result<Option<Connection>> {
         self.accept_for(Duration::ZERO)
     }
+    /// Wait for a connection or host cancellation without timer polling.
+    pub fn accept_cancelled(&self, cancellation: &Cancellation) -> Result<Option<Connection>> {
+        let stream = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Ok(None),
+                accepted = self.listener.accept() => accepted.map(Some).map_err(|_| Error::Unavailable),
+            }
+        })?;
+        stream
+            .map(|stream| self.authorize_connection(stream))
+            .transpose()
+    }
     fn accept_for(&self, timeout: Duration) -> Result<Option<Connection>> {
         let stream = match self
             .runtime
@@ -171,6 +185,9 @@ impl Listener {
             Err(_) => return Ok(None),
             Ok(Err(_)) => return Err(Error::Unavailable),
         };
+        self.authorize_connection(stream).map(Some)
+    }
+    fn authorize_connection(&self, stream: Stream) -> Result<Connection> {
         #[cfg(unix)]
         {
             let credentials = stream.peer_creds().map_err(|_| Error::Denied)?;
@@ -183,13 +200,13 @@ impl Listener {
             peer: PeerId([0; 32]),
             administrator: true,
         };
-        Ok(Some(Connection {
+        Ok(Connection {
             stream,
             runtime: self.runtime.clone(),
             caller,
             last_id: 0,
             subscriptions: Default::default(),
-        }))
+        })
     }
 }
 /// OS-authorized management connection with strict request ordering and scoped subscriptions.
@@ -302,6 +319,8 @@ impl Connection {
 }
 /// Local IPC client using the same versioned commands and stable errors as direct calls.
 pub struct Client {
+    endpoint: PathBuf,
+    system: bool,
     failed: bool,
     stream: Stream,
     next: u64,
@@ -310,14 +329,25 @@ pub struct Client {
 impl Client {
     /// Connect to an explicitly selected local management endpoint.
     pub fn connect(path: &Path) -> Result<Self> {
-        Self::connect_account(path, false)
+        Self::connect_account(path, false, IO_TIMEOUT)
     }
-    /// Connect to an explicitly installed root-owned local service, verifying its UID.
+    /// Connect to the installed account worker, accepting a legacy root peer for upgrades.
     #[cfg(target_os = "macos")]
     pub fn connect_system(path: &Path) -> Result<Self> {
-        Self::connect_account(path, true)
+        Self::connect_account(path, true, IO_TIMEOUT)
     }
-    fn connect_account(path: &Path, system: bool) -> Result<Self> {
+    /// Whether an ambiguous exchange requires a new connection.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    /// Reopen the original endpoint with the same OS owner policy and a bounded wait.
+    pub fn reconnect(&self, timeout: Duration) -> Result<Self> {
+        Self::connect_account(&self.endpoint, self.system, timeout.min(IO_TIMEOUT))
+    }
+    fn connect_account(path: &Path, system: bool, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(Error::Deadline);
+        }
         #[cfg(windows)]
         {
             let _ = system;
@@ -329,18 +359,19 @@ impl Client {
             .map_err(|_| Error::Invalid)?;
         let runtime = runtime()?;
         let stream = runtime
-            .block_on(async { tokio::time::timeout(IO_TIMEOUT, Stream::connect(name)).await })
+            .block_on(async { tokio::time::timeout(timeout, Stream::connect(name)).await })
             .map_err(|_| Error::Deadline)?
             .map_err(|_| Error::Unavailable)?;
         #[cfg(unix)]
-        if stream.peer_creds().map_err(|_| Error::Denied)?.euid()
-            != Some(if system {
-                ROOT_UID
-            } else {
-                rustix::process::geteuid().as_raw()
-            })
         {
-            return Err(Error::Denied);
+            let peer = stream.peer_creds().map_err(|_| Error::Denied)?.euid();
+            // Installed services now run as the authorized account. Accept the
+            // legacy root peer only for authenticated shutdown during upgrades.
+            if peer != Some(rustix::process::geteuid().as_raw())
+                && !(system && peer == Some(ROOT_UID))
+            {
+                return Err(Error::Denied);
+            }
         }
         #[cfg(windows)]
         {
@@ -349,6 +380,8 @@ impl Client {
             crate::private::windows::verify_pipe_owner(pipe.as_handle().as_raw_handle())?;
         }
         Ok(Self {
+            endpoint: path.to_owned(),
+            system,
             stream,
             next: 0,
             failed: false,

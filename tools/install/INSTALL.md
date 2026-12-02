@@ -73,10 +73,22 @@ needed for initial setup or repair. Existing pairings are preserved.
 
 If the Mac's desktop identity uses Keychain protection, capture setup reads it
 in your login session before requesting administrator installation. Setup uses
-a temporary owner-only credential snapshot and removes it when the installer
-finishes. The installed helper keeps its own root-only identity file, so it can
+a temporary owner-only credential snapshot. The installer deletes its plaintext
+records as soon as the copied identity and pairings are verified; the app removes
+the remaining directory. On startup, the app removes marked snapshots abandoned
+by exited apps and installers. Active snapshots are protected by a shared lock;
+unmarked directories from older versions are not automatically deleted.
+The installed helper keeps its own root-only identity file, so it can
 start independently of your login Keychain. The original desktop identity stays
 protected, and its fingerprint and paired computers are preserved.
+
+Capture setup restarts the service and clears prepared sharing settings. Disconnect
+active devices first, then select and allow sharing again after setup. If setup
+fails or authorization is cancelled, the app attempts to restore the previous
+service endpoint and reports any recovery failure separately. Pairings are retained.
+Privileged helpers must match both their executable signing identifier and the
+publisher team pinned in the app. This check accepts older compatible helpers with
+the same identifier and team; it does not enforce a minimum release version.
 
 The default Mac listener ports are TCP **3337** and **3338**. Allow those ports on
 its trusted private LAN if a firewall blocks the connection. Pairing and LAN

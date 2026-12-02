@@ -5,7 +5,11 @@ pub const ISO_ASAP: u32 = 2;
 /// Linux URB_DIR_IN, redundant with the USB/IP direction field.
 pub const DIR_IN: u32 = 0x0200;
 /// Bus-number shift in the USB/IP device identifier.
-pub const DEVICE_BUS_SHIFT: u32 = 16;
+pub const DEVICE_BUS_SHIFT: u32 = u16::BITS;
+/// Pack checked 16-bit bus and device numbers into the USB/IP transfer identifier.
+pub const fn device_id(bus: u16, device: u16) -> u32 {
+    ((bus as u32) << DEVICE_BUS_SHIFT) | device as u32
+}
 
 /// USB/IP 1.1.1 management version.
 pub const VERSION: u16 = 0x0111;
@@ -147,6 +151,15 @@ pub struct Device {
     pub configurations: u8,
     /// Number of interfaces in the active configuration.
     pub interfaces: u8,
+}
+impl Device {
+    /// Validate that the management address fits the transfer identifier without truncation.
+    pub fn wire_id(&self) -> Result<u32, Error> {
+        let bus = u16::try_from(self.bus_number).map_err(|_| Error::Invalid("bus number"))?;
+        let device =
+            u16::try_from(self.device_number).map_err(|_| Error::Invalid("device number"))?;
+        Ok(device_id(bus, device))
+    }
 }
 /// Four-byte device-list interface record (reserved fourth byte is zero).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -468,6 +481,16 @@ pub enum Frame<'a> {
         data: &'a [u8],
         /// Completed ISO packet descriptors.
         packets: &'a [IsoPacket],
+    },
+    /// A rejected SUBMIT with no native ownership or payload. Every ISO packet
+    /// preserves its range and receives the same failure status.
+    ReturnError {
+        /// Original request metadata.
+        header: &'a SubmitHeader,
+        /// Validated original ISO ranges.
+        packets: &'a [IsoPacket],
+        /// Negative protocol status.
+        status: i32,
     },
     /// An ISO IN completion packed directly from native packet ranges.
     ReturnIso {

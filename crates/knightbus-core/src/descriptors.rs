@@ -32,14 +32,8 @@ pub fn configuration(bytes: &[u8]) -> Result<Configuration> {
     let mut expected = 0;
     let mut previous_type = usb::configuration::TYPE;
     while offset < bytes.len() {
-        if bytes.len() - offset < usb::DESCRIPTOR_HEADER_BYTES {
-            return Err(Error::Invalid);
-        }
-        let len = usize::from(bytes[offset]);
-        if len < usb::DESCRIPTOR_HEADER_BYTES || len > bytes.len() - offset {
-            return Err(Error::Invalid);
-        }
-        let d = &bytes[offset..offset + len];
+        let d = usb::descriptor_at(bytes, offset).map_err(|_| Error::Invalid)?;
+        let len = d.len();
         match d[usb::DESCRIPTOR_TYPE] {
             usb::interface::TYPE => {
                 if len != usb::interface::BYTES

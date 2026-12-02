@@ -16,6 +16,7 @@ zeroize = "=1.9.1"
 mdns-sd = { version = "=0.21.7", default-features = false, optional = true }
 knightbus-core = { path = "../knightbus-core" }
 knightbus-ipc = { path = "../knightbus-ipc" }
+knightbus-broker = { path = "../knightbus-broker" }
 knightbus-transport = { path = "../knightbus-transport" }
 
 [target.'cfg(unix)'.dependencies]

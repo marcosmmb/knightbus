@@ -24,3 +24,10 @@ buffer sizes, protocol widths and offsets; use enums for numeric tags or states.
 Reuse existing definitions and share constants when multiple components must agree
 on a value. Briefly explain non-obvious values or how they are derived. Ordinary
 zero/one values and self-explanatory test data may remain numeric literals.
+
+# Project lab memory
+
+For future sessions needing the existing Windows or Linux lab VMs, consult
+`lab/hosts.md` when present. It records verified SSH accounts, connection commands,
+lab paths and validation constraints. Keep host details and subsequent lab notes
+in `lab/`, not in public documentation.

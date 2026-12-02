@@ -24,7 +24,7 @@ impl Remote {
             identity,
             peers,
             peer,
-            &Operation::new(Instant::now() + TIMEOUT, &|| false),
+            &Operation::until(Instant::now() + TIMEOUT),
         )
     }
     /// Negotiate using the caller's shared deadline and cancellation signal.
@@ -51,6 +51,7 @@ impl Remote {
             return Err(Error::Version);
         };
         let alive = Arc::new(Lease::new());
+        *alive.wake.lock().map_err(|_| Error::Internal)? = Some(wire.waker()?);
         let events = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let worker_alive = alive.clone();
         let worker_events = events.clone();
@@ -87,13 +88,13 @@ impl Remote {
                 sequence = sequence.checked_add(1).ok_or(Error::Exhausted)?;
                 wire.send_until(
                     &Message::Ping(sequence).encode()?,
-                    &Operation::new(Instant::now() + TIMEOUT, &|| alive.check().is_err()),
+                    &Operation::notified(Instant::now() + TIMEOUT, &|| alive.check().is_err()),
                 )?;
                 sent = Instant::now();
             }
             if let Some(frame) = wire.receive_until(
-                HOUSEKEEPING,
-                &Operation::new(Instant::now() + TIMEOUT, &|| alive.check().is_err()),
+                HEARTBEAT.saturating_sub(sent.elapsed()),
+                &Operation::notified(Instant::now() + TIMEOUT, &|| alive.check().is_err()),
             )? {
                 match Message::decode(&frame)? {
                     Message::Pong(pong) => {
@@ -144,7 +145,7 @@ impl Remote {
             stream,
             identity,
             peers,
-            &Operation::new(Instant::now() + TIMEOUT, &|| false),
+            &Operation::until(Instant::now() + TIMEOUT),
         )
     }
     /// Bind USB within the same operation as control negotiation and bootstrap.
@@ -178,5 +179,34 @@ impl Drop for Remote {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_an_idle_heartbeat_wakes_its_receiver() {
+        const CLOSE_WINDOW: Duration = Duration::from_millis(750);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut wire = Framed::new(Stream::insecure_loopback(client).unwrap()).unwrap();
+        let mut peer = Framed::new(Stream::insecure_loopback(server).unwrap()).unwrap();
+        let alive = Arc::new(Lease::new());
+        *alive.wake.lock().unwrap() = Some(wire.waker().unwrap());
+        let events = Mutex::new(std::collections::VecDeque::new());
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| Remote::heartbeat(&mut wire, &alive, &events));
+            assert!(matches!(
+                Message::decode(&peer.receive(TIMEOUT).unwrap().unwrap()).unwrap(),
+                Message::Ping(1)
+            ));
+            let start = Instant::now();
+            // Exercises both wake-before-wait and already-waiting schedules.
+            alive.close();
+            assert!(worker.join().unwrap().is_err());
+            assert!(start.elapsed() < CLOSE_WINDOW);
+        });
     }
 }

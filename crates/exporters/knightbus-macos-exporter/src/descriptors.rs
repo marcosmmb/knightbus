@@ -1,6 +1,12 @@
 //! IORegistry identity mapping and USB descriptor validation.
+#![forbid(unsafe_code)]
 pub use knightbus_core::descriptors::{MAX_CONFIGURATION, configuration};
 use knightbus_core::{Device, DeviceKey, Result};
+// IORegistry locationID: high byte selects the root bus; the middle two bytes
+// preserve the downstream topology within the USB/IP device-number field.
+const LOCATION_BUS_SHIFT: u32 = 24;
+const LOCATION_DEVICE_SHIFT: u32 = 8;
+const LOCATION_DEVICE_MASK: u32 = u16::MAX as u32;
 /// Build portable inventory from the physical registry location.
 pub fn device(
     key: DeviceKey,
@@ -14,8 +20,8 @@ pub fn device(
         key,
         knightbus_core::descriptors::Address {
             path: format!("/IOUSBHost/{location:08x}").as_bytes(),
-            bus: (location >> 24) as u16,
-            device: ((location >> 8) & 0xffff) as u16,
+            bus: (location >> LOCATION_BUS_SHIFT) as u16,
+            device: ((location >> LOCATION_DEVICE_SHIFT) & LOCATION_DEVICE_MASK) as u16,
         },
         speed,
         descriptor,

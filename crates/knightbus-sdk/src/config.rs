@@ -53,7 +53,9 @@ impl Configuration {
     /// Read a bounded UTF-8 configuration. It contains paths and public identities,
     /// never private keys. Key material is opened through the protected Store.
     /// On Unix, require a regular file owned by this effective user or root,
-    /// without group/other write access. Symlinks and special files are rejected.
+    /// without group/other write access. On Windows, require this account,
+    /// SYSTEM or Administrators as owner and reject other write-capable trustees.
+    /// Symlinks, reparse points and special files are rejected.
     pub fn read(path: &Path) -> Result<Self> {
         use std::io::Read;
         let mut text = String::new();
@@ -73,9 +75,8 @@ impl Configuration {
                 })?,
             )
         };
-        #[cfg(not(unix))]
-        let file = std::fs::File::open(path)
-            .map_err(|error| knightbus_core::diagnostics::io_error("read_configuration", &error))?;
+        #[cfg(windows)]
+        let file = knightbus_ipc::private::open_configuration(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

@@ -17,10 +17,11 @@
 //! assert_eq!(consumed, bytes.len());
 //! # Ok::<(), knightbus_usbip::Error>(())
 //! ```
+#![forbid(unsafe_code)]
 mod codec;
 mod model;
 mod stream;
-pub use codec::{decode, encode};
+pub use codec::{decode, encode, submit_header, submit_iso};
 pub use model::*;
 pub use stream::{Decoder, read_message, write_message};
 

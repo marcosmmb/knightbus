@@ -76,6 +76,15 @@ pub enum Request {
         /// Required control listener address.
         control: String,
     },
+    /// Authenticate both endpoints as this enrolled peer without selecting a role.
+    CheckImport {
+        /// Expected enrolled fingerprint.
+        fingerprint: String,
+        /// Candidate USB destination.
+        usb: String,
+        /// Candidate control destination.
+        control: String,
+    },
     /// Select a paired exporter. Does not attach anything.
     Import {
         /// Paired exporter fingerprint.
@@ -110,7 +119,7 @@ pub enum Request {
         /// Original decimal ownership token.
         token: String,
     },
-    /// Retire a selected runtime, after all sessions are closed.
+    /// Retire an idle selection after all grants, activity ownership and sessions end.
     Clear,
     /// Bounded untrusted address hints; never enrolls a peer.
     Browse,
@@ -204,8 +213,8 @@ pub enum PairingProgress {
     },
     /// An exchange failed; it may have been interrupted after one side enrolled.
     Failed {
-        /// Stable error, never raw protocol data or PINs.
-        error: String,
+        /// Stable error serialized with the original v1 string spelling.
+        error: crate::Error,
     },
 }
 /// Physical metadata. Descriptor inspection and capture can fail independently.

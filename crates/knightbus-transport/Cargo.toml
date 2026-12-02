@@ -16,6 +16,7 @@ subtle = "=2.6.1"
 zeroize = "=1.9.1"
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
 knightbus-ipc = { path = "../knightbus-ipc" }
+# Exact tested PAKE implementation; replacement/compatibility policy: docs/control-api.md.
 spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 serde_json = "=1.0.154"
 

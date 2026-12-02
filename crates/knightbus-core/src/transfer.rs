@@ -88,9 +88,12 @@ impl Transfer {
             .checked_mul(2 * std::mem::size_of::<IsoPacket>())
             .and_then(|n| n.checked_add(std::mem::size_of::<Self>()))
             .ok_or(Error::Exhausted)?;
-        let prepaid = reserved.is_some();
+        let prepaid = reserved.is_some() || buffer.is_none();
         let mut credit = match reserved {
             Some(credit) => credit,
+            None if buffer.is_none() => {
+                Self::reserve(budget, header.transfer_buffer_length as usize, layout.len())?
+            }
             None => budget.reserve(metadata, 1)?,
         };
         let buffer = match buffer {

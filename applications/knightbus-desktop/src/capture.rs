@@ -3,7 +3,7 @@
 use knightbus_sdk::{
     CONTROL_TIMEOUT_MS, SYSTEM_ENDPOINT,
     core::{self, Command, Reply},
-    macos::{LAUNCHER_FILE, LEGACY_LAUNCHD_LABEL, LEGACY_LAUNCHD_PLIST, LOG_FILE},
+    macos::{Helper, LAUNCHER_FILE, LEGACY_LAUNCHD_LABEL, LEGACY_LAUNCHD_PLIST, LOG_FILE},
 };
 #[cfg(target_os = "macos")]
 use std::{
@@ -27,12 +27,25 @@ fn shell_literal(value: &str) -> String {
 
 #[cfg(target_os = "macos")]
 fn privileged_command(daemon: &Path, arguments: &[String]) -> Result<String, String> {
-    let requirement = knightbus_sdk::macos::helper_requirement().map_err(super::failure)?;
-    Ok(staged_command(daemon, arguments, &requirement))
+    let daemon_requirement =
+        knightbus_sdk::macos::helper_requirement(Helper::Daemon).map_err(super::failure)?;
+    let launcher_requirement =
+        knightbus_sdk::macos::helper_requirement(Helper::Launcher).map_err(super::failure)?;
+    Ok(staged_command(
+        daemon,
+        arguments,
+        &daemon_requirement,
+        &launcher_requirement,
+    ))
 }
 
 #[cfg(target_os = "macos")]
-fn staged_command(daemon: &Path, arguments: &[String], requirement: &str) -> String {
+fn staged_command(
+    daemon: &Path,
+    arguments: &[String],
+    daemon_requirement: &str,
+    launcher_requirement: &str,
+) -> String {
     // The app bundle is user-writable, including while the authorization prompt
     // is open. Root copies first, then verifies and executes inside a private
     // directory that the installing account cannot replace or modify.
@@ -42,7 +55,8 @@ fn staged_command(daemon: &Path, arguments: &[String], requirement: &str) -> Str
             .to_string_lossy(),
     );
     let daemon = shell_literal(&daemon.to_string_lossy());
-    let requirement = shell_literal(requirement);
+    let daemon_requirement = shell_literal(daemon_requirement);
+    let launcher_requirement = shell_literal(launcher_requirement);
     let arguments = arguments
         .iter()
         .map(|arg| shell_literal(arg))
@@ -56,8 +70,8 @@ fn staged_command(daemon: &Path, arguments: &[String], requirement: &str) -> Str
          /bin/cp {daemon} \"$stage/knightbusd\"\n\
          /bin/cp {launcher} \"$stage/knightbus-launcher\"\n\
          /bin/chmod 500 \"$stage/knightbusd\" \"$stage/knightbus-launcher\"\n\
-         /usr/bin/codesign --verify --strict --all-architectures -R {requirement} \"$stage/knightbusd\"\n\
-         /usr/bin/codesign --verify --strict --all-architectures -R {requirement} \"$stage/knightbus-launcher\"\n\
+         /usr/bin/codesign --verify --strict --all-architectures -R {daemon_requirement} \"$stage/knightbusd\"\n\
+         /usr/bin/codesign --verify --strict --all-architectures -R {launcher_requirement} \"$stage/knightbus-launcher\"\n\
          \"$stage/knightbusd\" {arguments}"
     )
 }
@@ -105,9 +119,12 @@ pub(crate) fn prepare(directory: std::path::PathBuf, endpoint: String) -> Result
     let daemon = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("knightbusd");
-    knightbus_sdk::macos::verify_helper(&daemon).map_err(super::failure)?;
-    knightbus_sdk::macos::verify_helper(&daemon.with_file_name("knightbus-launcher"))
-        .map_err(super::failure)?;
+    knightbus_sdk::macos::verify_helper(&daemon, Helper::Daemon).map_err(super::failure)?;
+    knightbus_sdk::macos::verify_helper(
+        &daemon.with_file_name("knightbus-launcher"),
+        Helper::Launcher,
+    )
+    .map_err(super::failure)?;
     // Decrypt in the installing account's login session. The root installer
     // cannot use a copied user-Keychain reference. Fail before stopping the
     // local service if the key is unavailable; remove staging on every exit.
@@ -118,87 +135,255 @@ pub(crate) fn prepare(directory: std::path::PathBuf, endpoint: String) -> Result
         )
         .map_err(super::failure)?;
     }
-    // Refuse to migrate while any connection still owns a device.
-    client.request(Command::Host(core::host::Request::Clear), CONTROL_TIMEOUT_MS).map_err(|_| "The USB sharing helper needs an update. Disconnect active devices, then try sharing again.".to_string())?;
-    drop(client);
-    super::shutdown::stop(Path::new(&endpoint))?;
-    let transfer = if endpoint != SYSTEM_ENDPOINT {
-        Some(
-            knightbus_sdk::macos::IdentityTransfer::prepare(
-                &directory.join("identity"),
-                &status.fingerprint,
-            )
-            .map_err(super::failure)?,
-        )
-    } else {
-        None // An installed helper retains its existing root-owned identity.
-    };
-    let uid = rustix::process::getuid().as_raw();
-    let command = privileged_command(
-        &daemon,
-        &[
-            "--install-desktop-service".into(),
-            uid.to_string(),
-            transfer
-                .as_ref()
-                .map_or_else(
-                    || directory.join("identity"),
-                    |snapshot| snapshot.path().to_owned(),
+    // Check the requirement before the first mutation, including unsigned builds.
+    knightbus_sdk::macos::helper_requirement(Helper::Daemon).map_err(super::failure)?;
+    knightbus_sdk::macos::helper_requirement(Helper::Launcher).map_err(super::failure)?;
+    recover_on_failure(
+        || {
+            // Refuse to migrate while any connection still owns a device.
+            client.clear_idle(CONTROL_TIMEOUT_MS).map_err(|error| {
+                if error == core::Error::State {
+                    "The USB sharing helper needs an update. Stop sharing and disconnect active devices, then try again.".to_string()
+                } else {
+                    super::failure(error)
+                }
+            })?;
+            drop(client);
+            super::shutdown::stop(Path::new(&endpoint))?;
+            let transfer = if endpoint != SYSTEM_ENDPOINT {
+                Some(
+                    knightbus_sdk::macos::IdentityTransfer::prepare(
+                        &directory.join("identity"),
+                        &status.fingerprint,
+                    )
+                    .map_err(super::failure)?,
                 )
-                .to_string_lossy()
-                .into_owned(),
-            status.fingerprint.clone(),
-        ],
-    )?;
-    // argv keeps shell text out of the AppleScript source. macOS owns the password prompt.
-    let script =
-        "on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run";
-    let result = Process::new("/usr/bin/osascript")
-        .args(["-e", script, &command])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !result.status.success() {
-        return Err(format!(
-            "USB sharing setup was not completed. {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
-    drop(transfer);
-    let mut child = launch_installed()?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if let Ok(mut client) = knightbus_sdk::connect_local(Path::new(SYSTEM_ENDPOINT))
-            && let Ok(Reply::Host(core::host::Reply::Status(installed))) = client.request(
-                Command::Host(core::host::Request::Status),
-                CONTROL_TIMEOUT_MS,
-            )
-        {
-            if installed.fingerprint != status.fingerprint
-                || !installed.capture_ready
-                || !installed.storage_consent_ready
-            {
-                reap(child);
-                return Err(
-                    "The installed service identity or capture permissions do not match.".into(),
-                );
+            } else {
+                None // An installed helper retains its existing root-owned identity.
+            };
+            let uid = rustix::process::getuid().as_raw();
+            let command = privileged_command(
+                &daemon,
+                &[
+                    "--install-desktop-service".into(),
+                    uid.to_string(),
+                    transfer
+                        .as_ref()
+                        .map_or_else(
+                            || directory.join("identity"),
+                            |snapshot| snapshot.path().to_owned(),
+                        )
+                        .to_string_lossy()
+                        .into_owned(),
+                    status.fingerprint.clone(),
+                ],
+            )?;
+            // argv keeps shell text out of the AppleScript source. macOS owns the password prompt.
+            let script = "on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run";
+            let result = Process::new("/usr/bin/osascript")
+                .args(["-e", script, &command])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !result.status.success() {
+                return Err(format!(
+                    "USB sharing setup was not completed. {}",
+                    String::from_utf8_lossy(&result.stderr).trim()
+                ));
             }
-            reap(child);
-            return Ok(SYSTEM_ENDPOINT.into());
-        }
-        check_running(&mut child)?;
-        if Instant::now() >= deadline {
-            reap(child);
-            return Err(format!(
-                "The USB sharing service did not start. Check {LOG_FILE}."
-            ));
-        }
-        std::thread::sleep(START_POLL);
+            drop(transfer);
+            wait_installed(&status.fingerprint, true)?;
+            Ok(SYSTEM_ENDPOINT.into())
+        },
+        || restore_previous(&directory, &daemon, &endpoint, &status.fingerprint),
+    )
+}
+
+/// Every fallible step after clearing setup shares the same recovery path.
+#[cfg(target_os = "macos")]
+fn recover_on_failure<T>(
+    transition: impl FnOnce() -> Result<T, String>,
+    restore: impl FnOnce() -> Result<(), String>,
+) -> Result<T, String> {
+    transition().map_err(|failure| match restore() {
+        Ok(()) => format!("{failure} Previous service availability was restored. Prepared sharing settings may have been cleared; pairings were retained."),
+        Err(recovery) => format!("{failure} Service recovery also failed: {recovery}. Prepared sharing settings may have been cleared; pairings were retained."),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn restore_previous(
+    directory: &Path,
+    daemon: &Path,
+    endpoint: &str,
+    expected: &str,
+) -> Result<(), String> {
+    // If shutdown was acknowledged but waiting failed, finish that same wait
+    // before trying to launch anything. Never start a competing service.
+    super::shutdown::finish_pending(Path::new(endpoint))?;
+    if let Ok(mut client) = knightbus_sdk::connect_local(Path::new(endpoint)) {
+        return check_identity(&mut client, expected);
     }
+    if endpoint != SYSTEM_ENDPOINT {
+        super::companion::restore(directory, daemon)?;
+        let mut client =
+            knightbus_sdk::connect_local(Path::new(endpoint)).map_err(super::failure)?;
+        return check_identity(&mut client, expected);
+    }
+    knightbus_sdk::macos::verify_helper(
+        Path::new(knightbus_sdk::macos::DAEMON_FILE),
+        Helper::Daemon,
+    )
+    .map_err(super::failure)?;
+    knightbus_sdk::macos::verify_helper(Path::new(LAUNCHER_FILE), Helper::Launcher)
+        .map_err(super::failure)?;
+    wait_installed(expected, false)
+}
+
+#[cfg(target_os = "macos")]
+fn check_identity(client: &mut knightbus_sdk::Client, expected: &str) -> Result<(), String> {
+    match client
+        .request(
+            Command::Host(core::host::Request::Status),
+            CONTROL_TIMEOUT_MS,
+        )
+        .map_err(super::failure)?
+    {
+        Reply::Host(core::host::Reply::Status(status)) if status.fingerprint == expected => Ok(()),
+        _ => Err("The restored service identity does not match.".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_installed(expected: &str, require_capture: bool) -> Result<(), String> {
+    let mut child = launch_installed()?;
+    let result = (|| {
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            if let Ok(mut client) = knightbus_sdk::connect_local(Path::new(SYSTEM_ENDPOINT))
+                && let Ok(Reply::Host(core::host::Reply::Status(installed))) = client.request(
+                    Command::Host(core::host::Request::Status),
+                    CONTROL_TIMEOUT_MS,
+                )
+            {
+                if installed.fingerprint != expected
+                    || (require_capture
+                        && (!installed.capture_ready || !installed.storage_consent_ready))
+                {
+                    return Err(
+                        "The installed service identity or capture permissions do not match."
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
+            check_running(&mut child)?;
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "The USB sharing service did not start. Check {LOG_FILE}."
+                ));
+            }
+            std::thread::sleep(START_POLL);
+        }
+    })();
+    reap(child);
+    result
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_reuses_verified_service_and_refuses_a_different_identity() {
+        use knightbus_sdk::{
+            ipc::{local::Listener, private::Directory},
+            service::Service,
+        };
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!("kb-restore-{}", std::process::id()));
+        Directory::open(&root).unwrap();
+        let endpoint = super::super::companion::endpoint(&root);
+        let listener = Listener::bind(&endpoint).unwrap();
+        let service = Arc::new(
+            Service::open_with_protection(
+                &root.join("identity"),
+                knightbus_sdk::service::IdentityProtection::OwnerOnly,
+            )
+            .unwrap(),
+        );
+        let running = service.clone();
+        let worker = std::thread::spawn(move || running.serve(&listener));
+        let mut client = knightbus_sdk::connect_local(&endpoint).unwrap();
+        let Reply::Host(core::host::Reply::Status(status)) = client
+            .request(
+                Command::Host(core::host::Request::Status),
+                CONTROL_TIMEOUT_MS,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        drop(client);
+        // The missing executable proves that a healthy listener is reused.
+        assert_eq!(
+            restore_previous(
+                &root,
+                &root.join("missing"),
+                endpoint.to_str().unwrap(),
+                &status.fingerprint
+            ),
+            Ok(())
+        );
+        assert!(
+            restore_previous(
+                &root,
+                &root.join("missing"),
+                endpoint.to_str().unwrap(),
+                "different"
+            )
+            .unwrap_err()
+            .contains("identity does not match")
+        );
+        service.shutdown();
+        worker.join().unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn failed_transition_restores_once_and_preserves_both_errors() {
+        use std::cell::Cell;
+        let restored = Cell::new(0);
+        for phase in [
+            "clear",
+            "stop",
+            "snapshot",
+            "prompt launch",
+            "authorization",
+            "install",
+            "readiness",
+        ] {
+            let result = recover_on_failure::<()>(
+                || Err(phase.into()),
+                || {
+                    restored.set(restored.get() + 1);
+                    Ok(())
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(error.starts_with(phase));
+            assert!(error.contains("availability was restored"));
+        }
+        assert_eq!(restored.get(), 7);
+        assert_eq!(
+            recover_on_failure(|| Ok(42), || panic!("successful install must not restore")),
+            Ok(42)
+        );
+        let error = recover_on_failure::<()>(
+            || Err("install failed".into()),
+            || Err("restart failed".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("install failed"));
+        assert!(error.contains("recovery also failed: restart failed"));
+    }
     #[test]
     fn administrator_command_quotes_apostrophes_and_shell_syntax() {
         assert_eq!(shell_literal("a'b$(touch nope)"), "'a'\\''b$(touch nope)'");
@@ -229,6 +414,7 @@ mod tests {
         let command = staged_command(
             &daemon,
             &["--install-desktop-service".into(), "501".into()],
+            "=anchor apple generic and certificate leaf[subject.OU] = \"AAAAAAAAAA\"",
             "=anchor apple generic and certificate leaf[subject.OU] = \"AAAAAAAAAA\"",
         )
         .replace(
@@ -309,9 +495,12 @@ pub(crate) fn start_installed() -> Result<serde_json::Value, String> {
             let daemon = std::env::current_exe()
                 .map_err(|e| e.to_string())?
                 .with_file_name("knightbusd");
-            knightbus_sdk::macos::verify_helper(&daemon).map_err(super::failure)?;
-            knightbus_sdk::macos::verify_helper(&daemon.with_file_name("knightbus-launcher"))
-                .map_err(super::failure)?;
+            knightbus_sdk::macos::verify_helper(&daemon, Helper::Daemon).map_err(super::failure)?;
+            knightbus_sdk::macos::verify_helper(
+                &daemon.with_file_name("knightbus-launcher"),
+                Helper::Launcher,
+            )
+            .map_err(super::failure)?;
             privileged_command(
                 &daemon,
                 &["--start-desktop-service".into(), uid.to_string()],

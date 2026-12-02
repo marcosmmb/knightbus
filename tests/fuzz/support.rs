@@ -2,19 +2,33 @@
 use knightbus_usbip::*;
 
 const FULL_LIMITS_FLAG: u8 = 0x80;
-const PREFIX_BYTES: usize = 13;
+const PREFIX_BYTES: usize = 1 + 3 * std::mem::size_of::<u32>();
+/// Stable corpus tags; the high bit independently chooses the normal limits.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum ContextTag {
+    Management = 0,
+    Requests = 1,
+    RepliesIn = 2,
+    RepliesOut = 3,
+    ManagementRequests = 4,
+    ManagementReplies = 5,
+}
+const CONTEXT_COUNT: u8 = ContextTag::ManagementReplies as u8 + 1;
 
 fn inputs(data: &[u8]) -> Option<(&[u8], Context, Limits)> {
     if data.len() < PREFIX_BYTES {
         return None;
     }
     let word = |p| u32::from_be_bytes(data[p..p + 4].try_into().unwrap());
-    let context = match data[0] % 4 {
-        0 => Context::Management,
-        1 => Context::Requests,
+    let context = match (data[0] & !FULL_LIMITS_FLAG) % CONTEXT_COUNT {
+        n if n == ContextTag::Management as u8 => Context::Management,
+        n if n == ContextTag::Requests as u8 => Context::Requests,
+        n if n == ContextTag::ManagementRequests as u8 => Context::ManagementRequests,
+        n if n == ContextTag::ManagementReplies as u8 => Context::ManagementReplies,
         n => Context::Replies(Some(ReplyContext {
             seqnum: word(1),
-            direction: if n == 2 {
+            direction: if n == ContextTag::RepliesIn as u8 {
                 Direction::In
             } else {
                 Direction::Out
@@ -100,5 +114,38 @@ pub fn stream_target(data: &[u8]) {
         }
         assert!(matches!(expected, Err(Error::Incomplete(_))));
         assert_eq!(decoder.finish().is_ok(), bytes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn all_contexts_are_reachable_with_either_limit_mode() {
+        for (tag, expected) in [
+            (ContextTag::Management, Context::Management),
+            (ContextTag::Requests, Context::Requests),
+            (ContextTag::ManagementRequests, Context::ManagementRequests),
+            (ContextTag::ManagementReplies, Context::ManagementReplies),
+        ] {
+            for flag in [0, FULL_LIMITS_FLAG] {
+                let mut data = [0; PREFIX_BYTES];
+                data[0] = tag as u8 | flag;
+                assert_eq!(inputs(&data).unwrap().1, expected);
+            }
+        }
+        for (tag, direction) in [
+            (ContextTag::RepliesIn, Direction::In),
+            (ContextTag::RepliesOut, Direction::Out),
+        ] {
+            for flag in [0, FULL_LIMITS_FLAG] {
+                let mut data = [0; PREFIX_BYTES];
+                data[0] = tag as u8 | flag;
+                let Context::Replies(Some(reply)) = inputs(&data).unwrap().1 else {
+                    panic!()
+                };
+                assert_eq!(reply.direction, direction);
+            }
+        }
     }
 }

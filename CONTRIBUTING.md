@@ -65,6 +65,16 @@ connection. Configure repository variables `TS_CLIENT_ID` and `TS_AUDIENCE`
 for a Tailscale OIDC trust credential with Auth Keys write access and
 `tag:knightbus-ci`. Grant tagged peers TCP access to ports 39472 (test
 coordination), 39473 (KnightBus data), and 39474 (KnightBus control).
+Keep this CI tag isolated from unrelated tailnet nodes in the tailnet policy.
+Configure the Actions secret `KNIGHTBUS_NATIVE_TEST_SEED` as 32 random bytes
+encoded as 64 hexadecimal characters. The harness derives an authorization token
+bound to repository, run ID and attempt; both runner jobs receive the seed through
+Actions secrets, and remove it from the environment before launching native hosts.
+Tokens are not included in endpoint artifacts or logs. Every coordination endpoint
+requires this token and an overlay source address; the first authenticated peer
+is pinned for the run, with one enrollment and one result submission permitted.
+The workflow fails before hardware setup if the secret is missing. Repository
+configuration does not itself verify the tailnet's external ACL policy.
 The credential's subject must match GitHub's actual repository identity and the
 workflow event. Inspect the repository's subject prefix with:
 
@@ -104,15 +114,20 @@ directory:
 make package PACKAGE_OUTPUT=lab/packages/KnightBus-test
 ```
 
-Packaging needs Python 3 and the platform's native build tools. Windows also needs
-NSIS (`makensis`) and Windows SDK SignTool on PATH. Its signed usbip-win2 driver
+Packaging needs Python 3 (3.13 or newer on Windows for private staging ACLs) and the platform's native build tools. Windows also needs
+NSIS 3.08 or newer (`makensis`) and Windows SDK SignTool on PATH. Its signed usbip-win2 driver
 is downloaded and verified automatically, with its license and matching source.
 To use an already prepared driver package, pass
 `PACKAGE_ARGS="--driver-package /path/to/driver"`.
 
-macOS packages receive a local integrity signature; public distribution still
-needs Developer ID signing and notarization. The Windows driver is signed, but
-the generated KnightBus installer is not publisher-signed. Use a packaged app
+Development macOS packages receive a local integrity signature; development
+Windows packages are unsigned unless signing is requested. Official packaging
+(`--release-version`) requires `--sign` and `--team-id` on macOS, or
+`--windows-certificate` and an HTTPS `--timestamp-url` on Windows. Windows signing
+covers the applications, installer and embedded uninstaller. macOS notarization
+is a separate step selected with `--notary-profile`; public distribution requires
+it in addition to Developer ID signing. All application version stamps must agree
+with the selected release mode, including with `--skip-build`. Use a packaged app
 and the [installation guide](tools/install/INSTALL.md) for native USB setup;
 `make desktop` runs the development executable without installing it.
 

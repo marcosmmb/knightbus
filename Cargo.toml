@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/knightbus-broker",
     "tests/host-mode-parity",
     "crates/knightbus-ffi",
     "applications/knightbusd",

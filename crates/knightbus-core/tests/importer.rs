@@ -26,6 +26,7 @@ struct Lab {
     token: u64,
     fetched: bool,
     invalid: bool,
+    pending: Option<importer::PendingRequest>,
     snapshots: usize,
     detached: bool,
     iso_address: u8,
@@ -65,6 +66,21 @@ impl Driver for Native {
     };
     const NATIVE_BYTES: usize = 128;
     const SCRATCH_BYTES: usize = 256;
+    fn pending(
+        &mut self,
+        mask: u32,
+        _: &topology::Topology,
+    ) -> Result<Option<importer::PendingRequest>> {
+        let lab = self.0.lock().unwrap();
+        if lab.token == 0 || lab.fetched || mask & 2 == 0 {
+            return Ok(None);
+        }
+        Ok(Some(lab.pending.unwrap_or(importer::PendingRequest {
+            token: None,
+            bytes: Self::CAPABILITIES.transfer_bytes,
+            packets: Self::CAPABILITIES.iso_packets,
+        })))
+    }
     fn attach(&mut self, _: &DescriptorSet, _: &Budget) -> Result<()> {
         Ok(())
     }
@@ -657,4 +673,99 @@ fn budget_shortage_keeps_native_request_queued_until_credit_returns() {
     drop(backend);
     wait(|| lab.lock().unwrap().detached);
     wait(|| budget.usage().bytes == 0);
+}
+
+#[test]
+fn small_native_request_uses_its_hint_under_byte_pressure() {
+    const REQUEST_BYTES: usize = 8;
+    const BUDGET_BYTES: usize = 1024 * 1024;
+    let budget = budget();
+    let lab = Arc::new(Mutex::new(Lab {
+        pending: Some(importer::PendingRequest {
+            token: Some(1),
+            bytes: REQUEST_BYTES,
+            packets: 0,
+        }),
+        ..Default::default()
+    }));
+    let state = lab.clone();
+    let descriptors = DescriptorSet::new(&budget, &DEVICE, &CONFIG, &[], Speed::Full).unwrap();
+    let mut backend =
+        importer::Backend::new(move || Ok(Native(state)), descriptors, budget.clone()).unwrap();
+    wait(|| matches!(backend.attach(SESSION, &device()), Poll::Ready(Ok(()))));
+    wait(|| lab.lock().unwrap().wake.is_some());
+    // Only this request's payload and ownership metadata fit, not the advertised maximum.
+    let held = budget
+        .reserve_memory(BUDGET_BYTES - budget.usage().bytes - size_of::<Transfer>() - REQUEST_BYTES)
+        .unwrap();
+    {
+        let mut state = lab.lock().unwrap();
+        state.token = 1;
+        state.wake.as_ref().unwrap().notify();
+    }
+    let mut request = None;
+    wait(|| {
+        request = backend.next_transfer(SESSION, &budget);
+        request.is_some()
+    });
+    assert_eq!(request.unwrap().unwrap().buffer().len(), REQUEST_BYTES);
+    assert!(!lab.lock().unwrap().detached);
+    drop((held, backend));
+    wait(|| lab.lock().unwrap().detached);
+    wait(|| budget.usage().bytes == 0);
+}
+
+#[test]
+fn native_admission_hint_mismatch_fails_closed() {
+    for (token, bytes, packets, iso_address) in [(2, 8, 0, 0), (1, 7, 0, 0), (1, 16, 1, 0x81)] {
+        let budget = budget();
+        let lab = Arc::new(Mutex::new(Lab {
+            token: 1,
+            iso_address,
+            pending: Some(importer::PendingRequest {
+                token: Some(token),
+                bytes,
+                packets,
+            }),
+            ..Default::default()
+        }));
+        let state = lab.clone();
+        let descriptors = DescriptorSet::new(&budget, &DEVICE, &CONFIG, &[], Speed::Full).unwrap();
+        let mut backend =
+            importer::Backend::new(move || Ok(Native(state)), descriptors, budget.clone()).unwrap();
+        let _ = backend.attach(SESSION, &device());
+        wait(|| {
+            matches!(
+                backend.next_transfer(SESSION, &budget),
+                Some(Err(Error::Invalid))
+            )
+        });
+        wait(|| matches!(backend.detach(SESSION), Poll::Ready(Ok(()))));
+        drop(backend);
+        wait(|| budget.usage().bytes == 0);
+    }
+}
+
+#[test]
+fn unusable_import_budget_is_rejected_before_factory() {
+    let budget = Budget::new(ResourceLimits {
+        bytes: 1024 * 1024,
+        requests: 0,
+    });
+    let descriptors = DescriptorSet::new(&budget, &DEVICE, &CONFIG, &[], Speed::Full).unwrap();
+    let invoked = Arc::new(AtomicBool::new(false));
+    let observed = invoked.clone();
+    assert!(matches!(
+        importer::Backend::new(
+            move || {
+                observed.store(true, Ordering::SeqCst);
+                Ok(Native(Arc::new(Mutex::new(Lab::default()))))
+            },
+            descriptors,
+            budget.clone()
+        ),
+        Err(Error::Exhausted)
+    ));
+    assert!(!invoked.load(Ordering::SeqCst));
+    assert_eq!(budget.usage(), Usage::default());
 }

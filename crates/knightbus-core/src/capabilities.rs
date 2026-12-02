@@ -20,7 +20,8 @@ pub struct Capabilities {
     pub remote_wakeup: bool,
 }
 impl Capabilities {
-    pub(crate) const MAX_REQUESTS: usize = 64;
+    /// Maximum native request slots shared by adapters and broker channels.
+    pub const MAX_REQUESTS: usize = 64;
     pub(crate) const MAX_ISO_PACKETS: usize = 1024;
     /// Validate finite bounds before allocating workers or opening native objects.
     pub fn validate(self) -> Result<()> {

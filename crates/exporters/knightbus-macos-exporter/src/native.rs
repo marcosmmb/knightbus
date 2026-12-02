@@ -5,6 +5,7 @@
 use crate::constants::limits;
 use crate::{SLOTS, descriptors};
 use block2::RcBlock;
+use knightbus_core::diagnostics::{self, FailurePhase};
 use knightbus_core::exporter::{ControlError, Driver, SubmitError};
 use knightbus_core::usbip::status;
 use knightbus_core::{
@@ -255,8 +256,7 @@ fn string_property(entry: u32, name: &std::ffi::CStr) -> Option<String> {
 }
 
 mod storage;
-use storage::media_names;
-pub use storage::{request_storage_access, request_storage_consent};
+pub use storage::{StorageClaim, request_storage_access, request_storage_consent};
 
 /// Physical descriptors and validated inventory, without any native handles.
 #[derive(Clone, Debug)]
@@ -312,7 +312,7 @@ fn open_device(
             Some(&mut error),
             RcBlock::as_ptr(&callback),
         )
-        .ok_or_else(|| native_error(error.as_deref()))
+        .ok_or_else(|| native_error(error.as_deref(), FailurePhase::NativeOpen))
     }
 }
 // Inventory uses Apple's cached descriptors. Sending endpoint-zero requests while
@@ -336,7 +336,10 @@ fn cached_snapshot(device: &IOUSBHostDevice, id: Identity, key: DeviceKey) -> Re
             let mut error = None;
             let config = device.configurationDescriptorWithIndex_error(index, Some(&mut error));
             if config.is_null() {
-                return Err(native_error(error.as_deref()));
+                return Err(native_error(
+                    error.as_deref(),
+                    FailurePhase::NativeDescriptors,
+                ));
             }
             let header = std::slice::from_raw_parts(config.cast::<u8>(), usb::configuration::BYTES);
             let length = usize::from(usb::u16_at(header, usb::configuration::TOTAL_LENGTH));
@@ -454,7 +457,7 @@ fn control(device: &IOUSBHostDevice, s: [u8; usb::SETUP_SIZE]) -> Result<Vec<u8>
             &mut count,
             limits::CONTROL_TIMEOUT_SECONDS,
         );
-        outcome.map_err(|e| native_error(Some(&e)))?;
+        outcome.map_err(|e| native_error(Some(&e), FailurePhase::NativeControl))?;
         if count > data.length() {
             return Err(Error::Invalid);
         }
@@ -503,7 +506,7 @@ impl NativeInterface {
                 self.handle
                     .copyPipeWithAddress_error(endpoint.address.into())
             }
-            .map_err(|e| native_error(Some(&e)))?;
+            .map_err(|e| native_error(Some(&e), FailurePhase::NativePipe))?;
             pipes.insert(endpoint.address, pipe);
         }
         self.pipes = pipes;
@@ -572,18 +575,20 @@ pub struct Native {
     wake: Arc<NativeWake>,
     active: u8,
     released: bool,
+    storage_claim: Option<StorageClaim>,
 }
 impl Native {
     /// Claim every interface of the selected configuration transactionally.
     /// `capture` explicitly opts into displacing the OS owner. The hosting engine
     /// must authorize this exact generation first; this function never elevates.
     pub fn open(snapshot: Snapshot, capture: bool, budget: Budget) -> Result<Self> {
-        if capture {
-            match media_names(snapshot.identity, true) {
-                Ok(_) | Err(Error::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
+        let storage = snapshot.device.wire.class == usb::CLASS_MASS_STORAGE
+            || snapshot
+                .device
+                .configurations
+                .iter()
+                .flat_map(|c| &c.interfaces)
+                .any(|interface| interface.class.class == usb::CLASS_MASS_STORAGE);
         let bytes = limits::NATIVE_METADATA_MULTIPLIER
             * (snapshot.descriptor.capacity()
                 + snapshot.configurations.capacity() * std::mem::size_of::<Vec<u8>>()
@@ -596,6 +601,15 @@ impl Native {
             + std::mem::size_of::<Self>()
             + limits::NATIVE_METADATA_ALLOWANCE;
         let metadata = budget.reserve_memory(bytes)?;
+        let storage_claim = if capture {
+            match storage::media_names(snapshot.identity, false) {
+                Ok(_) => Some(StorageClaim::acquire(snapshot.identity, &budget)?),
+                Err(Error::NotFound) if !storage => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let gone = Arc::new(AtomicBool::new(false));
         let wake = Arc::default();
         let device = open_device(snapshot.identity, capture, gone.clone(), Arc::clone(&wake))?;
@@ -610,6 +624,7 @@ impl Native {
             gone,
             wake,
             released: false,
+            storage_claim,
         };
         let actual = read_snapshot(
             &result.device,
@@ -685,7 +700,8 @@ impl Native {
                             Some(&mut error),
                             ptr::null_mut(),
                         );
-                    let interface = interface.ok_or_else(|| native_error(error.as_deref()))?;
+                    let interface = interface
+                        .ok_or_else(|| native_error(error.as_deref(), FailurePhase::NativeOpen))?;
                     self.interfaces.insert(
                         number,
                         NativeInterface {
@@ -750,7 +766,8 @@ impl Native {
         }
         self.close_interfaces();
         // SAFETY: The worker serializes reset after retirement of outstanding operations.
-        let result = unsafe { self.device.resetWithError() }.map_err(|e| native_error(Some(&e)));
+        let result = unsafe { self.device.resetWithError() }
+            .map_err(|e| native_error(Some(&e), FailurePhase::NativeReset));
         self.gone.store(true, Ordering::Release);
         result
     }
@@ -842,7 +859,17 @@ impl Native {
                         wake.notify();
                     },
                 );
-                pipe(&self.interfaces, &self.routes, address).ok_or(Error::Unavailable)?.enqueueIORequestWithData_transactionList_transactionListCount_firstFrameNumber_options_error_completionHandler(&op.data,NonNull::new(op.iso.as_mut_ptr()).unwrap(),op.iso.len(),0,IOUSBHostIsochronousTransferOptions::None,Some(&mut error),RcBlock::as_ptr(&iso_callback))
+                let pipe =
+                    pipe(&self.interfaces, &self.routes, address).ok_or(Error::Unavailable)?;
+                pipe.enqueueIORequestWithData_transactionList_transactionListCount_firstFrameNumber_options_error_completionHandler(
+                    &op.data,
+                    NonNull::new(op.iso.as_mut_ptr()).unwrap(),
+                    op.iso.len(),
+                    0,
+                    IOUSBHostIsochronousTransferOptions::None,
+                    Some(&mut error),
+                    RcBlock::as_ptr(&iso_callback),
+                )
             }
         };
         Ok((accepted, error))
@@ -1003,7 +1030,7 @@ impl Driver for Native {
                 }
             }
         }
-        result.map_err(|error| native_error(Some(&error)))
+        result.map_err(|error| native_error(Some(&error), FailurePhase::NativeCancel))
     }
     fn completion(&mut self) -> Option<(TransferId, Completion)> {
         let i = self.operations.iter().position(|o| {
@@ -1084,6 +1111,7 @@ impl Driver for Native {
                 self.device.destroy();
             }
             self.released = true;
+            self.storage_claim.take();
         }
         Ok(())
     }
@@ -1111,10 +1139,10 @@ thread_local! { static LAST_ERROR: std::cell::Cell<Option<u32>> = const { std::c
 pub fn last_native_error() -> Option<u32> {
     LAST_ERROR.get()
 }
-fn native_error(error: Option<&NSError>) -> Error {
+fn native_error(error: Option<&NSError>, phase: FailurePhase) -> Error {
     let code = error.map(|e| e.code() as u32);
     LAST_ERROR.set(code);
-    match code {
+    let public = match code {
         Some(
             objc2_io_kit::kIOReturnNotPrivileged
             | objc2_io_kit::kIOReturnNotPermitted
@@ -1130,7 +1158,8 @@ fn native_error(error: Option<&NSError>) -> Error {
         Some(objc2_io_kit::kIOReturnTimeout) => Error::Deadline,
         Some(objc2_io_kit::kIOReturnUnsupported) => Error::Unsupported,
         _ => Error::Internal,
-    }
+    };
+    diagnostics::native_failure(phase, code.map(i64::from), public)
 }
 /// Normalize IOReturn without treating arbitrary negative values as Linux errno.
 pub fn usb_status(code: u32) -> i32 {

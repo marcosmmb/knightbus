@@ -1,4 +1,5 @@
 //! USB/IP framing for the signed usbip-win2 driver on a private loopback socket.
+#![forbid(unsafe_code)]
 use knightbus_core::{Error, Result, topology as usb, usbip};
 
 pub(crate) const WORD: usize = size_of::<u32>();
@@ -162,6 +163,24 @@ impl Default for ReadFrame {
 }
 #[cfg(any(windows, test))]
 impl ReadFrame {
+    /// Fill the caller-owned frame in place across nonblocking reads. The caller
+    /// must retain its initialized prefix unchanged until a complete frame returns.
+    pub fn read(&mut self, reader: &mut impl std::io::Read, buffer: &mut [u8]) -> Result<usize> {
+        loop {
+            let output = buffer.get_mut(self.remaining()).ok_or(Error::Invalid)?;
+            match reader.read(output) {
+                Ok(0) => return Err(Error::NotFound),
+                Ok(count) => {
+                    if let Some(length) = self.advance(buffer, count)? {
+                        return Ok(length);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(0),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Error::Unavailable),
+            }
+        }
+    }
     pub fn remaining(&self) -> std::ops::Range<usize> {
         self.filled..self.length
     }

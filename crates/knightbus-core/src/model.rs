@@ -1,32 +1,44 @@
 use crate::usbip;
 
 /// Stable error categories shared by both hosting adapters (control API v1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u16)]
 pub enum Error {
     /// Invalid fields, topology or sequence.
+    #[serde(rename = "Invalid")]
     Invalid = 1,
     /// Operation incompatible with lifecycle state.
+    #[serde(rename = "State")]
     State = 2,
     /// Backend cannot support this operation.
+    #[serde(rename = "Unsupported")]
     Unsupported = 3,
     /// Backend disconnected or unavailable.
+    #[serde(rename = "Unavailable")]
     Unavailable = 4,
     /// Hidden resources and unauthorized operations use the same error.
+    #[serde(rename = "Denied")]
     Denied = 5,
     /// An authorized resource no longer exists.
+    #[serde(rename = "NotFound")]
     NotFound = 6,
     /// Incompatible control version.
+    #[serde(rename = "Version")]
     Version = 7,
     /// Monotonic deadline expired.
+    #[serde(rename = "Deadline")]
     Deadline = 8,
     /// Cancellation won before completion was committed.
+    #[serde(rename = "Cancelled")]
     Cancelled = 9,
     /// Admission rejected without starting work.
+    #[serde(rename = "Exhausted")]
     Exhausted = 10,
     /// Sanitized backend or invariant failure.
+    #[serde(rename = "Internal")]
     Internal = 11,
     /// Cleanup deadline expired; resources remain quarantined.
+    #[serde(rename = "Cleanup")]
     Cleanup = 12,
 }
 impl std::fmt::Display for Error {
@@ -68,7 +80,7 @@ pub struct SessionId {
 pub struct TransferId {
     /// Owning lease.
     pub session: SessionId,
-    /// USB/IP request sequence; never reused in a lease.
+    /// USB/IP sequence; cannot be reused while a request or its reply remains live.
     pub sequence: u32,
 }
 /// Verified local caller authority. Only trusted host composition creates it.
@@ -178,8 +190,7 @@ impl Device {
         if self.key.id.0 == 0
             || self.key.generation == 0
             || self.wire.bus_id != self.key.id.bus_id()
-            || self.wire.bus_number > u16::MAX.into()
-            || self.wire.device_number > u16::MAX.into()
+            || self.wire.wire_id().is_err()
             || self.configurations.is_empty()
             || self.configurations.len() > crate::descriptors::limits::MAX_CONFIGURATIONS
             || self.configurations.len() != usize::from(self.wire.configurations)
@@ -256,7 +267,9 @@ impl Device {
             .find(|e| e.address == address)
     }
     pub(crate) fn wire_id(&self) -> u32 {
-        (self.wire.bus_number << usbip::DEVICE_BUS_SHIFT) | self.wire.device_number
+        self.wire
+            .wire_id()
+            .expect("registered device address was validated")
     }
 }
 /// Exporter lease lifecycle. Draining and quarantined leases retain ownership.

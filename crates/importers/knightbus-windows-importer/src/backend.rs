@@ -1,4 +1,5 @@
 //! Bounded adapter from usbip-win2 requests to the shared importer worker.
+#![forbid(unsafe_code)]
 use crate::{
     channel::{self, *},
     notification::Notification,
@@ -13,7 +14,8 @@ use std::{collections::VecDeque, sync::Arc, task::Waker};
 pub trait Driver: Send + 'static {
     /// Publish descriptors after budget admission; failure still requires detach.
     fn attach(&mut self, descriptors: &DescriptorSet, budget: &Budget) -> Result<()>;
-    /// Read one complete native frame, or zero while the overlapped read is pending.
+    /// Read one complete native frame, or zero while a fragmented read is pending.
+    /// The caller retains the same buffer, unchanged, until a frame is complete.
     fn read(&mut self, output: &mut [u8]) -> Result<usize>;
     /// Write a complete native reply, retaining storage until I/O completes.
     fn write(&mut self, input: &[u8]) -> Result<()>;
@@ -95,6 +97,9 @@ struct Channel<D> {
     // A complete frame remains in the prepaid input buffer until queue credit
     // is available. Never read over a frame that has not been admitted.
     pending: usize,
+    // Own the last fetched frame while Request borrows its payload. The next
+    // worker call releases it after core has copied into its admitted Transfer.
+    fetched: Option<Buffer>,
     waiting: VecDeque<Queued>,
     slots: [Option<Slot>; SLOTS],
     packets: [knightbus_core::usbip::IsoPacket; MAX_PACKETS],
@@ -108,6 +113,7 @@ impl<D> Channel<D> {
             topology: None,
             input: None,
             pending: 0,
+            fetched: None,
             waiting: VecDeque::with_capacity(MAX_QUEUED),
             slots: std::array::from_fn(|_| None),
             packets: std::array::from_fn(|_| knightbus_core::usbip::IsoPacket {
@@ -129,6 +135,7 @@ impl<D> Drop for Channel<D> {
 }
 impl<D: Driver> Channel<D> {
     fn receive(&mut self) -> Result<()> {
+        self.fetched = None;
         for _ in 0..SLOTS {
             // Leave excess requests in the native driver until replies free space.
             if self.waiting.len() == MAX_QUEUED {
@@ -250,6 +257,25 @@ impl<D: Driver> importer::Driver for Channel<D> {
     // not bounded by KnightBus's userspace admission budget.
     const NATIVE_BYTES: usize = size_of::<Self>() + MAX_QUEUED * size_of::<Queued>();
     const SCRATCH_BYTES: usize = MAX_MESSAGE;
+    const ATTACH_BYTES: usize = MAX_MESSAGE;
+    fn pending(
+        &mut self,
+        mask: u32,
+        _: &knightbus_core::topology::Topology,
+    ) -> Result<Option<importer::PendingRequest>> {
+        self.fetched = None;
+        // snapshot has already admitted native frames to these bounded slots.
+        // The worker alone mutates this queue between pending and fetch.
+        Ok(self.slots.iter().enumerate().find_map(|(index, slot)| {
+            slot.as_ref()
+                .filter(|slot| mask & (1 << index) != 0 && !slot.cancelled && slot.bytes.is_some())
+                .map(|slot| importer::PendingRequest {
+                    token: Some(u64::from(slot.header.sequence)),
+                    bytes: slot.header.length as usize,
+                    packets: slot.header.packets,
+                })
+        }))
+    }
     fn attach(&mut self, descriptors: &DescriptorSet, budget: &Budget) -> Result<()> {
         CAPABILITIES.descriptors(descriptors)?;
         self.input = Some(budget.buffer(MAX_MESSAGE)?);
@@ -261,8 +287,9 @@ impl<D: Driver> importer::Driver for Channel<D> {
         &'a mut self,
         mask: u32,
         _: &knightbus_core::topology::Topology,
-        scratch: &'a mut [u8],
+        _: &'a mut [u8],
     ) -> Result<Option<importer::Request<'a>>> {
+        self.fetched = None;
         let Some(index) = self.slots.iter().enumerate().position(|(i, s)| {
             mask & (1 << i) != 0
                 && s.as_ref()
@@ -272,9 +299,9 @@ impl<D: Driver> importer::Driver for Channel<D> {
         };
         let slot = self.slots[index].as_mut().unwrap();
         let h = slot.header;
-        let bytes = slot.bytes.take().unwrap();
-        scratch[..bytes.as_slice().len()].copy_from_slice(bytes.as_slice());
-        let layout = &scratch[HEADER + h.payload..bytes.as_slice().len()];
+        self.fetched = slot.bytes.take();
+        let bytes = self.fetched.as_ref().unwrap().as_slice();
+        let layout = &bytes[HEADER + h.payload..];
         for (p, bytes) in self
             .packets
             .iter_mut()
@@ -293,13 +320,14 @@ impl<D: Driver> importer::Driver for Channel<D> {
             endpoint: h.endpoint,
             length: h.length,
             setup: h.setup,
-            payload: &scratch[HEADER..HEADER + h.payload],
+            payload: &bytes[HEADER..HEADER + h.payload],
             packets: &self.packets[..h.packets],
             flags: h.flags & !SHORT_NOT_OK,
             start_frame: 0,
         }))
     }
     fn complete(&mut self, token: u64, done: &Completion, scratch: &mut [u8]) -> Result<()> {
+        self.fetched = None;
         let index = self
             .slots
             .iter()
@@ -616,12 +644,32 @@ mod tests {
         channel.driver.incoming.push_back(input);
         let snapshot = channel.snapshot().unwrap();
         assert_eq!(snapshot.tokens[2], 7);
+        assert!(
+            channel
+                .pending(0, descriptors.topology())
+                .unwrap()
+                .is_none()
+        );
+        let pending = channel
+            .pending(u32::MAX, descriptors.topology())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (pending.token, pending.bytes, pending.packets),
+            (Some(7), 8, 0)
+        );
         let mut scratch = vec![0; MAX_MESSAGE];
         let r = channel
             .fetch(u32::MAX, descriptors.topology(), &mut scratch)
             .unwrap()
             .unwrap();
         assert_eq!((r.token, r.flags, r.setup), (7, 0, [0; 8]));
+        assert!(
+            channel
+                .pending(u32::MAX, descriptors.topology())
+                .unwrap()
+                .is_none()
+        );
         let header = channel.slots[2].as_ref().unwrap().header;
         channel
             .complete(7, &completion(&budget, header, &[1, 2, 3]), &mut scratch)
@@ -818,6 +866,91 @@ mod tests {
             }
             assert_eq!(budget.usage().bytes, 0);
         }
+    }
+
+    #[test]
+    fn fetched_payload_borrows_the_charged_frame_without_touching_scratch() {
+        for length in [8, MAX_TRANSFER] {
+            let (mut channel, descriptors, budget) = setup();
+            let baseline = budget.usage().bytes;
+            let mut frame = submit(1, 2, length as u32);
+            frame[HEADER..].fill(0xa5);
+            channel.driver.incoming.push_back(frame);
+            channel.snapshot().unwrap();
+            let queued = channel.slots[1].as_ref().unwrap().bytes.as_ref().unwrap();
+            let payload_pointer = queued.as_slice()[HEADER..].as_ptr();
+            let charged = budget.usage().bytes;
+            let mut scratch = vec![0xcc; MAX_MESSAGE];
+            let request = channel
+                .fetch(u32::MAX, descriptors.topology(), &mut scratch)
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.payload.as_ptr(), payload_pointer);
+            assert_eq!(request.payload, vec![0xa5; length]);
+            assert!(scratch.iter().all(|byte| *byte == 0xcc));
+            assert_eq!(budget.usage().bytes, charged);
+            // Credit survives the borrow, then returns before the next admission.
+            assert!(
+                channel
+                    .pending(u32::MAX, descriptors.topology())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(budget.usage().bytes, baseline);
+            channel.driver.incoming.push_back(unlink(2, 1));
+            assert_eq!(channel.snapshot().unwrap().live, 0);
+            drop(channel);
+            drop(descriptors);
+            assert_eq!(budget.usage().bytes, 0);
+        }
+    }
+
+    #[test]
+    fn native_read_resumes_in_the_callers_buffer_without_consuming_the_next_frame() {
+        use std::io::{self, Read};
+        struct Fragmented {
+            bytes: VecDeque<u8>,
+            blocked: bool,
+        }
+        impl Read for Fragmented {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                self.blocked = !self.blocked;
+                if self.blocked {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if let Some(byte) = self.bytes.pop_front() {
+                    output[0] = byte;
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        let mut first = submit(1, 2, 8);
+        first[HEADER..].copy_from_slice(b"retained");
+        let second = submit(2, 130, 8);
+        let mut reader = Fragmented {
+            bytes: first.iter().chain(&second).copied().collect(),
+            blocked: false,
+        };
+        let mut frame = ReadFrame::default();
+        let mut buffer = vec![0xcc; MAX_MESSAGE];
+        for expected in [&first, &second] {
+            let mut completed = None;
+            // Each byte may be preceded by WouldBlock, including frame boundaries.
+            for _ in 0..=expected.len() {
+                let count = frame.read(&mut reader, &mut buffer).unwrap();
+                if count != 0 {
+                    completed = Some(count);
+                    break;
+                }
+            }
+            assert_eq!(completed, Some(expected.len()));
+            assert_eq!(&buffer[..expected.len()], expected.as_slice());
+        }
+        assert!(reader.bytes.is_empty());
+        assert_eq!(frame.read(&mut reader, &mut buffer), Ok(0));
+        assert_eq!(frame.read(&mut reader, &mut buffer), Err(Error::NotFound));
     }
 
     #[test]

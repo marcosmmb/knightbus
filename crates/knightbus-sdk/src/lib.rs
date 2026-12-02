@@ -1,5 +1,6 @@
 //! Standalone and embedded hosting of the existing KnightBus engine and native
 //! backends. Management clients carry metadata only; USB streams stay in the host.
+#![forbid(unsafe_code)]
 pub mod activity;
 pub mod cli;
 pub mod config;
@@ -77,6 +78,59 @@ impl Client {
             clock,
             next_request: Instant::now() + ipc::local::REQUEST_SPACING,
         })
+    }
+    /// Release activity ownership after an ambiguous exchange. Reconnection,
+    /// negotiation, pacing and release share one absolute budget. Setup and
+    /// attachment mutations are never replayed through this recovery path.
+    pub fn release_activity(&mut self, command: Command, timeout_ms: u64) -> Result<Reply> {
+        if !matches!(
+            command,
+            Command::ReleaseGrant { .. } | Command::Host(host::Request::ReleaseImport { .. })
+        ) {
+            return Err(Error::Invalid);
+        }
+        let end = Instant::now()
+            .checked_add(std::time::Duration::from_millis(timeout_ms))
+            .ok_or(Error::Invalid)?;
+        if self.control.failed() {
+            let mut control = self
+                .control
+                .reconnect(end.saturating_duration_since(Instant::now()))?;
+            let Reply::Info {
+                version: CONTROL_VERSION,
+                now,
+                ..
+            } = control.call_with_timeout(
+                Command::Info,
+                u64::MAX,
+                end.saturating_duration_since(Instant::now()),
+            )?
+            else {
+                return Err(Error::Version);
+            };
+            self.control = control;
+            self.clock = HostClock {
+                now,
+                sampled: Instant::now(),
+            };
+            self.next_request = Instant::now() + ipc::local::REQUEST_SPACING;
+        }
+        let remaining = end.saturating_duration_since(Instant::now()).as_millis() as u64;
+        self.request(command, remaining)
+    }
+    /// Retire an idle selection within one total budget. Only an explicit busy
+    /// response is retried: Clear is idempotent while the native worker retires.
+    /// Other failures, including ambiguous I/O, return without reconnect or replay.
+    pub fn clear_idle(&mut self, timeout_ms: u64) -> Result<()> {
+        let deadline = self.clock.deadline(timeout_ms);
+        loop {
+            match self.paced_call(Command::Host(host::Request::Clear), deadline) {
+                Ok(Reply::Done) => return Ok(()),
+                Ok(_) => return Err(Error::Invalid),
+                Err(Error::Exhausted) => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
     /// Call with a relative timeout in milliseconds; detach cancels an accepted attach.
     pub fn request(&mut self, command: Command, timeout_ms: u64) -> Result<Reply> {

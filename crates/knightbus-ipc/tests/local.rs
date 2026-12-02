@@ -1,7 +1,7 @@
 //! Native local endpoint authentication and protected state tests.
 use knightbus_core::*;
 use knightbus_ipc::{
-    local::{Client, Listener},
+    local::{Cancellation, Client, Listener},
     private::Directory,
 };
 use std::{
@@ -271,6 +271,48 @@ fn shutdown_acknowledges_then_closes_and_encoding_errors_keep_correlation() {
     assert_eq!(client.call(Command::Shutdown, u64::MAX), Ok(Reply::Done));
     assert!(client.call(Command::List, u64::MAX).is_err());
     assert_eq!(client.call(Command::List, u64::MAX), Err(Error::State));
+    drop(client);
+    worker.join().unwrap();
+    drop(state);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn oversized_request_never_reaches_handler_and_connection_remains_usable() {
+    let (directory, state, path, listener) = endpoint("oversize-input");
+    let worker = std::thread::spawn(move || {
+        let stop = Cancellation::default();
+        accept(&listener)
+            .serve(&stop, |_, command, _| match command {
+                Command::Host(host::Request::Pair { .. }) => {
+                    panic!("oversized mutation reached handler")
+                }
+                Command::List => Ok(Reply::Devices(vec![])),
+                Command::Shutdown => {
+                    stop.cancel();
+                    Ok(Reply::Done)
+                }
+                _ => Err(Error::Invalid),
+            })
+            .unwrap();
+    });
+    let mut client = Client::connect(&path).unwrap();
+    assert_eq!(
+        client.call(
+            Command::Host(host::Request::Pair {
+                certificate: "a".repeat(knightbus_ipc::MAX_FRAME),
+                fingerprint: "b".repeat(PEER_ID_BYTES * 2)
+            }),
+            u64::MAX
+        ),
+        Err(Error::Exhausted)
+    );
+    assert!(!client.failed());
+    assert_eq!(
+        client.call(Command::List, u64::MAX),
+        Ok(Reply::Devices(vec![]))
+    );
+    assert_eq!(client.call(Command::Shutdown, u64::MAX), Ok(Reply::Done));
     drop(client);
     worker.join().unwrap();
     drop(state);

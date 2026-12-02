@@ -36,6 +36,20 @@ jobs:
         run: cargo +${{ matrix.rust }} clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
       - name: Tests
         run: cargo +${{ matrix.rust }} test --workspace --all-targets --all-features --locked --offline
+      - name: Build native SDK clients' dependencies
+        run: |
+          cargo +${{ matrix.rust }} build -p knightbus -p knightbusd --locked --offline
+          cargo +${{ matrix.rust }} build -p knightbus-ffi --locked --offline
+      - name: C and C++ SDK integration (Unix)
+        if: runner.os != 'Windows'
+        run: python3 tests/sdk-client/run.py
+      - name: C and C++ SDK integration (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/sdk-client/windows.ps1
       - name: Release tests and doctests
         run: cargo +${{ matrix.rust }} test --workspace --all-features --release --locked --offline
       - name: Documentation
@@ -86,10 +100,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Select Python with private Windows staging ACL support
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
       - run: cargo +1.88.0 fmt --manifest-path applications/knightbus-desktop/Cargo.toml --check
       - run: cargo +1.88.0 clippy --manifest-path applications/knightbus-desktop/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo +1.88.0 test --manifest-path applications/knightbus-desktop/Cargo.toml --locked
+      - name: Native packaging and launcher regressions
+        run: python -m unittest discover -s applications/knightbus-desktop/tests -p "test_*.py"
       - name: Windows installation recovery checks
         if: runner.os == 'Windows'
         shell: powershell

@@ -1,10 +1,9 @@
 //! Explicit macOS administrator installation. Only the daemon is privileged.
 use knightbus_sdk::{
-    SYSTEM_ENDPOINT,
     core::{Error, Result},
     ipc::private::Directory,
     macos::{
-        DAEMON_FILE, ENDPOINT_DIR, IDENTITY_DIR, LAUNCHER_FILE, LEGACY_LAUNCHD_LABEL,
+        DAEMON_FILE, ENDPOINT_DIR, Helper, IDENTITY_DIR, LAUNCHER_FILE, LEGACY_LAUNCHD_LABEL,
         LEGACY_LAUNCHD_PLIST, OWNER_FILE, PROGRAM_DIR, STATE_DIR,
     },
 };
@@ -46,35 +45,28 @@ fn snapshot(source: &Path, uid: u32, target: &Path, expected: &str) -> Result<()
     // Desktop resolves protected credentials under the installing account and
     // passes IdentityTransfer's private snapshot. Never copy a user-Keychain
     // reference into root state: the helper cannot open that account's key.
-    let handle = File::from(
-        rustix::fs::open(
-            source,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| Error::Denied)?,
-    );
-    let metadata = handle.metadata().map_err(|_| Error::Denied)?;
-    if metadata.uid() != uid || metadata.mode() & NON_OWNER_ACCESS != 0 {
-        return Err(Error::Denied);
-    }
+    let source = knightbus_sdk::macos::TransferSource::open(source, uid)?;
+    let handle = source.directory();
     let directory = Directory::open(target)?;
-    for (index, entry) in fs::read_dir(source).map_err(|_| Error::Denied)?.enumerate() {
+    let mut count = 0;
+    for entry in rustix::fs::Dir::read_from(handle).map_err(|_| Error::Denied)? {
+        let entry = entry.map_err(|_| Error::Denied)?;
+        let name = entry.file_name().to_str().map_err(|_| Error::Invalid)?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let index = count;
+        count += 1;
         if index >= security::MAX_PEERS + IDENTITY_RECORDS {
             return Err(Error::Exhausted);
         }
-        let name = entry
-            .map_err(|_| Error::Denied)?
-            .file_name()
-            .into_string()
-            .map_err(|_| Error::Invalid)?;
         if name != "identity.bin" && name != "certificate.der" {
             security::parse_fingerprint(name.strip_prefix("peer-").ok_or(Error::Invalid)?)?;
         }
         let file = File::from(
             rustix::fs::openat(
-                &handle,
-                name.as_str(),
+                handle,
+                name,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             )
@@ -95,13 +87,14 @@ fn snapshot(source: &Path, uid: u32, target: &Path, expected: &str) -> Result<()
         if bytes.len() > MAX_STATE_FILE {
             return Err(Error::Exhausted);
         }
-        directory.create(&name, &bytes)?;
+        directory.create(name, &bytes)?;
     }
     let store = Store::open(target)?;
     if security::display_fingerprint(store.identity()?.peer()) != expected {
         return Err(Error::Denied);
     }
     store.peers()?;
+    source.remove_records()?;
     Ok(())
 }
 fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -121,18 +114,20 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
     }
     security::parse_fingerprint(expected)?;
     let source_program = std::env::current_exe().map_err(|_| Error::Unavailable)?;
-    knightbus_sdk::macos::verify_helper(&source_program)?;
-    knightbus_sdk::macos::verify_helper(&source_program.with_file_name("knightbus-launcher"))?;
-    // An existing listener must be stopped through authenticated IPC first.
-    if Path::new(SYSTEM_ENDPOINT).symlink_metadata().is_ok() {
-        return Err(Error::State);
-    }
+    knightbus_sdk::macos::verify_helper(&source_program, Helper::Daemon)?;
+    knightbus_sdk::macos::verify_helper(
+        &source_program.with_file_name("knightbus-launcher"),
+        Helper::Launcher,
+    )?;
     protected_directory(Path::new(PROGRAM_DIR), PROGRAM_MODE)?;
     protected_directory(Path::new(STATE_DIR), PRIVATE_MODE)?;
-    protected_directory(Path::new(ENDPOINT_DIR), PROGRAM_MODE)?;
+    let _guard = super::supervisor::installation_guard(uid)?;
+    if !Path::new(ENDPOINT_DIR).exists() {
+        protected_directory(Path::new(ENDPOINT_DIR), PROGRAM_MODE)?;
+    }
     let identity = Path::new(IDENTITY_DIR);
     if identity.exists() {
-        if security::display_fingerprint(Store::open(identity)?.identity()?.peer()) != expected {
+        if installed_fingerprint(identity, uid)? != expected {
             return Err(Error::Denied);
         }
     } else {
@@ -144,11 +139,17 @@ pub(super) fn install(uid: u32, source: &Path, expected: &str) -> Result<()> {
         }
         result?;
     }
-    install_program(&source_program, Path::new(DAEMON_FILE), PROGRAM_MODE)?;
+    install_program(
+        &source_program,
+        Path::new(DAEMON_FILE),
+        PROGRAM_MODE,
+        Helper::Daemon,
+    )?;
     install_program(
         &source_program.with_file_name("knightbus-launcher"),
         Path::new(LAUNCHER_FILE),
         LAUNCHER_MODE,
+        Helper::Launcher,
     )?;
     if Command::new("/bin/launchctl")
         .args(["print", LEGACY_LAUNCHD_LABEL])
@@ -215,11 +216,11 @@ pub(super) fn restart(uid: u32) -> Result<()> {
         return Err(Error::Denied);
     }
     let state = Path::new(IDENTITY_DIR);
-    let fingerprint = security::display_fingerprint(Store::open(state)?.identity()?.peer());
+    let fingerprint = installed_fingerprint(state, uid)?;
     install(uid, state, &fingerprint)
 }
 
-fn install_program(source: &Path, target: &Path, mode: u32) -> Result<()> {
+fn install_program(source: &Path, target: &Path, mode: u32, helper: Helper) -> Result<()> {
     let name = target.file_name().ok_or(Error::Invalid)?.to_string_lossy();
     let staged = Path::new(PROGRAM_DIR).join(format!("{name}-install-{}", std::process::id()));
     // Clean up every unsuccessful staging path, including copy, sync and rename.
@@ -234,7 +235,7 @@ fn install_program(source: &Path, target: &Path, mode: u32) -> Result<()> {
         std::io::copy(&mut input, &mut output).map_err(|_| Error::Unavailable)?;
         output.sync_all().map_err(|_| Error::Unavailable)?;
         drop(output);
-        knightbus_sdk::macos::verify_helper(&staged)?;
+        knightbus_sdk::macos::verify_helper(&staged, helper)?;
         fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
             .map_err(|_| Error::Denied)?;
         fs::rename(&staged, target).map_err(|_| Error::Unavailable)
@@ -245,12 +246,49 @@ fn install_program(source: &Path, target: &Path, mode: u32) -> Result<()> {
     result
 }
 
-/// Recreate the volatile root-owned endpoint directory after a reboot.
-pub(super) fn prepare_endpoint() -> Result<()> {
-    if !rustix::process::geteuid().is_root() {
+// The installed identity belongs to the worker account after migration. Root
+// needs only the bounded public certificate to compare upgrade identity; it
+// must never open the user's key store or interpret its private-key reference.
+fn installed_fingerprint(state: &Path, uid: u32) -> Result<String> {
+    let directory = File::from(
+        rustix::fs::open(
+            state,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::Denied)?,
+    );
+    let metadata = directory.metadata().map_err(|_| Error::Denied)?;
+    if ![ROOT_UID, uid].contains(&metadata.uid()) || metadata.mode() & NON_OWNER_ACCESS != 0 {
         return Err(Error::Denied);
     }
-    protected_directory(Path::new(ENDPOINT_DIR), PROGRAM_MODE)
+    let certificate = File::from(
+        rustix::fs::openat(
+            &directory,
+            "certificate.der",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::Denied)?,
+    );
+    let file = certificate.metadata().map_err(|_| Error::Denied)?;
+    if !file.is_file()
+        || file.uid() != metadata.uid()
+        || file.nlink() != 1
+        || file.mode() & NON_OWNER_ACCESS != 0
+        || file.len() > security::MAX_CREDENTIAL_BYTES as u64
+    {
+        return Err(Error::Denied);
+    }
+    let mut bytes = Vec::new();
+    certificate
+        .take(security::MAX_CREDENTIAL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Denied)?;
+    if bytes.is_empty() || bytes.len() > security::MAX_CREDENTIAL_BYTES {
+        return Err(Error::Denied);
+    }
+    Ok(security::display_fingerprint(security::fingerprint(&bytes)))
 }
 
 #[cfg(test)]
@@ -282,7 +320,19 @@ mod tests {
         let transfer =
             knightbus_sdk::macos::IdentityTransfer::prepare(&source, &fingerprint).unwrap();
         let transfer_path = transfer.path().to_owned();
+        let wrong = parent.join("wrong-identity");
+        assert_eq!(
+            snapshot(
+                transfer.path(),
+                uid,
+                &wrong,
+                &security::display_fingerprint(peer.peer())
+            ),
+            Err(Error::Denied)
+        );
+        assert!(transfer.path().join("identity.bin").exists());
         snapshot(transfer.path(), uid, &target, &fingerprint).unwrap();
+        assert!(!transfer.path().join("identity.bin").exists());
         drop(transfer);
         assert!(!transfer_path.exists());
         let copied = Store::open(&target).unwrap();
@@ -295,6 +345,17 @@ mod tests {
             fs::read(source.join("identity.bin")).unwrap(),
             fs::read(target.join("identity.bin")).unwrap()
         );
+        assert_eq!(installed_fingerprint(&source, uid).unwrap(), fingerprint);
+        fs::remove_file(source.join("certificate.der")).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(source.join("certificate.der"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(installed_fingerprint(&source, uid), Err(Error::Denied));
         fs::remove_file(source.join("certificate.der")).unwrap();
         symlink(
             peer_dir.join("certificate.der"),

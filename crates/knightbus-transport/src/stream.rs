@@ -1,6 +1,10 @@
+#![forbid(unsafe_code)]
 use crate::operation::Operation;
 use crate::security::{Channel, Identity, Peers};
-use knightbus_core::{Caller, Error, PeerId, Result};
+use knightbus_core::{
+    Caller, Error, PeerId, Result,
+    diagnostics::{self, FailurePhase},
+};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpStream},
@@ -34,20 +38,24 @@ impl Stream {
     pub fn insecure_loopback(stream: TcpStream) -> Result<Self> {
         if !stream
             .peer_addr()
-            .map_err(|_| Error::Unavailable)?
+            .map_err(|error| {
+                diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+            })?
             .ip()
             .is_loopback()
             || !stream
                 .local_addr()
-                .map_err(|_| Error::Unavailable)?
+                .map_err(|error| {
+                    diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+                })?
                 .ip()
                 .is_loopback()
         {
             return Err(Error::Denied);
         }
-        stream
-            .set_nonblocking(true)
-            .map_err(|_| Error::Unavailable)?;
+        stream.set_nonblocking(true).map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+        })?;
         Ok(Self {
             socket: mio::net::TcpStream::from_std(stream),
             tls: None,
@@ -115,10 +123,12 @@ impl Stream {
         stream: TcpStream,
         config: std::sync::Arc<rustls::ServerConfig>,
     ) -> Result<Self> {
-        stream
-            .set_nonblocking(true)
-            .map_err(|_| Error::Unavailable)?;
-        stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
+        stream.set_nonblocking(true).map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+        })?;
+        stream.set_nodelay(true).map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+        })?;
         let mut tls = rustls::ServerConnection::new(config).map_err(|_| Error::Invalid)?;
         tls.set_buffer_limit(Some(TLS_BUFFER_BYTES));
         Ok(Self {
@@ -127,14 +137,18 @@ impl Stream {
             caller: None,
         })
     }
-    pub(crate) fn authenticate(&mut self, peers: &Peers, channel: Channel) -> Result<bool> {
-        self.pump().map_err(handshake_error)?;
+    pub(crate) fn authenticate(&mut self, peers: &Peers, channel: Channel) -> Result<(bool, bool)> {
+        let progress = self.pump().map_err(handshake_error)?;
         let tls = self.tls.as_ref().ok_or(Error::Internal)?;
         if tls.is_handshaking() || self.pending_write() {
-            return Ok(false);
+            return Ok((false, progress));
         }
-        self.caller = Some(peers.verify(tls, channel)?);
-        Ok(true)
+        self.caller = Some(
+            peers
+                .verify(tls, channel)
+                .map_err(|error| diagnostics::failure(FailurePhase::TlsIdentity, error))?,
+        );
+        Ok((true, progress))
     }
     fn handshake(
         stream: TcpStream,
@@ -144,17 +158,21 @@ impl Stream {
         operation: &Operation<'_>,
     ) -> Result<Self> {
         operation.check()?;
-        stream
-            .set_nonblocking(true)
-            .map_err(|_| Error::Unavailable)?;
-        stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
+        stream.set_nonblocking(true).map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+        })?;
+        stream.set_nodelay(true).map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+        })?;
         tls.set_buffer_limit(Some(TLS_BUFFER_BYTES));
         let mut stream = Self {
             socket: mio::net::TcpStream::from_std(stream),
             tls: Some(Box::new(tls)),
             caller: None,
         };
-        let mut poll = mio::Poll::new().map_err(|_| Error::Unavailable)?;
+        let mut poll = mio::Poll::new().map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+        })?;
         let mut events = mio::Events::with_capacity(POLL_CAPACITY);
         poll.registry()
             .register(
@@ -162,7 +180,9 @@ impl Stream {
                 SOCKET,
                 mio::Interest::READABLE | mio::Interest::WRITABLE,
             )
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|error| {
+                diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+            })?;
         loop {
             operation.check()?;
             stream.pump().map_err(handshake_error)?;
@@ -176,15 +196,22 @@ impl Stream {
             };
             poll.registry()
                 .reregister(&mut stream.socket, SOCKET, interests)
-                .map_err(|_| Error::Unavailable)?;
-            poll.poll(&mut events, Some(operation.wait()?))
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| {
+                    diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+                })?;
+            operation.poll(&mut poll, &mut events)?;
         }
         operation.check()?;
-        stream.caller = Some(peers.verify(stream.tls.as_ref().unwrap(), channel)?);
+        stream.caller = Some(
+            peers
+                .verify(stream.tls.as_ref().unwrap(), channel)
+                .map_err(|error| diagnostics::failure(FailurePhase::TlsIdentity, error))?,
+        );
         poll.registry()
             .deregister(&mut stream.socket)
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|error| {
+                diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+            })?;
         Ok(stream)
     }
     /// Authentication result, absent for explicitly raw compatibility streams.
@@ -294,9 +321,9 @@ impl Drop for Stream {
 fn handshake_error(error: io::Error) -> Error {
     // Anonymous failures are counted by the host; debug logging avoids flooding
     // the security audit or normal logs during an unauthenticated scan.
-    knightbus_core::diagnostics::debug!("operation=tls_handshake kind={:?}", error.kind());
-    match error.kind() {
+    let public = match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => Error::Denied,
         _ => Error::Unavailable,
-    }
+    };
+    diagnostics::io_failure(FailurePhase::TlsHandshake, &error, public)
 }

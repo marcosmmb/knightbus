@@ -1,6 +1,7 @@
 //! Standard USB/IP stream, bounded framing and request correlation. The caller
 //! supplies a stream authenticated by the shared host, or an explicitly authorized
 //! raw compatibility connection.
+#![forbid(unsafe_code)]
 use crate::operation::Operation;
 use knightbus_core::{
     DescriptorSet as Descriptors,
@@ -8,6 +9,10 @@ use knightbus_core::{
 };
 const MAX_TRANSFER: usize = 1024 * 1024;
 const SLOTS: usize = 31;
+// Standalone hosts may expose cancellation only as a predicate checked between ticks.
+const HOST_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+// Native callbacks normally wake sooner; retain a retry for incomplete OS notifications.
+const RETIREMENT_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum devices accepted in an authenticated discovery reply.
 pub const MAX_DISCOVERY_DEVICES: usize = 128;
 // Include every interface record permitted by the protocol's count field.
@@ -29,7 +34,6 @@ const USBIP_TRANSFER_HEADER_BYTES: usize = usbip::TRANSFER_HEADER_LEN;
 const USBIP_BUS_ID_BYTES: usize = usbip::BUS_ID_BYTES;
 const USBIP_RET_SUBMIT: u32 = 3;
 const USBIP_RET_UNLINK: u32 = 4;
-const EXCHANGE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 // Bootstrap request sequences; the forwarder starts after the last one.
 const SEQ_DEVICE_DESCRIPTOR: u32 = 1;
 const SEQ_CONFIG_HEADER: u32 = 2;
@@ -93,6 +97,29 @@ pub fn connect_until<
         descriptors,
         budget,
     )?;
+    operation.check()?;
+    Forwarder::new(backend, wire, device, session)
+}
+
+/// Imported inventory and the budget credits for its heap-backed topology.
+/// Import with a backend factory after descriptor validation, supporting native
+/// workers hosted behind a process boundary without changing forwarding policy.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_backend_until<B: ImporterBackend>(
+    stream: crate::Stream,
+    bus_id: usbip::WireString<USBIP_BUS_ID_BYTES>,
+    session: SessionId,
+    budget: Budget,
+    timeout: Duration,
+    operation: &Operation<'_>,
+    capabilities: knightbus_core::Capabilities,
+    factory: impl FnOnce(&Device, Descriptors, Budget) -> Result<B>,
+) -> Result<Forwarder<B>> {
+    operation.check()?;
+    let mut wire = Wire::new(stream, budget.clone(), timeout, capabilities)?;
+    let (device, descriptors) = wire.import_until(bus_id, operation)?;
+    operation.check()?;
+    let backend = factory(device.device(), descriptors, budget)?;
     operation.check()?;
     Forwarder::new(backend, wire, device, session)
 }
@@ -184,8 +211,7 @@ impl Wire {
             if self.connection.take_progress() {
                 std::thread::yield_now();
             } else {
-                self.connection
-                    .wait(EXCHANGE_POLL_INTERVAL.min(operation.wait()?))?;
+                self.connection.wait(operation.wait()?)?;
             }
         }
     }
@@ -234,11 +260,7 @@ impl Wire {
             } if d.bus_id == bus_id => (**d).clone(),
             _ => return Err(Error::Denied),
         };
-        if metadata.bus_number > u32::from(u16::MAX) || metadata.device_number > u32::from(u16::MAX)
-        {
-            return Err(Error::Invalid);
-        }
-        let id = (metadata.bus_number << u16::BITS) | metadata.device_number;
+        let id = metadata.wire_id().map_err(|_| Error::Invalid)?;
         let speed = Speed::try_from(metadata.speed).map_err(|_| Error::Unsupported)?;
         let (descriptors, config) = self.read_descriptors(id, speed, operation)?;
         self.capabilities.descriptors(&descriptors)?;
@@ -512,7 +534,7 @@ impl<B: ImporterBackend> Forwarder<B> {
             budget.clone(),
         )?;
         backend.set_waker(Some(wire.connection.waker()));
-        let device_id = (device.device.wire.bus_number << 16) | device.device.wire.device_number;
+        let device_id = device.device.wire.wire_id().map_err(|_| Error::Invalid)?;
         backend.attach(session, device.device, timeout.as_millis() as u64)?;
         Ok(Self {
             backend,
@@ -549,8 +571,16 @@ impl<B: ImporterBackend> Forwarder<B> {
             self.backend.state(),
             knightbus_core::ImporterState::Draining | knightbus_core::ImporterState::Quarantined
         ) {
-            std::thread::sleep(Duration::from_millis(1));
-        } else if let Err(error) = self.wire.connection.wait(Duration::from_millis(10)) {
+            self.wire.connection.close();
+            let wait = self
+                .backend
+                .next_wakeup()
+                .unwrap_or(RETIREMENT_RECHECK_INTERVAL)
+                .min(RETIREMENT_RECHECK_INTERVAL);
+            if let Err(error) = self.wire.connection.wait_backend(wait) {
+                self.error = Some(error);
+            }
+        } else if let Err(error) = self.wire.connection.wait(HOST_CHECK_INTERVAL) {
             self.error = Some(error);
             self.disconnect();
         }

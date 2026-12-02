@@ -299,6 +299,44 @@ fn transfer_frame_len(b: &[u8], context: Context, limits: Limits) -> Result<usiz
     Ok(n)
 }
 
+/// Validate a complete SUBMIT header without allocating its payload or ISO array.
+/// Returns the bounded total wire-frame size, including the header.
+pub fn submit_header(b: &[u8], limits: Limits) -> Result<(SubmitHeader, usize), Error> {
+    need(b, TRANSFER_HEADER_LEN, limits)?;
+    if u32_at(b, 0) != USBIP_CMD_SUBMIT {
+        return Err(Error::Invalid("submit command"));
+    }
+    let total = match transfer_frame_len(b, Context::Requests, limits) {
+        Ok(total) | Err(Error::Incomplete(total)) => total,
+        Err(error) => return Err(error),
+    };
+    Ok((
+        SubmitHeader {
+            seqnum: u32_at(b, transfer_field::SEQUENCE),
+            device_id: u32_at(b, transfer_field::DEVICE),
+            direction: Direction::parse(u32_at(b, transfer_field::DIRECTION))?,
+            endpoint: u32_at(b, transfer_field::ENDPOINT),
+            transfer_flags: u32_at(b, transfer_field::ARGUMENT),
+            transfer_buffer_length: u32_at(b, transfer_field::LENGTH),
+            start_frame: i32_at(b, transfer_field::START_FRAME),
+            number_of_packets: i32_at(b, transfer_field::PACKETS),
+            interval: i32_at(b, transfer_field::INTERVAL),
+            setup: b[transfer_field::SETUP..TRANSFER_HEADER_LEN]
+                .try_into()
+                .unwrap(),
+        },
+        total,
+    ))
+}
+/// Validate request ISO metadata independently of its discarded OUT payload.
+pub fn submit_iso(
+    bytes: &[u8],
+    capacity: u32,
+    admit: &mut dyn FnMut(usize) -> Result<(), Error>,
+) -> Result<Vec<IsoPacket>, Error> {
+    iso(bytes, capacity, None, admit)
+}
+
 fn device(b: &[u8]) -> Result<Device, Error> {
     Ok(Device {
         path: WireString::parse(&b[..DEVICE_PATH_BYTES])?,
@@ -466,22 +504,8 @@ fn transfer(
                 0
             };
             let packets = iso(&body[payload_len..], length, None, admit)?;
-            let mut setup = [0; SETUP_BYTES];
-            setup.copy_from_slice(&b[transfer_field::SETUP..TRANSFER_HEADER_LEN]);
-            Message::Submit(Submit {
-                seqnum,
-                device_id,
-                direction,
-                endpoint: u32_at(b, transfer_field::ENDPOINT),
-                transfer_flags: u32_at(b, transfer_field::ARGUMENT),
-                transfer_buffer_length: length,
-                start_frame: i32_at(b, transfer_field::START_FRAME),
-                number_of_packets: i32_at(b, transfer_field::PACKETS),
-                interval: i32_at(b, transfer_field::INTERVAL),
-                setup,
-                data: payload(&body[..payload_len], admit)?,
-                iso_packets: packets,
-            })
+            let (header, _) = submit_header(b, limits)?;
+            Message::Submit(header.with_payload(payload(&body[..payload_len], admit)?, packets))
         }
         USBIP_RET_SUBMIT => {
             let request = context_for(context, seqnum, limits)?;
@@ -532,7 +556,7 @@ fn set_payload(message: &mut Message, data: Vec<u8>) {
 // so its allocation can become the payload. Both paths share transfer().
 pub(crate) fn decode_owned_transfer(
     header: &[u8; TRANSFER_HEADER_LEN],
-    mut body: Vec<u8>,
+    body: &mut Vec<u8>,
     context: Context,
     limits: Limits,
     admit: &mut dyn FnMut(usize) -> Result<(), Error>,
@@ -550,7 +574,7 @@ pub(crate) fn decode_owned_transfer(
     let mut payload_len = 0;
     let mut message = transfer(
         header,
-        &body,
+        body,
         context,
         limits,
         |data, _| {
@@ -566,7 +590,7 @@ pub(crate) fn decode_owned_transfer(
             copy(&body[..payload_len], admit)?
         } else {
             body.truncate(payload_len);
-            body
+            std::mem::take(body)
         };
         set_payload(&mut message, data);
     }
@@ -640,6 +664,7 @@ impl Writer {
         capacity: u32,
         actual: Option<u32>,
         limits: Limits,
+        failure: Option<i32>,
     ) -> Result<(), Error> {
         if packet_count(count, limits)? != packets.len() {
             return Err(Error::Invalid("ISO count"));
@@ -659,7 +684,7 @@ impl Writer {
             self.u32(p.offset)?;
             self.u32(p.length)?;
             self.u32(p.actual_length)?;
-            self.i32(p.status)?;
+            self.i32(failure.unwrap_or(p.status))?;
         }
         if !packets.is_empty() && actual.is_some_and(|a| a != sum) {
             return Err(Error::Invalid("ISO actual sum"));
@@ -702,6 +727,7 @@ impl Writer {
             s.transfer_buffer_length,
             None,
             limits,
+            None,
         )?;
         Ok(())
     }
@@ -712,6 +738,7 @@ impl Writer {
         packets: &[IsoPacket],
         limits: Limits,
         scatter: bool,
+        failure: Option<i32>,
     ) -> Result<(), Error> {
         transfer_length(s.request.transfer_buffer_length, limits)?;
         transfer_length(s.actual_length, limits)?;
@@ -764,6 +791,7 @@ impl Writer {
             s.request.transfer_buffer_length,
             Some(s.actual_length),
             limits,
+            failure,
         )?;
         Ok(())
     }
@@ -806,7 +834,7 @@ impl Writer {
             }
             Message::Submit(s) => self.submit(&s.into(), &s.data, &s.iso_packets, limits)?,
             Message::ReturnSubmit(s) => {
-                self.return_submit(&s.into(), &s.data, &s.iso_packets, limits, false)?
+                self.return_submit(&s.into(), &s.data, &s.iso_packets, limits, false, None)?
             }
             Message::Unlink {
                 seqnum,
@@ -841,12 +869,36 @@ pub fn encode<'a>(
             header,
             data,
             packets,
-        } => writer.return_submit(&header, data, packets, limits, false),
+        } => writer.return_submit(&header, data, packets, limits, false, None),
+        Frame::ReturnError {
+            header,
+            packets,
+            status,
+        } => {
+            if status >= 0 {
+                return Err(Error::Invalid("resource failure status"));
+            }
+            writer.return_submit(
+                &ReturnHeader {
+                    request: header.into(),
+                    status,
+                    actual_length: 0,
+                    start_frame: header.start_frame,
+                    number_of_packets: header.number_of_packets,
+                    error_count: packets.len() as u32,
+                },
+                &[],
+                packets,
+                limits,
+                false,
+                Some(status),
+            )
+        }
         Frame::ReturnIso {
             header,
             data,
             packets,
-        } => writer.return_submit(&header, data, packets, limits, true),
+        } => writer.return_submit(&header, data, packets, limits, true, None),
         Frame::Submit {
             header,
             data,

@@ -927,16 +927,25 @@ fn deterministic_mutation_corpus_never_panics_and_success_reencodes() {
 #[path = "../../../tests/fuzz/support.rs"]
 mod fuzz_support;
 
-fn fuzz_seeds() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
-    cases().into_iter().map(|(name, context)| {
+fn fuzz_seeds() -> impl Iterator<Item = (String, Vec<u8>)> {
+    use fuzz_support::ContextTag;
+    cases().into_iter().flat_map(|(name, context)| {
         let (selector, r) = match context {
-            Context::Management | Context::ManagementRequests | Context::ManagementReplies => {
-                (0, request(Direction::Out, 64, -1))
-            }
-            Context::Requests => (1, request(Direction::Out, 64, -1)),
+            Context::Management | Context::ManagementRequests | Context::ManagementReplies => (
+                ContextTag::Management as u8,
+                request(Direction::Out, 64, -1),
+            ),
+            Context::Requests => (ContextTag::Requests as u8, request(Direction::Out, 64, -1)),
             Context::Replies(r) => {
                 let r = r.unwrap_or(request(Direction::Out, 64, -1));
-                (if r.direction == Direction::In { 2 } else { 3 }, r)
+                (
+                    if r.direction == Direction::In {
+                        ContextTag::RepliesIn as u8
+                    } else {
+                        ContextTag::RepliesOut as u8
+                    },
+                    r,
+                )
             }
         };
         let mut seed = vec![selector];
@@ -944,7 +953,21 @@ fn fuzz_seeds() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
         seed.extend(r.transfer_buffer_length.to_be_bytes());
         seed.extend(r.number_of_packets.to_be_bytes());
         seed.extend(fixture(name));
-        (name, seed)
+        let mut seeds = vec![(name.to_owned(), seed.clone())];
+        if matches!(
+            context,
+            Context::Management | Context::ManagementRequests | Context::ManagementReplies
+        ) {
+            for (label, tag) in [
+                ("requests", ContextTag::ManagementRequests),
+                ("replies", ContextTag::ManagementReplies),
+            ] {
+                let mut directional = seed.clone();
+                directional[0] = tag as u8;
+                seeds.push((format!("{name}-{label}"), directional));
+            }
+        }
+        seeds
     })
 }
 
@@ -1356,4 +1379,34 @@ fn sparse_iso_output_packs_directly_and_validates_before_allocation() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn device_identifier_packing_rejects_truncation_and_field_overlap() {
+    let (
+        Message::ImportReply {
+            device: Some(mut device),
+            ..
+        },
+        _,
+    ) = decode(
+        &fixture("import-success"),
+        Context::Management,
+        Limits::default(),
+        &mut |_| Ok(()),
+    )
+    .unwrap()
+    else {
+        panic!()
+    };
+    for (bus, number, expected) in [(0, 0, 0), (1, 2, 0x0001_0002), (65535, 65535, u32::MAX)] {
+        device.bus_number = bus;
+        device.device_number = number;
+        assert_eq!(device.wire_id(), Ok(expected));
+    }
+    for (bus, number) in [(65536, 1), (1, 65536), (u32::MAX, 1), (1, u32::MAX)] {
+        device.bus_number = bus;
+        device.device_number = number;
+        assert!(device.wire_id().is_err());
+    }
 }

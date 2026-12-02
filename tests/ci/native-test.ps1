@@ -1,4 +1,4 @@
-param([string]$HostUrl, $Configuration)
+param([string]$HostUrl, $Configuration, [hashtable]$Headers = @{})
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $executable = Join-Path $root 'knightbus-windows-importer.exe'
@@ -19,7 +19,7 @@ try {
         fingerprint = $fingerprint
         certificate = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $state 'certificate.der')))
     }
-    $remote = Invoke-RestMethod "$HostUrl/enroll" -Method Post -ContentType 'application/json' -Body ($enrollment | ConvertTo-Json) -TimeoutSec $timeoutSeconds
+    $remote = Invoke-RestMethod "$HostUrl/enroll" -Headers $Headers -Method Post -ContentType 'application/json' -Body ($enrollment | ConvertTo-Json) -TimeoutSec $timeoutSeconds
     $checks.Add('fresh_identities_paired_in_both_real_hosts')
     $arguments = @('--tls', $remote.data, $remote.control, $state, $Configuration.fingerprint, $remote.bus, "until-stop=$stop")
     $importer = Start-Process $executable -ArgumentList $arguments -PassThru -RedirectStandardOutput (Join-Path $root 'importer.stdout.log') -RedirectStandardError (Join-Path $root 'importer.stderr.log')

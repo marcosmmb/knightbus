@@ -1,7 +1,11 @@
 """Fetch and verify the unmodified usbip-win2 UDE package and matching source."""
 import hashlib
+import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -28,6 +32,67 @@ DRIVER_HASHES = {
 }
 DOWNLOAD_TIMEOUT_SECONDS = 60
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+MAX_LICENSE_BYTES = 1024 * 1024
+
+
+def manifest():
+    return (*DRIVER_HASHES, SOURCE_NAME, "COPYING", "NOTICE.txt")
+
+
+def notice():
+    return (
+        f"usbip-win2 {VERSION}, commit {COMMIT}\n"
+        "Copyright the usbip-win2 contributors. BSD-2-Clause; see COPYING and source notices.\n"
+        "The original INF, SYS and CAT are distributed without modification.\n"
+        "Corresponding source and build files are included in usbip-win2-source.tar.gz.\n"
+        f"Upstream: https://github.com/vadimgrn/usbip-win2/tree/{COMMIT}\n"
+        "KnightBus communicates with this separately licensed driver through its device interface and loopback USB/IP.\n"
+    )
+
+
+def license_bytes(source):
+    with tarfile.open(source, "r:gz") as package:
+        member = package.getmember(f"usbip-win2-{COMMIT}/LICENSE.txt")
+        if not member.isfile() or member.size > MAX_LICENSE_BYTES:
+            raise ValueError("Invalid license in pinned source")
+        return package.extractfile(member).read(MAX_LICENSE_BYTES + 1)
+
+
+def regular(path):
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Unsafe driver package entry: {path.name}")
+
+
+def verify_manifest(source):
+    metadata = source.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Driver package must be a regular directory")
+    if {path.name for path in source.iterdir()} != set(manifest()):
+        raise ValueError("Driver package must contain exactly the pinned driver, source and notice manifest")
+    for name in manifest():
+        regular(source / name)
+
+
+def stage(destination, cache, source=None):
+    """Verify and publish a private staged copy, never the caller's mutable tree."""
+    # Python 3.13 applies an owner-only ACL to mkdir(mode=0o700) on Windows.
+    if os.name == "nt" and sys.version_info < (3, 13):
+        raise ValueError("Private Windows packaging staging requires Python 3.13 or newer")
+    with tempfile.TemporaryDirectory(prefix="knightbus-driver-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "driver"
+        if source is None:
+            prepare(staged, cache)
+        else:
+            verify(source)
+            staged.mkdir(mode=0o700)
+            for name in manifest():
+                regular(source / name)
+                shutil.copyfile(source / name, staged / name, follow_symlinks=False)
+        # Revalidate after copying: a changed source or newly introduced link
+        # must never reach the published package even if its initial check passed.
+        verify(staged)
+        staged.rename(destination)
 
 
 def check(path, expected):
@@ -79,30 +144,23 @@ def prepare(destination, cache):
     destination.mkdir(parents=True, exist_ok=True)
     extract_driver(archive, destination, cache)
     (destination / SOURCE_NAME).write_bytes(source.read_bytes())
-    with tarfile.open(source, "r:gz") as package:
-        license_file = package.extractfile(f"usbip-win2-{COMMIT}/LICENSE.txt")
-        (destination / "COPYING").write_bytes(license_file.read())
-    (destination / "NOTICE.txt").write_text(
-        f"usbip-win2 {VERSION}, commit {COMMIT}\n"
-        "Copyright the usbip-win2 contributors. BSD-2-Clause; see COPYING and source notices.\n"
-        "The original INF, SYS and CAT are distributed without modification.\n"
-        "Corresponding source and build files are included in usbip-win2-source.tar.gz.\n"
-        f"Upstream: https://github.com/vadimgrn/usbip-win2/tree/{COMMIT}\n"
-        "KnightBus communicates with this separately licensed driver through its device interface and loopback USB/IP.\n"
-    )
+    (destination / "COPYING").write_bytes(license_bytes(source))
+    (destination / "NOTICE.txt").write_bytes(notice().encode("utf-8"))
     verify(destination)
 
 
 def verify(source, run=subprocess.run):
+    verify_manifest(source)
     for name, expected in DRIVER_HASHES.items():
         path = source / name
         if not path.is_file():
             raise ValueError(f"Driver package is missing {name}")
         check(path, expected)
     check(source / SOURCE_NAME, SOURCE_SHA256)
-    for name in ("COPYING", "NOTICE.txt"):
-        if not (source / name).is_file():
-            raise ValueError(f"Driver package is missing {name}")
+    if (source / "COPYING").read_bytes() != license_bytes(source / SOURCE_NAME):
+        raise ValueError("Driver license does not match the pinned source")
+    if (source / "NOTICE.txt").read_bytes() != notice().encode("utf-8"):
+        raise ValueError("Driver notice does not match the pinned manifest")
     for package in DRIVER_PACKAGES:
         catalog = str(source / f"{package}.cat")
         run(["signtool", "verify", "/kp", catalog], check=True)

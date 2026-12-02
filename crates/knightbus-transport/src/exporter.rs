@@ -1,5 +1,6 @@
 //! Shared USB/IP serving and native cleanup. Secure hosts bind TLS identity and
 //! control liveness before forwarding; raw serving is an explicit compatibility path.
+#![forbid(unsafe_code)]
 use knightbus_core::{
     usbip::{Context, Direction, Frame, Limits, Message, ReturnHeader, TRANSFER_HEADER_LEN},
     *,
@@ -27,14 +28,16 @@ pub use crate::Mono;
 
 struct Wire {
     connection: crate::Connection,
+    pending_completion: Option<(Completion, Instant)>,
 }
 impl Wire {
     fn new(stream: crate::Stream, budget: Budget) -> Result<Self> {
         Ok(Self {
             connection: crate::Connection::new(stream, budget, LIMITS, TIMEOUT)?,
+            pending_completion: None,
         })
     }
-    fn completion(&mut self, done: Completion) -> Result<()> {
+    fn completion(&mut self, done: &Completion) -> Result<()> {
         // Encoding retains the native owner and packs ISO ranges directly into
         // the output frame, without a second temporary payload allocation.
         let header = ReturnHeader {
@@ -85,16 +88,28 @@ impl Wire {
         };
         match message.message() {
             Message::Submit(_) => {
-                let transfer = message.into_transfer()?;
-                // Data endpoints may wait indefinitely; UNLINK and leases still apply.
-                engine.with(|engine| {
-                    let deadline = if transfer.header().endpoint == 0 {
-                        engine.now().saturating_add(TIMEOUT.as_millis() as u64)
-                    } else {
-                        u64::MAX
-                    };
-                    engine.submit(caller, session, transfer, deadline)
-                })?;
+                let mut submit = message.into_submit()?;
+                let result = submit.prepare_transfer().and_then(|transfer| {
+                    engine.with(|engine| {
+                        let deadline = if transfer.header().endpoint == 0 {
+                            engine.now().saturating_add(TIMEOUT.as_millis() as u64)
+                        } else {
+                            u64::MAX
+                        };
+                        engine.submit(caller, session, transfer, deadline)
+                    })
+                });
+                match result {
+                    Ok(()) => {}
+                    Err(Error::Exhausted) => {
+                        engine.with(|engine| {
+                            engine.reject_submit(caller, session, submit.header())
+                        })?;
+                        self.connection
+                            .resource_error(submit.header(), submit.layout())?;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Message::Unlink {
                 seqnum,
@@ -124,18 +139,39 @@ impl Wire {
         if !self.connection.writable() {
             return Ok(false);
         }
-        let Some(event) = engine.with(|e| e.next_transfer_event(caller, session))? else {
-            return Ok(false);
-        };
-        match event {
-            TransferEvent::Complete(done) => self.completion(done)?,
-            TransferEvent::Unlinked { sequence } => {
-                self.connection.send(&Message::ReturnUnlink {
-                    seqnum: sequence,
-                    status: usbip::status::CONNECTION_RESET,
-                })?
+        if self.pending_completion.is_none() {
+            let Some(event) = engine.with(|e| e.next_transfer_event(caller, session))? else {
+                return Ok(false);
+            };
+            match event {
+                TransferEvent::Complete(done) => {
+                    self.pending_completion = Some((done, Instant::now()))
+                }
+                TransferEvent::Unlinked { sequence } => {
+                    self.connection.send(&Message::ReturnUnlink {
+                        seqnum: sequence,
+                        status: usbip::status::CONNECTION_RESET,
+                    })?;
+                    return Ok(true);
+                }
+                TransferEvent::Failed { error, .. } => return Err(error),
             }
-            TransferEvent::Failed { error, .. } => return Err(error),
+        }
+        let (done, started) = self.pending_completion.take().unwrap();
+        if started.elapsed() >= TIMEOUT {
+            return Err(Error::Deadline);
+        }
+        // Register before checking credit so a concurrent release cannot be lost.
+        // Keep receiving bounded requests/cancellations while output admission waits.
+        let wake = self.connection.waker();
+        self.connection.budget.notify_available(wake.clone());
+        match self.completion(&done) {
+            Ok(()) => self.connection.budget.cancel_notification(&wake),
+            Err(Error::Exhausted) => {
+                self.pending_completion = Some((done, started));
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
         Ok(true)
     }
@@ -143,7 +179,7 @@ impl Wire {
 pub(crate) trait Access {
     type Backend: ExporterBackend;
     type Clock: Clock;
-    // Shared hosts drive completion/deadline scans from their listener owner.
+    // Shared hosts drive completion/deadline scans on a dedicated scheduler.
     const SHARED: bool = false;
     fn with<T>(
         &mut self,
@@ -330,7 +366,7 @@ fn run<E: Access>(
         .find(|d| d.device.bus_id == bus)
         .ok_or(Error::Denied)?
         .device;
-    let wire_id = (device.bus_number << 16) | device.device_number;
+    let wire_id = device.wire_id().map_err(|_| Error::Invalid)?;
     wire.connection.send(&Message::ImportReply {
         status: 0,
         device: Some(Box::new(device)),

@@ -1,5 +1,6 @@
 //! Short-lived PIN authentication using SPAKE2 and directional AEAD channels.
 //! Discovery supplies addresses only. Certificates are enrolled after PIN proof.
+#![forbid(unsafe_code)]
 use crate::{
     operation::Operation,
     security::{self, Identity, Peers, Store},
@@ -86,44 +87,90 @@ pub fn validate_contact(contact: &NearbyComputer) -> Result<()> {
     Ok(())
 }
 
-fn read_exact(stream: &mut TcpStream, mut bytes: &mut [u8], op: &Operation<'_>) -> Result<()> {
+// Pairing owns one poll registration through the whole authenticated exchange.
+// Socket readiness and the operation deadline are independent of whether the
+// caller supplied a cancellation predicate.
+struct PairingIo {
+    socket: mio::net::TcpStream,
+    poll: mio::Poll,
+    events: mio::Events,
+    interest: mio::Interest,
+}
+impl PairingIo {
+    const SOCKET: mio::Token = mio::Token(0);
+    const EVENT_CAPACITY: usize = 1;
+    fn new(socket: TcpStream) -> Result<Self> {
+        socket
+            .set_nonblocking(true)
+            .map_err(|_| Error::Unavailable)?;
+        socket.set_nodelay(true).map_err(|_| Error::Unavailable)?;
+        let mut socket = mio::net::TcpStream::from_std(socket);
+        let poll = mio::Poll::new().map_err(|_| Error::Unavailable)?;
+        let interest = mio::Interest::READABLE;
+        poll.registry()
+            .register(&mut socket, Self::SOCKET, interest)
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self {
+            socket,
+            poll,
+            events: mio::Events::with_capacity(Self::EVENT_CAPACITY),
+            interest,
+        })
+    }
+    fn wait(&mut self, interest: mio::Interest, op: &Operation<'_>) -> Result<()> {
+        if self.interest != interest {
+            self.poll
+                .registry()
+                .reregister(&mut self.socket, Self::SOCKET, interest)
+                .map_err(|_| Error::Unavailable)?;
+            self.interest = interest;
+        }
+        op.poll(&mut self.poll, &mut self.events)
+    }
+}
+
+fn read_exact(stream: &mut PairingIo, mut bytes: &mut [u8], op: &Operation<'_>) -> Result<()> {
     while !bytes.is_empty() {
         op.check()?;
-        match stream.read(bytes) {
+        match stream.socket.read(bytes) {
             Ok(0) => return Err(Error::Unavailable),
             Ok(n) => {
                 bytes = &mut bytes[n..];
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(op.wait()?),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                stream.wait(mio::Interest::READABLE, op)?
+            }
             Err(_) => return Err(Error::Unavailable),
         }
     }
     op.check()
 }
-fn write_all(stream: &mut TcpStream, mut bytes: &[u8], op: &Operation<'_>) -> Result<()> {
+fn write_all(stream: &mut PairingIo, mut bytes: &[u8], op: &Operation<'_>) -> Result<()> {
     while !bytes.is_empty() {
         op.check()?;
-        match stream.write(bytes) {
+        match stream.socket.write(bytes) {
             Ok(0) => return Err(Error::Unavailable),
             Ok(n) => {
                 bytes = &bytes[n..];
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(op.wait()?),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                stream.wait(mio::Interest::WRITABLE, op)?
+            }
             Err(_) => return Err(Error::Unavailable),
         }
     }
     op.check()
 }
-fn send(stream: &mut TcpStream, bytes: &[u8], op: &Operation<'_>) -> Result<()> {
+fn send(stream: &mut PairingIo, bytes: &[u8], op: &Operation<'_>) -> Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_RECORD_BYTES {
         return Err(Error::Invalid);
     }
     write_all(stream, &(bytes.len() as u32).to_be_bytes(), op)?;
     write_all(stream, bytes, op)
 }
-fn receive(stream: &mut TcpStream, limit: usize, op: &Operation<'_>) -> Result<Vec<u8>> {
+fn receive(stream: &mut PairingIo, limit: usize, op: &Operation<'_>) -> Result<Vec<u8>> {
     let mut length = [0; LENGTH_BYTES];
     read_exact(stream, &mut length, op)?;
     let length = u32::from_be_bytes(length) as usize;
@@ -187,15 +234,15 @@ impl Channel {
         self.received = self.received.checked_add(1).ok_or(Error::Exhausted)?;
         Ok(plain)
     }
-    fn send(&mut self, stream: &mut TcpStream, bytes: &[u8], op: &Operation<'_>) -> Result<()> {
+    fn send(&mut self, stream: &mut PairingIo, bytes: &[u8], op: &Operation<'_>) -> Result<()> {
         send(stream, &self.seal(bytes)?, op)
     }
-    fn receive(&mut self, stream: &mut TcpStream, op: &Operation<'_>) -> Result<Vec<u8>> {
+    fn receive(&mut self, stream: &mut PairingIo, op: &Operation<'_>) -> Result<Vec<u8>> {
         self.open(&mut receive(stream, MAX_RECORD_BYTES, op)?)
     }
     fn expect(
         &mut self,
-        stream: &mut TcpStream,
+        stream: &mut PairingIo,
         expected: &[u8],
         op: &Operation<'_>,
     ) -> Result<()> {
@@ -279,11 +326,7 @@ pub fn join(
 ) -> Result<NearbyComputer> {
     validate_pin(pin)?;
     let local = encode_identity(&store.identity()?, local)?;
-    let mut stream = op.connect(address)?;
-    stream
-        .set_nonblocking(true)
-        .map_err(|_| Error::Unavailable)?;
-    stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
+    let mut stream = PairingIo::new(op.connect(address)?)?;
     write_all(&mut stream, PROTOCOL, op)?;
     let (pake, message) = Spake2::<Ed25519Group>::start_a(
         &Password::new(pin.as_bytes()),
@@ -300,7 +343,7 @@ pub fn join(
     let remote = decode_identity(&channel.receive(&mut stream, op)?, &mut store.peers()?)?;
     validate_source(
         &remote.contact,
-        stream.peer_addr().map_err(|_| Error::Unavailable)?,
+        stream.socket.peer_addr().map_err(|_| Error::Unavailable)?,
     )?;
     channel.send(&mut stream, READY, op)?;
     channel.expect(&mut stream, STORED, op)?;
@@ -310,7 +353,7 @@ pub fn join(
 }
 /// Accept one bounded attempt. The caller owns PIN expiry and the global attempt limit.
 pub fn accept(
-    mut stream: TcpStream,
+    stream: TcpStream,
     pin: &str,
     store: &Store,
     local: &NearbyComputer,
@@ -319,10 +362,7 @@ pub fn accept(
 ) -> Result<NearbyComputer> {
     validate_pin(pin)?;
     let local = encode_identity(&store.identity()?, local)?;
-    stream
-        .set_nonblocking(true)
-        .map_err(|_| Error::Unavailable)?;
-    stream.set_nodelay(true).map_err(|_| Error::Unavailable)?;
+    let mut stream = PairingIo::new(stream)?;
     let mut protocol = vec![0; PROTOCOL.len()];
     read_exact(&mut stream, &mut protocol, op)?;
     if protocol != PROTOCOL {
@@ -346,7 +386,7 @@ pub fn accept(
     let remote = decode_identity(&proof, &mut store.peers()?)?;
     validate_source(
         &remote.contact,
-        stream.peer_addr().map_err(|_| Error::Unavailable)?,
+        stream.socket.peer_addr().map_err(|_| Error::Unavailable)?,
     )?;
     channel.send(&mut stream, &local, op)?;
     channel.expect(&mut stream, READY, op)?;
@@ -403,6 +443,18 @@ mod tests {
         Fixture,
         Fixture,
     ) {
+        exchange_with_deadline(client_pin, false)
+    }
+    fn exchange_with_deadline(
+        client_pin: &str,
+        deadline_only: bool,
+    ) -> (
+        Result<NearbyComputer>,
+        Result<NearbyComputer>,
+        bool,
+        Fixture,
+        Fixture,
+    ) {
         let host = Fixture::new();
         let client = Fixture::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -411,7 +463,11 @@ mod tests {
         let host_contact = host.contact("Host");
         let worker = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let op = Operation::new(Instant::now() + TEST_TIMEOUT, &|| false);
+            let op = if deadline_only {
+                Operation::until(Instant::now() + TEST_TIMEOUT)
+            } else {
+                Operation::new(Instant::now() + TEST_TIMEOUT, &|| false)
+            };
             let mut authenticated = false;
             let result = accept(
                 stream,
@@ -423,7 +479,11 @@ mod tests {
             );
             (result, authenticated)
         });
-        let op = Operation::new(Instant::now() + TEST_TIMEOUT, &|| false);
+        let op = if deadline_only {
+            Operation::until(Instant::now() + TEST_TIMEOUT)
+        } else {
+            Operation::new(Instant::now() + TEST_TIMEOUT, &|| false)
+        };
         let joined = join(
             address,
             client_pin,
@@ -434,6 +494,16 @@ mod tests {
         let (accepted, authenticated) = worker.join().unwrap();
         (joined, accepted, authenticated, host, client)
     }
+    #[test]
+    fn deadline_only_pairing_progresses_on_socket_readiness() {
+        let (client, server, authenticated, host, joining) = exchange_with_deadline("123456", true);
+        assert!(client.is_ok(), "{client:?}");
+        assert!(server.is_ok(), "{server:?}");
+        assert!(authenticated);
+        assert_eq!(host.store().peers().unwrap().identities().count(), 1);
+        assert_eq!(joining.store().peers().unwrap().identities().count(), 1);
+    }
+
     #[test]
     fn pake_messages_and_secret_match_the_previous_pairing_protocol() {
         // Fixed entropy is test-only. These vectors were produced by spake2 0.4.0
@@ -551,7 +621,7 @@ mod tests {
             (result, authenticated)
         });
         let op = Operation::new(Instant::now() + TEST_TIMEOUT, &|| false);
-        let mut stream = op.connect(address).unwrap();
+        let mut stream = PairingIo::new(op.connect(address).unwrap()).unwrap();
         write_all(&mut stream, PROTOCOL, &op).unwrap();
         let (pake, message) = Spake2::<Ed25519Group>::start_a(
             &Password::new(b"123456"),
@@ -594,9 +664,10 @@ mod tests {
     fn malformed_pake_is_not_counted_as_a_pin_guess() {
         let host = Fixture::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let op = Operation::new(Instant::now() + TEST_TIMEOUT, &|| false);
+        let mut client = PairingIo::new(client).unwrap();
         write_all(&mut client, PROTOCOL, &op).unwrap();
         send(&mut client, &[0], &op).unwrap();
         let mut authenticated = false;
@@ -622,8 +693,8 @@ mod tests {
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        server.set_nonblocking(true).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut server = PairingIo::new(server).unwrap();
         client.write_all(&[0]).unwrap();
         let signal = Arc::new(AtomicBool::new(false));
         let cancel = signal.clone();
@@ -634,8 +705,8 @@ mod tests {
         });
         signal.store(true, Ordering::Release);
         assert_eq!(worker.join().unwrap(), Err(Error::Cancelled));
-        let mut server = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        server.set_nonblocking(true).unwrap();
+        let server = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut server = PairingIo::new(server).unwrap();
         let _peer = listener.accept().unwrap();
         let started = Instant::now();
         let op = Operation::new(started + Duration::from_millis(60), &|| false);
@@ -649,8 +720,8 @@ mod tests {
     fn oversized_network_frames_are_rejected_before_allocation() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        server.set_nonblocking(true).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut server = PairingIo::new(server).unwrap();
         client.write_all(&u32::MAX.to_be_bytes()).unwrap();
         let op = Operation::new(Instant::now() + TEST_TIMEOUT, &|| false);
         assert_eq!(

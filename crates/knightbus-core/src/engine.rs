@@ -36,6 +36,10 @@ pub struct Config {
     /// Cleanup deadline in milliseconds, after which resources quarantine.
     pub cleanup_ms: u64,
 }
+impl Config {
+    /// Default inventory capacity shared with native-broker admission.
+    pub const DEFAULT_DEVICE_LIMIT: usize = 256;
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -47,7 +51,7 @@ impl Default for Config {
                 bytes: 8 * 1024 * 1024,
                 requests: 128,
             },
-            devices: 256,
+            devices: Self::DEFAULT_DEVICE_LIMIT,
             sessions: 64,
             grants: 1024,
             batch: 16,
@@ -86,12 +90,17 @@ struct Pending {
 }
 struct Subscription {
     caller: Caller,
+    waker: Option<std::task::Waker>,
     events: VecDeque<Event>,
     overflow: bool,
     sequence: u64,
     reserved: bool,
     _credit: Credit,
 }
+type GrantExpiry = (u64, DeviceId, PeerId);
+// Reserve one expiry entry with each grant so renewal never grows retained metadata.
+const GRANT_STORAGE_BYTES: usize =
+    size_of::<((DeviceId, PeerId), Grant)>() + size_of::<GrantExpiry>();
 struct Grant {
     _credit: Credit,
     lease: Option<(u64, u64)>, // ownership token and host-clock expiry
@@ -106,6 +115,7 @@ pub struct Engine<B, C> {
     serial: u64,
     inventory: BTreeMap<DeviceId, Inventory>,
     grants: BTreeMap<(DeviceId, PeerId), Grant>,
+    grant_expiries: BTreeSet<GrantExpiry>,
     sessions: BTreeMap<SessionId, Lease>,
     pending: BTreeMap<TransferId, Pending>,
     replies: ReplyPool,
@@ -116,6 +126,7 @@ pub struct Engine<B, C> {
     subscription: u64,
     stopped: bool,
     last_now: u64,
+    scheduler: Option<std::task::Waker>,
 }
 /// UNLINK resolution. Pending is not wire success until native retirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +185,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             serial: 0,
             inventory: BTreeMap::new(),
             grants: BTreeMap::new(),
+            grant_expiries: BTreeSet::new(),
             sessions: BTreeMap::new(),
             pending: BTreeMap::new(),
             budget,
@@ -184,6 +196,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             subscription: 0,
             stopped: false,
             last_now: now,
+            scheduler: None,
         })
     }
     /// Shared data admission authority for parsers, native storage and transport.
@@ -192,11 +205,45 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     }
     /// Isolated peer allowance. Reuse this budget across that peer's connections.
     pub fn peer_budget(&self) -> Budget {
-        self.budget.fair_sub_budget(self.config.peer_resources)
+        self.budget
+            .fair_sub_budget_with_headroom(self.config.peer_resources)
     }
     /// Bind a host scheduler to native progress.
     pub fn set_waker(&mut self, waker: Option<std::task::Waker>) {
+        self.scheduler = waker.clone();
         self.backend.set_waker(waker)
+    }
+    fn schedule(&self) {
+        if let Some(waker) = &self.scheduler {
+            waker.wake_by_ref();
+        }
+    }
+    /// Time until the next engine deadline. Native progress wakes the registered
+    /// scheduler independently; None means no deadline is currently armed.
+    pub fn next_wakeup(&self) -> Option<std::time::Duration> {
+        let sessions = self
+            .sessions
+            .values()
+            .filter_map(|lease| match lease.view.state {
+                SessionState::Active | SessionState::Acquiring => Some(lease.expires),
+                SessionState::Draining => Some(lease.cleanup),
+                _ => None,
+            });
+        let requests = self.pending.values().filter_map(|pending| {
+            if pending.cancel.is_none() {
+                Some(pending.deadline)
+            } else {
+                pending
+                    .retirement_deadline
+                    .filter(|end| *end > self.clock.now())
+            }
+        });
+        let grants = self.grant_expiries.first().map(|&(end, _, _)| end);
+        sessions
+            .chain(requests)
+            .chain(grants)
+            .min()
+            .map(|end| std::time::Duration::from_millis(end.saturating_sub(self.clock.now())))
     }
     /// Wake only this session when its completions or lifecycle change.
     pub fn set_session_waker(
@@ -208,6 +255,30 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         self.owner(caller, id)?;
         self.sessions.get_mut(&id).ok_or(Error::NotFound)?.waker = waker;
         Ok(())
+    }
+    /// Wake this subscription when visible events are queued. Registration also
+    /// signals already queued events so a subscribe/register race cannot lose them.
+    pub fn set_subscription_waker(
+        &mut self,
+        caller: Caller,
+        id: u64,
+        waker: Option<std::task::Waker>,
+    ) -> Result<()> {
+        let sub = self
+            .subscribers
+            .get_mut(&id)
+            .filter(|sub| sub.caller == caller)
+            .ok_or(Error::Denied)?;
+        sub.waker = waker;
+        Self::wake_subscription(sub);
+        Ok(())
+    }
+    fn wake_subscription(sub: &Subscription) {
+        if (sub.overflow || !sub.events.is_empty())
+            && let Some(waker) = &sub.waker
+        {
+            waker.wake_by_ref();
+        }
     }
     /// Register trusted backend inventory after descriptor validation. Replug
     /// requires a greater generation and clears grants (explicit reauthorization).
@@ -259,7 +330,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             0,
         )?;
         install(&mut self.backend)?;
-        self.grants.retain(|(id, _), _| *id != device.key.id);
+        self.retain_grants(|id, _| id != device.key.id);
         let device_id = device.key.id;
         self.inventory.insert(
             device.key.id,
@@ -431,6 +502,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             },
         );
         self.emit_session(id);
+        self.schedule();
         Ok(Reply::Session(view))
     }
     fn drain(&mut self, id: SessionId, reason: Error) {
@@ -453,6 +525,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             self.backend.cancel(*token);
         }
         self.emit_session(id);
+        self.schedule();
     }
     /// Connection loss affects this generation only. A reconnect must attach anew.
     pub fn disconnect(&mut self, id: SessionId) -> Result<()> {
@@ -469,6 +542,80 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             || self
                 .replies
                 .contains_sequence(&self.sessions[&id].replies, sequence)
+    }
+    /// Correlate a bounded resource-rejection reply without creating native work.
+    /// The transport must serialize the reply before admitting another frame.
+    pub fn reject_submit(
+        &mut self,
+        caller: Caller,
+        id: SessionId,
+        header: &usbip::SubmitHeader,
+    ) -> Result<()> {
+        self.owner(caller, id)?;
+        let lease = &self.sessions[&id];
+        if self.stopped || lease.view.state != SessionState::Active {
+            return Err(Error::State);
+        }
+        if self.clock.now() >= lease.expires {
+            return Err(Error::Deadline);
+        }
+        if !usbip::sequence_after(header.seqnum, lease.last_sequence)
+            || self.sequence_in_use(id, header.seqnum)
+        {
+            return Err(Error::Invalid);
+        }
+        let device = lease
+            .view
+            .devices
+            .iter()
+            .filter_map(|key| self.inventory.get(&key.id).filter(|d| d.device.key == *key))
+            .find(|d| d.device.wire_id() == header.device_id)
+            .ok_or(Error::Invalid)?;
+        if !device.present
+            || !self.allowed(
+                Caller {
+                    peer: lease.view.peer,
+                    administrator: false,
+                },
+                device.device.key,
+            )
+        {
+            return Err(Error::Denied);
+        }
+        self.sessions.get_mut(&id).unwrap().last_sequence = header.seqnum;
+        Ok(())
+    }
+    fn peer_outstanding(&self, peer: PeerId) -> usize {
+        self.sessions
+            .iter()
+            .filter(|(_, lease)| lease.view.peer == peer)
+            .map(|(id, lease)| {
+                self.pending.range(Self::transfer_range(*id)).count() + lease.replies.len()
+            })
+            .sum()
+    }
+    fn queue_allowance(&self, peer: PeerId) -> usize {
+        // Include retained replies in the same fair-share policy as native
+        // requests, plus one future peer. Traversals are bounded by sessions.
+        let peers = || {
+            self.sessions.iter().filter(|(id, lease)| {
+                lease.view.state != SessionState::Closed
+                    && !self.sessions.range(..**id).any(|(_, earlier)| {
+                        earlier.view.state != SessionState::Closed
+                            && earlier.view.peer == lease.view.peer
+                    })
+            })
+        };
+        let guaranteed = self.config.resources.requests
+            / (peers().count() + 1)
+            / crate::resource::GUARANTEED_SHARE_DIVISOR;
+        let reserved = peers().filter(|(_, lease)| lease.view.peer != peer).fold(
+            guaranteed,
+            |reserved, (_, lease)| {
+                reserved + guaranteed.saturating_sub(self.peer_outstanding(lease.view.peer))
+            },
+        );
+        self.config.resources.requests.saturating_sub(reserved)
     }
     /// Submit concurrently within global credits, preserving backend call order
     /// per endpoint. Sequences advance within the wrapping half-window and cannot
@@ -517,7 +664,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         // Retired replies also occupy a slot: slow consumers backpressure even
         // zero-byte operations after native request credits have been released.
         let queued = self.replies.len();
-        if self.pending.len() + queued >= self.config.resources.requests {
+        if self.pending.len() + queued >= self.queue_allowance(l.view.peer) {
             return Err(Error::Exhausted);
         }
         let token = TransferId {
@@ -528,24 +675,17 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
             return Err(Error::Invalid);
         }
         let peer = l.view.peer;
-        let requests: usize = self
-            .sessions
-            .iter()
-            .filter(|(_, lease)| lease.view.peer == peer)
-            .map(|(session, lease)| {
-                self.pending.range(Self::transfer_range(*session)).count() + lease.replies.len()
-            })
-            .sum();
+        let requests = self.peer_outstanding(peer);
         if requests >= self.config.peer_resources.requests {
             return Err(Error::Exhausted);
         }
         let credit = self
             .budget
             .reserve(std::mem::size_of::<(TransferId, Pending)>(), 0)?;
-        self.sessions.get_mut(&id).unwrap().last_sequence = sequence;
         transfer.bind(token)?;
         match self.backend.submit(token, transfer) {
             Ok(()) => {
+                self.sessions.get_mut(&id).unwrap().last_sequence = sequence;
                 self.pending.insert(
                     token,
                     Pending {
@@ -558,6 +698,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                         unlink: None,
                     },
                 );
+                self.schedule();
                 Ok(())
             }
             Err((error, _transfer)) => Err(error),
@@ -580,13 +721,12 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         if l.view.state != SessionState::Active {
             return Err(Error::State);
         }
-        if !usbip::sequence_after(sequence, l.last_sequence)
-            || !usbip::sequence_after(sequence, target)
-            || target == 0
-        {
+        if !usbip::sequence_after(sequence, l.last_sequence) || sequence == target || target == 0 {
             return Err(Error::Invalid);
         }
         l.last_sequence = sequence;
+        // A live transfer may survive more than half the sequence space while
+        // other endpoints progress. Its age does not change its ownership.
         let token = TransferId {
             session: id,
             sequence: target,
@@ -606,6 +746,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         p.cancel = Some(Error::Cancelled);
         p.retirement_deadline = Some(self.clock.now().saturating_add(self.config.cleanup_ms));
         self.backend.cancel(token);
+        self.schedule();
         Ok(UnlinkState::Pending)
     }
     /// Take one retired result; its owned byte charge persists until it is dropped.
@@ -761,6 +902,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                     lease.view.state = SessionState::Active;
                     lease.expires = now.saturating_add(self.config.lease_ms);
                     self.emit_session(id);
+                } else {
+                    self.schedule();
                 }
             }
         }
@@ -795,6 +938,8 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
         if self.sessions[&id].attempted == 0 {
             self.sessions.get_mut(&id).unwrap().view.state = SessionState::Closed;
             self.emit_session(id);
+        } else {
+            self.schedule();
         }
     }
 
@@ -817,7 +962,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
     /// Remove all grants and drain all leases for a revoked authenticated peer.
     /// Only trusted host composition calls this after changing its trust store.
     pub fn revoke_peer(&mut self, peer: PeerId) {
-        self.grants.retain(|(_, grantee), _| *grantee != peer);
+        self.retain_grants(|_, grantee| grantee != peer);
         while let Some((&id, sub)) = self.subscribers.iter().find(|(_, s)| s.caller.peer == peer) {
             let caller = sub.caller;
             let _ = self.unsubscribe(caller, id);
@@ -936,6 +1081,7 @@ impl<B: ExporterBackend, C: Clock> Engine<B, C> {
                 session,
             });
         }
+        Self::wake_subscription(sub);
     }
     fn emit_session(&mut self, id: SessionId) {
         let lease = &self.sessions[&id];

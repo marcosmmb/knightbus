@@ -92,3 +92,34 @@ fn configuration_reads_reject_writable_files_symlinks_and_special_files() {
     ));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_configuration_uses_protected_regular_files() {
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    let root = std::env::temp_dir().join(format!("kb-config-{}", std::process::id()));
+    let directory = knightbus_sdk::ipc::private::Directory::open(&root).unwrap();
+    let text = format!(
+        "role=importer\nstate={}\nusb=127.0.0.1:3240\ncontrol=127.0.0.1:3241\npeer={}\n",
+        root.display(),
+        "01".repeat(knightbus_sdk::core::PEER_ID_BYTES)
+    );
+    directory.create("config", text.as_bytes()).unwrap();
+    let path = root.join("config");
+    assert!(Configuration::read(&path).is_ok());
+    assert!(matches!(Configuration::read(&root), Err(Error::Denied)));
+    let link = root.join("link");
+    match std::os::windows::fs::symlink_file(&path, &link) {
+        Ok(()) => {
+            assert!(matches!(Configuration::read(&link), Err(Error::Denied)));
+            std::fs::remove_file(&link).unwrap();
+        }
+        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+            // Standard accounts without Developer Mode cannot create this fixture.
+            eprintln!("reparse fixture unavailable: symlink privilege is disabled");
+        }
+        Err(error) => panic!("cannot create reparse fixture: {error}"),
+    }
+    drop(directory);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -12,6 +12,7 @@ pub struct Decoder {
     bytes: Vec<u8>,
     transfer_header: Option<[u8; TRANSFER_HEADER_LEN]>,
     needed: usize,
+    received: usize,
     framing: FrameCursor,
     done: bool,
     poisoned: bool,
@@ -25,6 +26,7 @@ impl Decoder {
             bytes: Vec::new(),
             transfer_header: None,
             needed: 0,
+            received: 0,
             framing: FrameCursor::default(),
             done: false,
             poisoned: false,
@@ -89,6 +91,7 @@ impl Decoder {
             }
         };
         self.bytes.truncate(filled + count);
+        self.received += count;
         if count == 0 {
             return Ok((0, None));
         }
@@ -111,6 +114,7 @@ impl Decoder {
                 reserve_capacity(&mut self.bytes, self.needed, admit)?;
                 self.bytes.extend_from_slice(&input[used..used + n]);
                 used += n;
+                self.received += n;
                 if self.bytes.len() < self.needed {
                     return Ok((used, None));
                 }
@@ -118,11 +122,12 @@ impl Decoder {
             if let Some(header) = self.transfer_header {
                 let message = decode_owned_transfer(
                     &header,
-                    std::mem::take(&mut self.bytes),
+                    &mut self.bytes,
                     self.context,
                     self.limits,
                     admit,
                 )?;
+                self.bytes = Vec::new();
                 self.transfer_header = None;
                 self.done = true;
                 return Ok((used, Some(message)));
@@ -146,6 +151,44 @@ impl Decoder {
                 }
                 Err(e) => return Err(e),
             }
+        }
+    }
+    /// Bytes consumed even if the current push failed admission midway through input.
+    pub fn received_len(&self) -> usize {
+        self.received
+    }
+    /// Recover bounded framing metadata after a SUBMIT allocation failure.
+    /// The caller must discard the unread body and preserve its ISO metadata.
+    pub fn rejected_submit(&self) -> Option<(SubmitHeader, usize)> {
+        if self.context != Context::Requests {
+            return None;
+        }
+        let bytes = self
+            .transfer_header
+            .as_ref()
+            .map_or(self.bytes.as_slice(), |header| header.as_slice());
+        let (header, total) = crate::submit_header(bytes, self.limits).ok()?;
+        Some((header, total))
+    }
+    /// Retry only pre-header admission. Malformed input is not recoverable;
+    /// callers must establish that an allocation callback caused the failure.
+    pub fn retry_header_admission(&mut self) -> bool {
+        if self.context != Context::Requests
+            || self.done
+            || self.transfer_header.is_some()
+            || self.bytes.len() >= TRANSFER_HEADER_LEN
+        {
+            return false;
+        }
+        self.poisoned = false;
+        true
+    }
+    /// Already received transfer body bytes retained after a failed allocation.
+    pub fn transfer_body(&self) -> &[u8] {
+        if self.transfer_header.is_some() {
+            &self.bytes
+        } else {
+            &[]
         }
     }
     /// Declare EOF. Empty input is a clean EOF; a partial frame is truncated.

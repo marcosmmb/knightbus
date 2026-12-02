@@ -9,15 +9,37 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
 const STOP_POLL: Duration = Duration::from_millis(200);
 
-pub(crate) fn stop(endpoint: &Path) -> Result<(), String> {
+#[cfg(target_os = "macos")]
+pub(crate) fn finish_pending(endpoint: &Path) -> Result<(), String> {
     let mut stopping = STOPPING
         .lock()
         .map_err(|_| "Service shutdown lock failed.")?;
     if let Some((previous, pid)) = stopping.as_ref() {
         if previous != endpoint {
+            return Err("A different service is still stopping.".into());
+        }
+        resume_shutdown(endpoint, *pid, wait_stopped)?;
+        *stopping = None;
+    }
+    Ok(())
+}
+
+pub(crate) fn stop(endpoint: &Path) -> Result<(), String> {
+    let mut stopping = STOPPING
+        .lock()
+        .map_err(|_| "Service shutdown lock failed.")?;
+    stop_inner(endpoint, &mut stopping, wait_stopped)
+}
+fn stop_inner(
+    endpoint: &Path,
+    stopping: &mut Option<(std::path::PathBuf, u32)>,
+    wait: impl Fn(u32) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some((previous, pid)) = stopping.as_ref() {
+        if previous != endpoint {
             return Err("Wait for the previous service to finish stopping.".into());
         }
-        wait_stopped(*pid)?;
+        resume_shutdown(endpoint, *pid, wait)?;
         *stopping = None;
         return Ok(());
     }
@@ -36,15 +58,38 @@ pub(crate) fn stop(endpoint: &Path) -> Result<(), String> {
     if status.process_id == 0 || status.process_id == std::process::id() {
         return Err("Update the service before using Quit KnightBus.".into());
     }
+    // A lost reply can follow a committed shutdown. Keep the process to wait
+    // for even on IPC failure, so recovery cannot launch a competing service.
+    *stopping = Some((endpoint.to_owned(), status.process_id));
     client
         .request(Command::Shutdown, CONTROL_TIMEOUT_MS)
         .map_err(super::failure)?;
-    *stopping = Some((endpoint.to_owned(), status.process_id));
     drop(client);
-    wait_stopped(status.process_id)?;
+    wait(status.process_id)?;
     *stopping = None;
     Ok(())
 }
+// An ambiguous first request may never have reached the service. On an explicit
+// retry, only the originally selected process may receive another Shutdown.
+// Reconnection failure can also mean shutdown succeeded; process exit remains
+// the authoritative completion condition in either case.
+fn resume_shutdown(
+    endpoint: &Path,
+    pid: u32,
+    wait: impl Fn(u32) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Ok(mut client) = knightbus_sdk::connect_local(endpoint)
+        && let Ok(Reply::Host(core::host::Reply::Status(status))) = client.request(
+            Command::Host(core::host::Request::Status),
+            CONTROL_TIMEOUT_MS,
+        )
+        && status.process_id == pid
+    {
+        let _ = client.request(Command::Shutdown, CONTROL_TIMEOUT_MS);
+    }
+    wait(pid)
+}
+
 fn wait_stopped(pid: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -152,4 +197,144 @@ pub async fn quit_service(app: tauri::AppHandle, endpoint: String) -> Result<(),
         .map_err(|e| e.to_string())??;
     app.exit(0);
     Ok(())
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use knightbus_sdk::{
+        ipc,
+        service::{IdentityProtection, Service},
+    };
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+    const ORIGINAL_PID: u32 = u32::MAX - 1;
+    const REPLACEMENT_PID: u32 = ORIGINAL_PID - 1;
+    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn explicit_shutdown_retry_targets_only_the_original_service() {
+        for replaced in [false, true] {
+            let nonce = format!(
+                "{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(format!("kb-stop-{nonce}"));
+            ipc::private::Directory::open(&root).unwrap();
+            #[cfg(unix)]
+            let endpoint = root.join("ipc");
+            #[cfg(windows)]
+            let endpoint = PathBuf::from(format!(r"\\.\pipe\kb-stop-{nonce}"));
+            let service = Service::open_with_protection(
+                &root.join("identity"),
+                IdentityProtection::OwnerOnly,
+            )
+            .unwrap();
+            let caller = core::Caller {
+                peer: core::PeerId([0; core::PEER_ID_BYTES]),
+                administrator: true,
+            };
+            let Reply::Host(core::host::Reply::Status(mut status)) = service
+                .execute(caller, Command::Host(core::host::Request::Status), u64::MAX)
+                .unwrap()
+            else {
+                panic!()
+            };
+            status.process_id = ORIGINAL_PID;
+            let listener = ipc::local::Listener::bind(&endpoint).unwrap();
+            let shutdowns = Arc::new(AtomicUsize::new(0));
+            let observed = shutdowns.clone();
+            let worker = std::thread::spawn(move || {
+                for connection_index in 0..2 {
+                    let deadline = Instant::now() + ACCEPT_TIMEOUT;
+                    let connection = loop {
+                        if let Some(connection) = listener.accept().unwrap() {
+                            break connection;
+                        }
+                        assert!(Instant::now() < deadline);
+                    };
+                    let mut status = status.clone();
+                    if replaced && connection_index == 1 {
+                        status.process_id = REPLACEMENT_PID;
+                    }
+                    let _ =
+                        connection.serve(&ipc::local::Cancellation::default(), |_, command, _| {
+                            match command {
+                                Command::Info => Ok(Reply::Info {
+                                    epoch: 1,
+                                    now: 0,
+                                    version: core::CONTROL_VERSION,
+                                }),
+                                Command::Host(core::host::Request::Status) => {
+                                    Ok(Reply::Host(core::host::Reply::Status(status.clone())))
+                                }
+                                Command::Shutdown => {
+                                    observed.fetch_add(1, Ordering::SeqCst);
+                                    if connection_index == 0 {
+                                        Err(core::Error::Unavailable)
+                                    } else {
+                                        assert!(
+                                            !replaced,
+                                            "replacement process must not be stopped"
+                                        );
+                                        Ok(Reply::Done)
+                                    }
+                                }
+                                _ => panic!("unexpected command"),
+                            }
+                        });
+                }
+            });
+            let mut stopping = None;
+            assert!(
+                stop_inner(&endpoint, &mut stopping, |_| panic!(
+                    "failed delivery has not confirmed exit"
+                ))
+                .is_err()
+            );
+            assert_eq!(stopping, Some((endpoint.clone(), ORIGINAL_PID)));
+            assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+            stop_inner(&endpoint, &mut stopping, |pid| {
+                assert_eq!(pid, ORIGINAL_PID);
+                assert_eq!(
+                    shutdowns.load(Ordering::SeqCst),
+                    if replaced { 1 } else { 2 }
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(stopping.is_none());
+            worker.join().unwrap();
+            drop(service);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_shutdown_keeps_ownership_until_process_exit_even_without_an_endpoint() {
+        let endpoint = PathBuf::from(if cfg!(windows) {
+            r"\\.\pipe\kb-absent-stop-test"
+        } else {
+            "/nonexistent/knightbus-stop-test"
+        });
+        let mut stopping = Some((endpoint.clone(), ORIGINAL_PID));
+        assert!(stop_inner(&endpoint, &mut stopping, |_| Err("still running".into())).is_err());
+        assert!(stopping.is_some());
+        stop_inner(&endpoint, &mut stopping, |pid| {
+            assert_eq!(pid, ORIGINAL_PID);
+            Ok(())
+        })
+        .unwrap();
+        assert!(stopping.is_none());
+    }
 }

@@ -9,8 +9,11 @@ import {
 } from "./connection.js";
 
 const REFRESH_MS = 3000;
+const HIDDEN_REFRESH_MS = 30000;
 const MAX_ACTIONS = 40;
 const MAX_CONTACTS = 128;
+// Matches discovery's per-peer candidate bound; saved/manual addresses are independent.
+const MAX_REMOTE_CANDIDATES = 4;
 const SHORT_FINGERPRINT_LENGTH = 8;
 const USB_ID_HEX_WIDTH = 4;
 const JSON_INDENT = 2;
@@ -39,6 +42,10 @@ let serviceFailure = "";
 let startupFailure = "";
 let localEndpoint = "";
 let backgroundRefresh = null;
+let observationRevision = 0;
+let observationSequence = 0;
+let fullRefreshes = 0;
+let pollTimer = null;
 let discoveryPreference = true;
 let discoveryApplied = "";
 let discoveryFailure = "";
@@ -188,11 +195,14 @@ function deviceActions(
     return actions;
 }
 function peerName(peer) {
-    const name =
-        contacts[peer]?.name ||
-        nearbyComputers.find((c) => c.fingerprint === peer)?.name;
-    return typeof name === "string" && name.trim()
-        ? name.slice(0, MAX_NAME_LENGTH)
+    const trusted = contacts[peer]?.name;
+    if (typeof trusted === "string" && trusted.trim())
+        return trusted.slice(0, MAX_NAME_LENGTH);
+    const advertised = nearbyComputers.find(
+        (c) => c.fingerprint === peer,
+    )?.name;
+    return typeof advertised === "string" && advertised.trim()
+        ? `${advertised.slice(0, MAX_NAME_LENGTH)} (unverified name)`
         : `Computer ${peer.slice(0, SHORT_FINGERPRINT_LENGTH)}`;
 }
 function selectTab(id, focus = false) {
@@ -254,15 +264,19 @@ async function act(label, fn, confirmation) {
         await backgroundRefresh;
         if (confirmation && !(await confirmAction(confirmation))) return;
         $("error").hidden = true;
+        observationRevision++;
         await fn();
+        observationRevision++;
         log(label);
         await refresh();
     } catch (e) {
         error(e);
         log(`${label} failed: ${e}`);
     } finally {
+        observationRevision++;
         busy = false;
         controls();
+        schedulePoll();
         if (pairingCancelQueued) {
             pairingCancelQueued = false;
             void cancelPairing();
@@ -315,7 +329,11 @@ function drawPeers() {
         const more = details(row, "Identity & pairing");
         const contact = contacts[peer];
         if (nearby)
-            text("p", `USB ${nearby.usb} · control ${nearby.control}`, more);
+            text(
+                "p",
+                `Advertised, unverified: USB ${nearby.usb} · control ${nearby.control}`,
+                more,
+            );
         else if (contact?.address)
             text(
                 "p",
@@ -576,6 +594,8 @@ async function loadPhysical() {
     }
 }
 async function refresh(includeInventory = false) {
+    fullRefreshes++;
+    observationRevision++;
     try {
         const info = await control("info");
         const changed = epoch !== info.epoch;
@@ -686,6 +706,7 @@ async function refresh(includeInventory = false) {
         );
         showServiceFailure(e);
     } finally {
+        fullRefreshes--;
         controls();
     }
 }
@@ -864,7 +885,7 @@ async function clearForSwitch() {
     if (status.role === "idle") return true;
     if (
         !(await confirmAction(
-            "Change the selected device or computer? All connections must be closed first. Existing sharing permissions will be removed.",
+            "Change the selected device or computer? Stop sharing every device and close all connections first. Paired computers will be kept.",
         ))
     )
         return false;
@@ -895,7 +916,7 @@ $("share").addEventListener("submit", (event) => {
             status.storage_consent_ready === false
         ) {
             notice(
-                "macOS authorization is required to take control of USB devices.",
+                "macOS authorization is required. Setup restarts the service and clears prepared sharing settings. Paired computers are retained; active devices must be disconnected first.",
             );
             const endpoint = await invoke("enable_capture", {
                 endpoint: $("endpoint").value.trim(),
@@ -960,55 +981,79 @@ function fillRemoteAddress(reset = false) {
 }
 $("exporter-peer").addEventListener("change", () => fillRemoteAddress(true));
 async function remoteDestination(peer) {
-    let contact = contacts[peer];
+    const saved = contacts[peer];
     const manual = $("remote-address").value.trim();
-    // LAN addresses may change after pairing. TLS still verifies the paired identity.
+    const candidates = [];
     if (!manual && status.discovery) {
         try {
             const nearby = (await host("discover")).host.value;
-            const computer = nearby.find((c) => c.fingerprint === peer);
-            if (computer) {
-                const controlAddress = new URL(`http://${computer.control}`);
-                const usbAddress = new URL(`http://${computer.usb}`);
-                contact = {
-                    ...contact,
-                    address: controlAddress.hostname,
-                    usbAddress: usbAddress.hostname,
-                    usbPort: Number(usbAddress.port),
-                    controlPort: Number(controlAddress.port),
-                };
-                contacts[peer] = contact;
-                save(PROFILE_KEY + profileIdentity, contacts);
-                fillRemoteAddress();
+            for (const computer of nearby
+                .filter((c) => c.fingerprint === peer)
+                .slice(0, MAX_REMOTE_CANDIDATES)) {
+                try {
+                    const controlAddress = new URL(
+                        `http://${computer.control}`,
+                    );
+                    const usbAddress = new URL(`http://${computer.usb}`);
+                    candidates.push({
+                        address: controlAddress.hostname,
+                        usbAddress: usbAddress.hostname,
+                        usbPort: Number(usbAddress.port),
+                        controlPort: Number(controlAddress.port),
+                        discovered: true,
+                    });
+                } catch {
+                    /* Invalid advertisements cannot remove the saved fallback. */
+                }
             }
         } catch {
-            /* The paired address remains usable when LAN discovery is unavailable. */
+            /* Discovery is advisory; explicit and saved addresses still work. */
         }
     }
-    const address = manual || contact?.address;
-    if (!address) {
+    if (manual || saved?.address)
+        candidates.push({
+            ...saved,
+            ...(manual ? { address: manual, usbAddress: manual } : {}),
+        });
+    if (!candidates.length) {
         $("remote-advanced").open = true;
         throw new Error(
             "Cannot find this computer. Open KnightBus on it and enable LAN discovery, or enter its IP under Advanced connection settings.",
         );
     }
-    return {
-        fingerprint: peer,
-        usb: destination(
-            manual || contact?.usbAddress || address,
-            contact?.usbPort ?? DEFAULT_USB_PORT,
-        ),
-        control: destination(
-            address,
-            contact?.controlPort ?? DEFAULT_CONTROL_PORT,
-        ),
-    };
+    let failure;
+    const attempted = new Set();
+    for (const candidate of candidates) {
+        try {
+            const fields = {
+                fingerprint: peer,
+                usb: destination(
+                    candidate.usbAddress || candidate.address,
+                    candidate.usbPort ?? DEFAULT_USB_PORT,
+                ),
+                control: destination(
+                    candidate.address,
+                    candidate.controlPort ?? DEFAULT_CONTROL_PORT,
+                ),
+            };
+            const key = JSON.stringify(fields);
+            if (attempted.has(key)) continue;
+            attempted.add(key);
+            // Import only selects a runtime. This check authenticates both exact
+            // destinations independently of the currently selected runtime.
+            await host("check_import", fields);
+            return { fields, candidate };
+        } catch (e) {
+            failure = e;
+        }
+    }
+    throw failure;
 }
 $("import").addEventListener("submit", (event) => {
     event.preventDefault();
     const peer = $("exporter-peer").value;
     act("Remote computer selected", async () => {
-        const fields = await remoteDestination(peer);
+        const { fields, candidate } = await remoteDestination(peer);
         if (
             status.role !== "importer" ||
             connectedPeer !== peer ||
@@ -1018,6 +1063,15 @@ $("import").addEventListener("submit", (event) => {
             await host("import", fields);
             connectedPeer = peer;
             connectedDestination = JSON.stringify(fields);
+        }
+        if (candidate.discovered) {
+            const { discovered, ...addresses } = candidate;
+            if (!contacts[peer] && Object.keys(contacts).length >= MAX_CONTACTS)
+                delete contacts[Object.keys(contacts)[0]];
+            // An advertised name is never promoted by authenticating its address.
+            contacts[peer] = { ...contacts[peer], ...addresses };
+            save(PROFILE_KEY + profileIdentity, contacts);
+            fillRemoteAddress();
         }
         await refresh(true);
     });
@@ -1169,8 +1223,9 @@ function rememberComputer(computer) {
     };
     save(PROFILE_KEY + profileIdentity, contacts);
 }
-async function pollPairing() {
+async function pollPairing(current = () => true) {
     const progress = (await host("pairing_status")).host.value;
+    if (!current()) return;
     if (progress.state === "waiting")
         $("pin-progress").textContent =
             `Waiting for the other computer. PIN expires in ${progress.expires_in}s. Attempts left: ${progress.attempts_left}.`;
@@ -1183,7 +1238,9 @@ async function pollPairing() {
         notice(
             `Paired with ${progress.computer.name}. You can now share devices with this computer.`,
         );
-        status = (await host("status")).host.value;
+        const pairedStatus = (await host("status")).host.value;
+        if (!current()) return;
+        status = pairedStatus;
         drawPeers();
         drawNearby();
         log("Computers paired with PIN; no devices shared");
@@ -1383,28 +1440,81 @@ async function quitKnightBus() {
         $("notice").hidden = true;
         error(e);
     } finally {
+        observationRevision++;
         busy = false;
         controls();
+        schedulePoll();
     }
 }
 $("quit-app").addEventListener("click", quitKnightBus);
 if (window.__TAURI__.event)
     await window.__TAURI__.event.listen("quit-requested", quitKnightBus);
+// This snapshot reads only session state while a mutation owns the UI. It never
+// selects a role, refreshes inventory, renews leases or changes discovery settings.
+async function observeSessions() {
+    const revision = observationRevision;
+    const sequence = ++observationSequence;
+    const endpoint = $("endpoint").value.trim();
+    const observedEpoch = epoch;
+    const current = () =>
+        fullRefreshes === 0 &&
+        revision === observationRevision &&
+        sequence === observationSequence &&
+        endpoint === $("endpoint").value.trim() &&
+        observedEpoch === epoch;
+    try {
+        const before = await control("info");
+        if (!current() || before.epoch !== observedEpoch) return;
+        const ids = (await control("sessions")).sessions;
+        const updated = [];
+        for (const id of ids) {
+            if (!current()) return;
+            updated.push(
+                (await control("status", id.epoch, id.serial)).session,
+            );
+        }
+        const after = await control("info");
+        if (!current() || after.epoch !== observedEpoch) return;
+        sessions = updated;
+        drawSessions();
+        drawDevices();
+        controls();
+        if (pairingActive) await pollPairing(current);
+    } catch {
+        /* A partial observation cannot replace the last complete snapshot. */
+    }
+}
+function refreshDelay() {
+    return document.hidden && !pairingActive ? HIDDEN_REFRESH_MS : REFRESH_MS;
+}
+function schedulePoll(delay = refreshDelay()) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, delay);
+}
 async function poll() {
+    // Visibility changes can request an immediate poll while another read is pending.
+    if (backgroundRefresh) return;
     if (
-        !busy &&
-        (!document.querySelector("dialog[open]") ||
-            (pairingActive && $("pairing").open && !$("consent").open))
+        busy ||
+        !document.querySelector("dialog[open]") ||
+        (pairingActive && $("pairing").open && !$("consent").open)
     ) {
-        backgroundRefresh = refresh();
+        backgroundRefresh = busy
+            ? connected && fullRefreshes === 0
+                ? observeSessions()
+                : Promise.resolve()
+            : refresh();
         try {
             await backgroundRefresh;
         } finally {
             backgroundRefresh = null;
         }
     }
-    setTimeout(poll, REFRESH_MS);
+    schedulePoll();
 }
+document.addEventListener("visibilitychange", () => {
+    schedulePoll(document.hidden ? refreshDelay() : 0);
+});
 const preferences = readSaved(PREFERENCES_KEY);
 discoveryPreference = preferences.discoverable !== false;
 const nameOverride =
@@ -1438,4 +1548,4 @@ try {
 } catch (e) {
     error(e);
 }
-setTimeout(poll, REFRESH_MS);
+schedulePoll();

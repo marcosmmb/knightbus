@@ -88,6 +88,7 @@ a session ID is `(u64 epoch, u64 serial)`; a peer fingerprint is 32 bytes.
 | 10 | Shutdown | none |
 | 11 | Permissions | device key |
 | 12 | Info | none |
+| 16 | Host | remaining payload: one UTF-8 host request JSON object |
 | 17 | Version | none |
 | 18 | LeaseGrant | device key, peer, u64 ownership token, u64 TTL milliseconds |
 | 19 | RenewGrant | device key, peer, u64 ownership token, u64 TTL milliseconds |
@@ -111,6 +112,7 @@ the frame. A successful response then contains `u8 reply_tag` and its value.
 | 10 | Version | remaining payload: 1–64 ASCII alphanumeric, dot, hyphen or plus bytes |
 | 7 | Inspection | device key and descriptor topology (below) |
 | 8 | Sessions | u16 count, session IDs |
+| 9 | Host | remaining payload: one UTF-8 `{kind,value}` host reply JSON object |
 
 States: 0 Acquiring, 1 Active, 2 Draining, 3 Quarantined, 4 Closed. Event kinds:
 0 Inventory, 1 Session, 2 Resync. Errors: 1 Invalid, 2 State, 3 Unsupported,
@@ -173,16 +175,45 @@ configured USB/control addresses, excluding the service's own identity. Names ar
 bounded to 192 UTF-8 bytes. No advertised address implies a listening exporter or
 a trusted peer. Browse retains its active-exporter address-hint behavior.
 
-Host requests provide Status, Physical, Inspect, Pair, Revoke, Export, Import,
-Clear, Browse, Advertise, Discover, PairingStart, PairingJoin, PairingStatus and
-PairingCancel. Only trusted local administrators may use them. The standalone
+Host request objects use `operation` with a snake-case operation name. Supported
+operations and their remaining fields are:
+
+| Operation | Fields |
+| --- | --- |
+| `status`, `physical`, `clear`, `browse`, `discover`, `pairing_status`, `pairing_cancel` | none |
+| `inspect` | `registry`: decimal-string OS incarnation |
+| `pair` | `certificate`: hex DER, `fingerprint`: full lowercase SHA-256 hex |
+| `revoke` | `fingerprint` |
+| `export` | `registry`, `usb`, `control`, `capture`: bool, `storage_unmounted`: bool, optional `announce`: bool (default false) |
+| `check_export` | `usb`, `control`; validate an already prepared export without capture |
+| `check_import` | `fingerprint`, `usb`, `control`; authenticate both candidate endpoints as the enrolled peer without selecting a role or attaching devices |
+| `import` | `fingerprint`, `usb`, `control` |
+| `lease_import` | `fingerprint`, `usb`, `control`, `token`: nonzero decimal string, `ttl_ms`: integer |
+| `renew_import` | `token`, `ttl_ms` |
+| `release_import` | `token` |
+| `advertise` | `enabled`: bool, `name`, `usb`, `control` |
+| `pairing_start` | `name`, `usb`, `control` |
+| `pairing_join` | `address`: pairing listener, `pin`: six-digit string, `name`, `usb`, `control` |
+
+Unless annotated otherwise, fields are strings. `usb` and `control` are socket
+addresses; importer tokens and TTL bounds are described below. Host replies use
+`kind` (`status`, `physical`, `hints`, `nearby`, `pairing_offer`, or
+`pairing_progress`) and the typed `value`. Mutations without a returned host value
+use the ordinary Done reply. Only trusted local administrators may use them. The standalone
 idle-capable service handles setup; raw engine hosts reject unsupported host
 operations. Remote TLS peers cannot invoke administrative host operations.
 Pairing persists public certificates after exact fingerprint confirmation; it
 never grants device access. Runtime device grants remain core Authorize/Unshare
 operations. Setup exposes neither private key material nor arbitrary filesystem
 paths. Role selection uses the service's own identity directory and cannot spawn
-programs or install drivers. Clear refuses active/draining/quarantined sessions.
+programs or install drivers. Clear refuses active/draining/quarantined sessions, any remaining exporter grant,
+and an unexpired activity-owned importer selection.
+Selection and authorization mutations reserve one transition slot. A concurrent
+mutation returns Exhausted immediately; it does not occupy an IPC worker waiting
+for another request. Clear requests shutdown only after sessions are closed and ownership is idle, and
+returns Exhausted while the background worker is retiring. Retry Clear to finish;
+the retiring selection remains reserved and rejects new attachment/grant work.
+Import lease expiry still cancels its runtime while another mutation is running.
 
 The service's monotonic clock is independent of its selected native host. It
 translates remaining deadlines before forwarding an existing control command.
@@ -197,16 +228,36 @@ the local attempt and joins its worker. Host shutdown also cancels pending pairi
 The secret type redacts Debug output. Discovery includes an optional `pairing_port`
 while an explicit offer is open; it never includes the PIN or certificate.
 
-The protocol uses RustCrypto SPAKE2 0.4 with Ed25519, then ring HKDF-SHA256 and
+The protocol pins RustCrypto `spake2 = 0.5.0-pre.0` with Ed25519 and its
+`getrandom` feature, then uses ring HKDF-SHA256 and
 ChaCha20-Poly1305 with separate directional keys and sequence nonces. Encrypted
 certificates must match their full fingerprints and existing store limits. Both
 sides confirm the exchange before reporting success; an interrupted commit can
 leave one-sided trust and must not be reported as completed. A valid PIN proof
-consumes the offer even when later confirmation fails. Every accepted connection
-counts toward the five-attempt limit; all reads, writes and connection setup share
+consumes the offer even when later confirmation fails. Failed encrypted PIN proofs count toward the five-attempt limit. Bare connects,
+truncated exchanges and malformed group elements do not consume guesses, but
+remain bounded by the offer and per-attempt deadlines. All reads, writes and connection setup share
 absolute deadlines and cancellation checks. The underlying SPAKE2 crate has not
 had an independent security audit; these protocol tests are not a security audit.
 Pairing never selects a backend, shares a device or starts a USB session.
+
+Both declared USB and control addresses must use the same concrete IP. After
+proof authentication, that IP must match the pairing TCP peer address observed
+by the other computer; a mismatch returns Denied before enrollment. Use the
+interface selected by the actual pairing route. Advertising one interface while
+connecting through another, NAT that translates the declared address, proxies,
+and mismatched IPv4/IPv6 addresses are unsupported by this pairing protocol.
+A correct PIN with Denied can therefore indicate an address mismatch; reopening
+the consumed offer requires an explicit PairingStart.
+
+The exact prerelease pin preserves the currently tested PAKE implementation and
+its `rand_core::TryRng` integration. It uses the newer curve25519-dalek/digest
+family selected by the lockfiles. Fixed-entropy transcript and shared-secret
+vectors check compatibility with the preceding 0.4.0 protocol. These facts do not
+establish a security audit or a need to track future prereleases. Before replacing
+the pin, review the candidate release and advisories, update all three lockfiles,
+and run transcript/domain-separation, wrong-PIN, malformed-proof, source-binding
+and cross-version enrollment tests. Keep an exact version after that review.
 
 Host status includes `process_id` for waiting for complete service exit,
 `capture_ready` for macOS administrator capture, and an optional Windows `driver`
@@ -297,7 +348,9 @@ transport correlation is internal.
 Successful reply objects contain one of these fields:
 
 - `done`: true for an accepted mutation.
-- `host`: the existing `{kind,value}` typed host reply.
+- `host`: the existing `{kind,value}` typed host reply. Failed pairing progress
+  retains its v1 `error` string and adds `error_code`, the stable numeric error.
+  The binary host reply retains its original shape.
 - `devices`: records with `key:{id,generation}`, `name`, `busy`, `shared`,
   `vendor`, `product`, `speed`, and `class`.
 - `peers`: lowercase full hexadecimal fingerprints.
@@ -306,12 +359,20 @@ Successful reply objects contain one of these fields:
   success), and `devices` keys.
 - `subscription`: a decimal string; `event`: null or `{sequence,kind,session}`
   where kind is `inventory`, `session`, or `resync`.
-- `key`, `text`, `storage`, `speed` for descriptor inspection. Readable descriptors
-  do not establish native capture permission.
+- `key`, `text`, `storage`, `speed`, `device`, `configurations` for descriptor
+  inspection. `text` is display text and is not a stable machine-readable format.
+  `device` contains `vendor`, `product`, `revision`, `class`, `subclass`, `protocol`,
+  and the active `configuration`. Each configuration has `value` and `interfaces`;
+  each interface has `number`, `alternate`, `class`, `subclass`, `protocol`, and
+  `endpoints`. Endpoints expose `address`, `kind` (`control`, `bulk`, `interrupt`,
+  `isochronous`), `max_packet_size`, `service_bytes`, `interval`, `allowed_flags`.
+  Readable descriptors do not establish native capture permission.
 - `version`, `epoch`, `now` for Info; `buildVersion` for Version.
 
 JSON presentation is implemented in the reusable `knightbus_sdk::json` module.
-Unknown fields and trailing JSON are rejected. The management frame remains
+Unknown request fields (including nested identities) and trailing JSON are rejected.
+JSON response consumers must ignore additional fields; existing fields retain
+their types and semantics within a facade version. The management frame remains
 bounded independently by the existing binary transport limit. A response that
 cannot fit returns Exhausted. Raw transport credentials and USB payloads never
 appear in this facade.
@@ -380,7 +441,27 @@ devices are not adopted. This API does not accept storage-unmount/privacy consen
 storage requires the separate explicit export workflow. A successful stop revokes
 the activity's grants; an idle prepared exporter can be reused by a later activity
 only when both listener addresses match. The idempotent host `check_export`
-operation validates that pair without recapturing devices.
+operation validates that pair without recapturing devices. All selected physical
+models and descriptors are validated before persistent enrollment is published.
+
+To deliberately discard an idle prepared selection before switching roles, stop
+this activity, then issue this separate activity request:
+
+```json
+{"operation":"clear_idle"}
+```
+
+It returns `{"active":false}` only after the background runtime has retired. It
+refuses an active activity on the calling handle, grants belonging to any owner,
+any live/draining/quarantined session, or another activity's unexpired importer
+selection. `Exhausted` means retirement is in progress; retry this explicit
+request before beginning the new role. Rust `Client::clear_idle(timeout_ms)` and
+the desktop role-switch/migration flows perform these retries within one total
+budget, using normal IPC pacing; they never automatically retry an ambiguous I/O
+failure. A lost reply is also safe to retry.
+Prepared selections remain reusable after stop or client exit until this deliberate
+cleanup. Expired grant leases do not automatically discard prepared devices.
+Enrollment remains persistent and is removed only by explicit peer revocation.
 
 Importer setup reserves an idle importer without attaching devices yet:
 
@@ -398,10 +479,24 @@ bounded identity validation without contacting a service or enrolling a peer.
 Call `{"operation":"poll"}` every two or three seconds while the application
 activity remains alive. The SDK renews ownership before slow operation batches,
 waits for initial exporter availability, attaches eligible authorized devices up
-to the importer capacity, and returns their current sessions. It never retries an
+to the importer capacity, and returns their current sessions. Inventory is refreshed
+at most once every three seconds while capacity remains; full activities only
+observe sessions and renew ownership. Unchanged authenticated inventory preserves
+selection keys and does not emit another inventory event. It never retries an
 ambiguous attach or reattaches the same device ID after a generation change within
-one activity. Failed renewal or native cleanup stops the activity. Tokens are
-random, private to the SDK handle, and retained through ambiguous failures.
+one activity. Failed renewal stops the activity. Individual failed or quarantined
+sessions remain visible without stopping healthy sessions; quarantined ownership
+still consumes capacity. Transient discovery/status failures are reported in the
+additive `observation_errors` array with a stable numeric `error` and `operation`;
+status failures preserve the last known session. Definitive stale-key or resource
+admission rejection may be retried after discovery, without consuming a slot.
+Tokens are random and private to the SDK handle. Cleanup retains unacknowledged
+tokens for an explicit stop retry; a stopping activity cannot renew or attach.
+Service-mode FFI cleanup reconnects after a poisoned exchange, verifying the same
+endpoint owner and negotiating fresh host metadata. It never replays setup or
+attachment. All cleanup releases, including reconnection and negotiation, share
+one `timeout_ms` budget. Failed cleanup leaves lease expiry as the fallback; close
+still consumes the handle and cannot be retried.
 
 Call `{"operation":"stop"}` on normal completion; success returns
 `{"active":false}`. Closing the handle also attempts release. No autonomous
@@ -414,7 +509,26 @@ The optional C++17 [wrapper](../crates/knightbus-ffi/include/knightbus.hpp) prov
 `knightbus::sdk::client` with absolute-path loading, ABI/facade negotiation,
 exception-safe buffer ownership, and synchronous cancellation. It has no Qt or JSON
 library dependency; applications encode requests and decode returned UTF-8 JSON.
-The library remains resident for Rust thread-local cleanup. Distribute both
+Calls on one handle must be serialized, but the handle may move between threads
+between calls. The ordinary `tests/sdk-client/run.py` regression compiles and runs
+both the C example and C++ wrapper against an isolated daemon; on Windows use a
+Visual Studio developer prompt with MSVC or clang-cl. The library remains resident
+for Rust thread-local cleanup. Distribute both
 `knightbus.h` and `knightbus.hpp` when supplying SDK headers. Raw and activity SDK
 service calls are paced centrally against the IPC request limit; applications
 should not add fixed sleeps or automatically retry failed mutations.
+
+Discovery addresses and names are unverified hints. `check_import` authenticates
+both supplied endpoints against the exact enrolled fingerprint, without selecting
+a runtime or capturing a device. A successful `import` alone does not establish
+that identity. The desktop tries bounded discovered alternatives and the saved
+address, and saves discovered addresses only after `check_import` succeeds.
+Advertised names are not promoted to trusted names by that check. Explicit manual
+addresses bypass discovery, including when the hint set is full.
+
+Standalone processes accept `KNIGHTBUS_LOG=debug` before launch to include
+operation failure phases and numeric OS/native codes. These local records omit
+error descriptions, peer certificates, PINs, private keys and USB payloads; public
+error codes are unchanged. Embedded users can enable the `knightbus::operation`
+logging target through their own logger. Installed privileged launchers retain
+their restricted environment and default logging policy.

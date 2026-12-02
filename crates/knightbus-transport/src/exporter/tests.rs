@@ -754,3 +754,239 @@ fn native_claim_denial_returns_a_standard_import_rejection_before_disconnect() {
     assert_eq!(task.join().unwrap(), Err(Error::Denied));
     assert_eq!(claims.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn exhausted_bytes_reject_submit_preserve_iso_and_process_following_unlink() {
+    use crate::exporter::Wire;
+    use std::time::Instant;
+    const WAIT: Duration = Duration::from_secs(3);
+    const PAYLOAD: usize = 128 * 1024;
+    for (iso, direction, bytes_exhausted) in [
+        (false, Direction::Out, true),
+        (true, Direction::Out, true),
+        (false, Direction::In, false),
+        (true, Direction::In, false),
+    ] {
+        let mut config = Config::default();
+        if !bytes_exhausted {
+            config.resources.requests = 1;
+        }
+        let mut engine = Engine::new(Mono::default(), config, 1, |_| {
+            Ok(Mock {
+                fail_claim: None,
+                pending: VecDeque::new(),
+                cancelled: None,
+                claims: Arc::new(AtomicUsize::new(0)),
+            })
+        })
+        .unwrap();
+        engine.register(device()).unwrap();
+        engine
+            .execute(
+                Caller {
+                    administrator: true,
+                    ..CALLER
+                },
+                Command::Authorize {
+                    device: KEY,
+                    peer: CALLER.peer,
+                    allow: true,
+                },
+                u64::MAX,
+            )
+            .unwrap();
+        let Reply::Session(session) = engine
+            .execute(CALLER, Command::Attach(vec![KEY]), u64::MAX)
+            .unwrap()
+        else {
+            panic!()
+        };
+        engine.tick();
+        let pending = Transfer::new(&engine.budget(), header(1, 3, Direction::In), &[]).unwrap();
+        engine
+            .submit(CALLER, session.id, pending, u64::MAX)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut wire = Wire::new(
+            crate::Stream::insecure_loopback(socket).unwrap(),
+            engine.budget(),
+        )
+        .unwrap();
+        let budget = engine.budget();
+        // Exercise both failed decoder creation and admission failure after
+        // the inline decoder was charged but before its header allocation.
+        let spare = if iso { size_of::<IncomingDecoder>() } else { 0 };
+        let occupied = bytes_exhausted.then(|| {
+            budget
+                .reserve_memory(config.resources.bytes - budget.usage().bytes - spare)
+                .unwrap()
+        });
+        let mut rejected = header(2, if iso { 5 } else { 1 }, direction);
+        rejected.transfer_buffer_length = PAYLOAD as u32;
+        rejected.number_of_packets = if iso { 2 } else { 0 };
+        let packets = if iso {
+            vec![
+                usbip::IsoPacket {
+                    offset: 0,
+                    length: 4,
+                    actual_length: 0,
+                    status: 0,
+                },
+                usbip::IsoPacket {
+                    offset: 8,
+                    length: 4,
+                    actual_length: 0,
+                    status: usbip::status::NOT_ACCESSED,
+                },
+            ]
+        } else {
+            vec![]
+        };
+        send(
+            &mut peer,
+            &Message::Submit(rejected.with_payload(
+                if direction == Direction::Out {
+                    vec![0; PAYLOAD]
+                } else {
+                    vec![]
+                },
+                packets.clone(),
+            )),
+        );
+        send(
+            &mut peer,
+            &Message::Unlink {
+                seqnum: 3,
+                device_id: rejected.device_id,
+                target_seqnum: 1,
+            },
+        );
+        let end = Instant::now() + WAIT;
+        while !wire
+            .receive_request(&mut engine, CALLER, session.id, rejected.device_id)
+            .unwrap()
+        {
+            assert!(Instant::now() < end);
+        }
+        while !wire.connection.writable() {
+            wire.connection.flush().unwrap();
+            assert!(Instant::now() < end);
+        }
+        let Message::ReturnSubmit(reply) =
+            read(&mut peer, Context::Replies(Some((&rejected).into())))
+        else {
+            panic!()
+        };
+        assert_eq!(reply.status, usbip::status::NO_MEMORY);
+        assert_eq!(reply.actual_length, 0);
+        assert_eq!(reply.iso_packets.len(), packets.len());
+        for (returned, original) in reply.iso_packets.iter().zip(&packets) {
+            assert_eq!(
+                (returned.offset, returned.length),
+                (original.offset, original.length)
+            );
+            assert_eq!(returned.status, usbip::status::NO_MEMORY);
+        }
+        while !wire
+            .receive_request(&mut engine, CALLER, session.id, rejected.device_id)
+            .unwrap()
+        {
+            assert!(Instant::now() < end);
+        }
+        engine.tick();
+        assert!(
+            wire.send_completion(&mut engine, CALLER, session.id)
+                .unwrap()
+        );
+        while !wire.connection.writable() {
+            wire.connection.flush().unwrap();
+            assert!(Instant::now() < end);
+        }
+        assert_eq!(
+            read(&mut peer, Context::Replies(None)),
+            Message::ReturnUnlink {
+                seqnum: 3,
+                status: usbip::status::CONNECTION_RESET
+            }
+        );
+        assert!(matches!(
+            engine
+                .execute(CALLER, Command::Status(session.id), u64::MAX)
+                .unwrap(),
+            Reply::Session(Session {
+                state: SessionState::Active,
+                ..
+            })
+        ));
+        drop(occupied);
+        let completed = header(4, 2, Direction::In);
+        send(
+            &mut peer,
+            &Message::Submit(completed.with_payload(vec![], vec![])),
+        );
+        while !wire
+            .receive_request(&mut engine, CALLER, session.id, completed.device_id)
+            .unwrap()
+        {
+            assert!(Instant::now() < end);
+        }
+        engine.tick();
+        let held = budget
+            .reserve_memory(config.resources.bytes - budget.usage().bytes)
+            .unwrap();
+        assert!(
+            !wire
+                .send_completion(&mut engine, CALLER, session.id)
+                .unwrap()
+        );
+        assert!(wire.pending_completion.is_some());
+        send(
+            &mut peer,
+            &Message::Unlink {
+                seqnum: 5,
+                device_id: completed.device_id,
+                target_seqnum: 4,
+            },
+        );
+        while !wire
+            .receive_request(&mut engine, CALLER, session.id, completed.device_id)
+            .unwrap()
+        {
+            assert!(Instant::now() < end);
+        }
+        while !wire.connection.writable() {
+            wire.connection.flush().unwrap();
+            assert!(Instant::now() < end);
+        }
+        assert_eq!(
+            read(&mut peer, Context::Replies(None)),
+            Message::ReturnUnlink {
+                seqnum: 5,
+                status: 0
+            }
+        );
+        drop(held);
+        assert!(
+            wire.send_completion(&mut engine, CALLER, session.id)
+                .unwrap()
+        );
+        while !wire.connection.writable() {
+            wire.connection.flush().unwrap();
+            assert!(Instant::now() < end);
+        }
+        let Message::ReturnSubmit(reply) =
+            read(&mut peer, Context::Replies(Some((&completed).into())))
+        else {
+            panic!()
+        };
+        assert_eq!(reply.data, [0x5a; 4]);
+        assert!(wire.pending_completion.is_none());
+
+        engine.disconnect(session.id).unwrap();
+        engine.tick();
+        drop(wire);
+    }
+}

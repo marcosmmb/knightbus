@@ -161,6 +161,17 @@ fn start(directory: &Path, daemon: &Path, child: &mut Option<Child>) -> Result<V
         std::thread::sleep(CONTROL_POLL_INTERVAL);
     }
 }
+#[cfg(target_os = "macos")]
+pub(crate) fn restore(directory: &Path, daemon: &Path) -> Result<(), String> {
+    let mut child = None;
+    let result = start(directory, daemon, &mut child).map(|_| ());
+    if let Some(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    result
+}
 #[tauri::command]
 pub async fn start_service(
     app: tauri::AppHandle,
@@ -312,7 +323,13 @@ mod tests {
         let directory = directory();
         let listener = Listener::bind(&endpoint(&directory))
             .unwrap_or_else(|error| panic!("Bind {}: {error:?}", endpoint(&directory).display()));
-        let service = Arc::new(Service::open(&directory.join("identity")).unwrap());
+        let service = Arc::new(
+            Service::open_with_protection(
+                &directory.join("identity"),
+                knightbus_sdk::service::IdentityProtection::OwnerOnly,
+            )
+            .unwrap(),
+        );
         let running = service.clone();
         let worker = thread::spawn(move || running.serve(&listener));
         let reply = start(&directory, &directory.join("missing"), &mut None).unwrap();

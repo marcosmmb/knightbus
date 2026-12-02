@@ -3,6 +3,7 @@
 //! Drive [`Engine::tick`] with an injected monotonic clock. Backend methods are
 //! nonblocking polls. Device workers own scheduling and retirement; native
 //! drivers supply OS operations. No socket, platform FFI or async runtime lives here.
+#![forbid(unsafe_code)]
 mod backend;
 /// Product build version, independent of the control protocol and C ABI versions.
 /// Development builds append the Git short hash; official releases omit it.

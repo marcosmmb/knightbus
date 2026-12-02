@@ -1,4 +1,5 @@
 //! Authenticated sessions, peer liveness and shared exporter hosting.
+#![forbid(unsafe_code)]
 use crate::{
     Stream,
     control::{Framed, Message, Rate, TICKET_BYTES, TIMEOUT},
@@ -21,16 +22,20 @@ const MAX_CONNECTIONS: usize = 32;
 // Bound listener work independently from the number of active forwarding workers.
 const ACCEPT_BATCH: usize = 16;
 const MANAGEMENT_RESERVE: usize = 2;
+// Only ticket-backed waiting connections may occupy workers; one per peer
+// preserves room for another enrolled peer while a sender withholds its ticket.
+const MAX_WAITING_USB: usize = 8;
+const MAX_WAITING_USB_PER_PEER: usize = 1;
 const MAX_LINKS_PER_PEER: usize = MAX_PEER_CONTROL_LINKS;
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
 const MAX_AUDIT: usize = 256;
+const SECURITY_AUDIT_RESERVE: usize = 64;
 const MAX_EVENTS: usize = 64;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_UNGRANTED_LINKS: usize = 1;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
-const CLEANUP_INTERVAL: Duration = Duration::from_millis(1);
 const USB_LISTENER: mio::Token = mio::Token(0);
 const CONTROL_LISTENER: mio::Token = mio::Token(1);
 const LISTENER_COUNT: usize = 2;
@@ -39,12 +44,14 @@ const LISTENER_EVENTS: usize = 4;
 pub(crate) struct Lease {
     last: Mutex<Instant>,
     open: AtomicBool,
+    wake: Mutex<Option<Arc<mio::Waker>>>,
 }
 impl Lease {
     fn new() -> Self {
         Self {
             last: Mutex::new(Instant::now()),
             open: AtomicBool::new(true),
+            wake: Mutex::new(None),
         }
     }
     pub fn check(&self) -> Result<()> {
@@ -63,6 +70,23 @@ impl Lease {
     }
     fn close(&self) {
         self.open.store(false, Ordering::Release);
+        if let Ok(wake) = self.wake.lock()
+            && let Some(wake) = &*wake
+        {
+            let _ = wake.wake();
+        }
+    }
+}
+impl Wake for Lease {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Ok(wake) = self.wake.lock()
+            && let Some(wake) = &*wake
+        {
+            let _ = wake.wake();
+        }
     }
 }
 #[derive(Default)]
@@ -91,11 +115,74 @@ struct Link {
     lease: Arc<Lease>,
 }
 struct State {
-    peers: Peers,
+    peers: Arc<Peers>,
+    waiting_usb: BTreeMap<PeerId, usize>,
     links: BTreeMap<u64, Link>,
     next: u64,
 }
+struct UsbAdmission<'a> {
+    state: &'a Mutex<State>,
+    peer: PeerId,
+}
+impl Drop for UsbAdmission<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(count) = state.waiting_usb.get_mut(&self.peer)
+        {
+            *count -= 1;
+            if *count == 0 {
+                state.waiting_usb.remove(&self.peer);
+            }
+        }
+    }
+}
 impl State {
+    fn enforce_link_limits(&mut self, mut granted: impl FnMut(PeerId) -> bool) {
+        let mut retained = BTreeMap::<PeerId, usize>::new();
+        self.links.retain(|_, link| {
+            let count = retained.entry(link.peer).or_default();
+            let limit = if granted(link.peer) {
+                MAX_LINKS_PER_PEER
+            } else {
+                MAX_UNGRANTED_LINKS
+            };
+            if *count >= limit || link.lease.check().is_err() {
+                link.ticket = None;
+                link.lease.close();
+                false
+            } else {
+                *count += 1;
+                true
+            }
+        });
+    }
+    fn reserve_usb(&mut self, peer: PeerId) -> Result<()> {
+        if !self.peers.contains(peer) {
+            return Err(Error::Denied);
+        }
+        let waiting = self.waiting_usb.get(&peer).copied().unwrap_or(0);
+        let tickets = self
+            .links
+            .values()
+            .filter(|link| {
+                link.peer == peer
+                    && link.ticket.is_some()
+                    && link.issued.elapsed() < TIMEOUT
+                    && link.lease.check().is_ok()
+            })
+            .count();
+        if waiting >= tickets {
+            return Err(Error::Denied);
+        }
+        if waiting >= MAX_WAITING_USB_PER_PEER
+            || self.waiting_usb.values().sum::<usize>() >= MAX_WAITING_USB
+        {
+            return Err(Error::Exhausted);
+        }
+        self.waiting_usb.insert(peer, waiting + 1);
+        Ok(())
+    }
+
     fn open_link(
         &mut self,
         peer: PeerId,
@@ -172,7 +259,7 @@ pub struct Audit {
     pub error: Option<Error>,
 }
 /// One authoritative engine shared by management and USB connections.
-/// Native callbacks wake the housekeeping owner, which notifies affected sessions.
+/// Native callbacks wake a dedicated engine scheduler, which notifies affected sessions.
 pub struct Host<B, C> {
     engine: Mutex<Engine<B, C>>,
     peer_budgets: Mutex<BTreeMap<PeerId, Budget>>,
@@ -182,6 +269,7 @@ pub struct Host<B, C> {
     audit: Mutex<std::collections::VecDeque<Audit>>,
     anonymous_failures: AtomicU64,
     audit_overflow: AtomicBool,
+    audit_dropped: AtomicU64,
     stop: knightbus_ipc::local::Cancellation,
 }
 impl<B: ExporterBackend, C: Clock> Host<B, C> {
@@ -194,7 +282,8 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             peer_budgets: Mutex::new(BTreeMap::new()),
             identity,
             state: Mutex::new(State {
-                peers,
+                peers: Arc::new(peers),
+                waiting_usb: BTreeMap::new(),
                 links: BTreeMap::new(),
                 next: 0,
             }),
@@ -202,14 +291,29 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             audit: Mutex::new(std::collections::VecDeque::new()),
             anonymous_failures: AtomicU64::new(0),
             audit_overflow: AtomicBool::new(false),
+            audit_dropped: AtomicU64::new(0),
             stop: Default::default(),
         }
     }
     fn record(&self, kind: AuditKind, peer: Option<PeerId>, error: Option<Error>) {
         if let Ok(mut queue) = self.audit.lock() {
-            if queue.len() >= MAX_AUDIT {
+            let telemetry = |kind| {
+                matches!(
+                    kind,
+                    AuditKind::Connected | AuditKind::Disconnected | AuditKind::DataConnected
+                )
+            };
+            let full = queue.len() >= MAX_AUDIT;
+            if full || (telemetry(kind) && queue.len() >= MAX_AUDIT - SECURITY_AUDIT_RESERVE) {
                 self.audit_overflow.store(true, Ordering::Release);
-                return;
+                self.audit_dropped.fetch_add(1, Ordering::Relaxed);
+                if !telemetry(kind)
+                    && let Some(index) = queue.iter().position(|record| telemetry(record.kind))
+                {
+                    queue.remove(index);
+                } else {
+                    return;
+                }
             }
             queue.push_back(Audit { kind, peer, error });
         }
@@ -227,32 +331,34 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
                 })
         })
     }
+    /// Total audit records discarded or displaced since host creation.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped.load(Ordering::Relaxed)
+    }
     /// Failed anonymous admissions, kept separately from security audit records.
     pub fn anonymous_failures(&self) -> u64 {
         self.anonymous_failures.load(Ordering::Relaxed)
     }
     /// Enroll an explicitly confirmed public certificate. Device access stays denied.
     pub fn pair(&self, certificate: Vec<u8>, confirmed: PeerId) -> Result<()> {
-        self.state
-            .lock()
-            .map_err(|_| Error::Internal)?
-            .peers
-            .pair(certificate, confirmed)?;
+        let mut state = self.state.lock().map_err(|_| Error::Internal)?;
+        Arc::make_mut(&mut state.peers).pair(certificate, confirmed)?;
+        drop(state);
         self.record(AuditKind::Paired, Some(confirmed), None);
         Ok(())
     }
     /// Revoke trust and end every live control/data connection for this peer.
     pub fn revoke(&self, peer: PeerId) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Internal)?;
-        state.peers.revoke(peer);
-        self.peer_budgets
-            .lock()
-            .map_err(|_| Error::Internal)?
-            .remove(&peer);
+        Arc::make_mut(&mut state.peers).revoke(peer);
         for link in state.links.values().filter(|link| link.peer == peer) {
             link.lease.close();
         }
         drop(state);
+        self.peer_budgets
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .remove(&peer);
         self.engine
             .lock()
             .map_err(|_| Error::Internal)?
@@ -337,7 +443,9 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         for peer in peers.identities().filter(|p| !state.peers.contains(*p)) {
             self.record(AuditKind::Paired, Some(peer), None);
         }
-        state.peers = peers;
+        if *state.peers != peers {
+            state.peers = Arc::new(peers);
+        }
         Ok(())
     }
     /// Stop admission and drain all native ownership. Idempotent.
@@ -398,16 +506,23 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
         &self,
         stream: Stream,
         caller: Caller,
-        lease: &Lease,
+        lease: &Arc<Lease>,
         ticket: [u8; TICKET_BYTES],
     ) -> Result<()> {
         let mut wire = Framed::new(stream)?;
+        *lease.wake.lock().map_err(|_| Error::Internal)? = Some(wire.waker()?);
         let Reply::Subscription(subscription) =
             self.execute(caller, Command::Subscribe, u64::MAX)?
         else {
             return Err(Error::Internal);
         };
-        let result = self.control_messages(&mut wire, caller, lease, ticket, subscription);
+        let result = (|| {
+            self.engine
+                .lock()
+                .map_err(|_| Error::Internal)?
+                .set_subscription_waker(caller, subscription, Some(Waker::from(lease.clone())))?;
+            self.control_messages(&mut wire, caller, lease, ticket, subscription)
+        })();
         let _ = self.execute(caller, Command::Unsubscribe(subscription), u64::MAX);
         result
     }
@@ -454,7 +569,17 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             }
         }
     }
-    fn usb(&self, stream: Stream) -> Result<()> {
+    fn admit_usb(&self, peer: PeerId) -> Result<UsbAdmission<'_>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .reserve_usb(peer)?;
+        Ok(UsbAdmission {
+            state: &self.state,
+            peer,
+        })
+    }
+    fn usb(&self, stream: Stream, admission: UsbAdmission<'_>) -> Result<()> {
         let caller = stream.caller().ok_or(Error::Denied)?;
         let mut wire = Framed::new(stream)?;
         let ticket = wire.receive(TIMEOUT)?.ok_or(Error::Deadline)?;
@@ -463,6 +588,7 @@ impl<B: ExporterBackend, C: Clock> Host<B, C> {
             .lock()
             .map_err(|_| Error::Internal)?
             .consume_ticket(caller.peer, &ticket)?;
+        drop(admission);
         self.record(AuditKind::DataConnected, Some(caller.peer), None);
         let budget = {
             let mut budgets = self.peer_budgets.lock().map_err(|_| Error::Internal)?;
@@ -493,11 +619,6 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
         store: Option<&crate::security::Store>,
     ) -> Result<()> {
         let mut listeners = Listeners::new(usb, control)?;
-        const ENGINE_WAKE: mio::Token = mio::Token(3);
-        *self.wakes.0.lock().map_err(|_| Error::Internal)? = Some(Arc::new(
-            mio::Waker::new(listeners.poll.registry(), ENGINE_WAKE)
-                .map_err(|_| Error::Unavailable)?,
-        ));
         let result = std::thread::scope(|scope| -> Result<()> {
             struct StopOnExit<'a, B: ExporterBackend, C: Clock>(&'a Host<B, C>);
             impl<B: ExporterBackend, C: Clock> Drop for StopOnExit<'_, B, C> {
@@ -506,9 +627,30 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                 }
             }
             let _stop = StopOnExit(self);
+            let scheduler = std::thread::Builder::new()
+                .name("usb-engine".into())
+                .spawn_scoped(scope, || {
+                    let result = self.drive_engine();
+                    if result.is_err() {
+                        self.shutdown();
+                    }
+                    result
+                })
+                .map_err(|_| Error::Unavailable)?;
+            if let Some(management) = management {
+                std::thread::Builder::new()
+                    .name("usb-management".into())
+                    .spawn_scoped(scope, || {
+                        if self.serve_management(management).is_err() {
+                            self.shutdown();
+                        }
+                    })
+                    .map_err(|_| Error::Unavailable)?;
+            }
             let mut workers = Vec::new();
             let mut handshakes = crate::admission::Handshakes::default();
             let mut refreshed = None::<Instant>;
+            let mut config_retry = None::<Instant>;
             while !self.stop.is_cancelled() {
                 workers
                     .retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
@@ -520,28 +662,34 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                             "trust reload failed; retaining current peers: {error:?}"
                         );
                     }
+                    // Engine -> state is the policy lock order; revoke releases
+                    // state before touching peer budgets or the engine.
+                    let engine = self.engine.lock().map_err(|_| Error::Internal)?;
+                    self.state
+                        .lock()
+                        .map_err(|_| Error::Internal)?
+                        .enforce_link_limits(|peer| engine.has_grants(peer));
                     refreshed = Some(Instant::now());
                 }
-                if let Some(management) = management
-                    && workers.len() < MAX_CONNECTIONS
-                    && let Ok(Some(connection)) = management.try_accept()
-                {
-                    workers.push(scope.spawn(move || {
-                        let _ = connection.serve(&self.stop, |caller, command, deadline| {
-                            self.execute(caller, command, deadline)
-                        });
-                    }));
-                }
-                // Tick leases even when no socket is active.
-                self.engine.lock().map_err(|_| Error::Internal)?.tick();
-                let capacity = (MAX_CONNECTIONS - MANAGEMENT_RESERVE).saturating_sub(workers.len());
                 let peers = self
                     .state
                     .lock()
                     .map_err(|_| Error::Internal)?
                     .peers
                     .clone();
-                handshakes.refresh(&self.identity, &peers)?;
+                if config_retry.is_none_or(|retry| Instant::now() >= retry) {
+                    match handshakes.refresh(&self.identity, &peers) {
+                        Ok(()) => config_retry = None,
+                        Err(error) => {
+                            knightbus_core::diagnostics::warn!(
+                                "TLS refresh failed; retaining last valid configuration: {error:?}"
+                            );
+                            config_retry = Some(Instant::now() + HOUSEKEEPING);
+                        }
+                    }
+                }
+                // Post-handshake verification below always uses current peers,
+                // so a retained TLS configuration cannot restore revoked trust.
                 for (channel, stream) in listeners.accept(MAX_CONNECTIONS)? {
                     if handshakes
                         .insert(channel, stream, listeners.poll.registry())
@@ -554,38 +702,105 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                     handshakes.advance(listeners.poll.registry(), &peers);
                 self.anonymous_failures
                     .fetch_add(failures, Ordering::Relaxed);
-                for (channel, stream) in authenticated.into_iter().take(capacity) {
-                    workers.push(scope.spawn(move || {
-                        let _ = match channel {
-                            Channel::Usb => self.usb(stream),
-                            Channel::Control => self.control(stream),
-                        };
-                    }));
+                for (channel, stream) in authenticated {
+                    if workers.len() >= MAX_CONNECTIONS - MANAGEMENT_RESERVE {
+                        break;
+                    }
+                    match channel {
+                        Channel::Usb => {
+                            let Some(caller) = stream.caller() else {
+                                continue;
+                            };
+                            let Ok(admission) = self.admit_usb(caller.peer) else {
+                                continue;
+                            };
+                            workers.push(scope.spawn(move || {
+                                let _ = self.usb(stream, admission);
+                            }));
+                        }
+                        Channel::Control => workers.push(scope.spawn(move || {
+                            let _ = self.control(stream);
+                        })),
+                    }
                 }
             }
             self.shutdown();
-            Ok(())
+            scheduler.join().map_err(|_| Error::Cleanup)?
         });
         self.drain()?;
         result
     }
 
-    fn drain(&self) -> Result<()> {
-        self.shutdown();
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    fn drive_engine(&self) -> Result<()> {
+        const ENGINE_WAKE: mio::Token = mio::Token(0);
+        const ENGINE_EVENTS: usize = 1;
+        let mut poll = mio::Poll::new().map_err(|_| Error::Unavailable)?;
+        *self.wakes.0.lock().map_err(|_| Error::Internal)? = Some(Arc::new(
+            mio::Waker::new(poll.registry(), ENGINE_WAKE).map_err(|_| Error::Unavailable)?,
+        ));
+        let mut events = mio::Events::with_capacity(ENGINE_EVENTS);
+        let mut cleanup = None;
         loop {
+            if self.stop.is_cancelled() {
+                cleanup.get_or_insert_with(|| Instant::now() + CLEANUP_TIMEOUT);
+            }
             let mut engine = self.engine.lock().map_err(|_| Error::Internal)?;
             engine.tick();
-            if engine.shutdown_complete() {
-                break;
+            if cleanup.is_some() && engine.shutdown_complete() {
+                return Ok(());
             }
+            let mut wait = engine
+                .next_wakeup()
+                .unwrap_or(HOUSEKEEPING)
+                .min(HOUSEKEEPING);
             drop(engine);
-            if Instant::now() >= deadline {
-                return Err(Error::Cleanup);
+            if let Some(end) = cleanup {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::Cleanup);
+                }
+                wait = wait.min(remaining);
             }
-            std::thread::sleep(CLEANUP_INTERVAL);
+            if let Err(error) = poll.poll(&mut events, Some(wait))
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(Error::Unavailable);
+            }
         }
-        Ok(())
+    }
+
+    fn drain(&self) -> Result<()> {
+        self.shutdown();
+        // The normal scheduler has retired before this fallback runs. Reuse its
+        // native wake registration and absolute cleanup bound instead of 1 ms sleeps.
+        self.drive_engine()
+    }
+    fn serve_management(&self, listener: &knightbus_ipc::local::Listener) -> Result<()> {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            while !self.stop.is_cancelled() {
+                workers
+                    .retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
+                let connection = match listener.accept_cancelled(&self.stop) {
+                    Ok(Some(connection)) => connection,
+                    Ok(None) => break,
+                    Err(Error::Denied) => continue,
+                    Err(error) => {
+                        self.shutdown();
+                        return Err(error);
+                    }
+                };
+                // Local clients retain reserved capacity independent of network admission.
+                if workers.len() < MANAGEMENT_RESERVE {
+                    workers.push(scope.spawn(move || {
+                        let _ = connection.serve(&self.stop, |caller, command, deadline| {
+                            self.execute(caller, command, deadline)
+                        });
+                    }));
+                }
+            }
+            Ok(())
+        })
     }
 }
 

@@ -25,10 +25,12 @@ struct State {
     parent: Option<Budget>,
     member: Option<usize>,
     shares: std::collections::BTreeMap<usize, Usage>,
+    future_peer: bool,
+    backing: Option<Credit>,
 }
 // Half the aggregate limit is divided equally; the rest can be borrowed by
 // active peers. Existing operations are never revoked when another peer joins.
-const GUARANTEED_SHARE_DIVISOR: usize = 2;
+pub(crate) const GUARANTEED_SHARE_DIVISOR: usize = 2;
 /// Shared admission authority. Cloning shares limits, never creates new credits.
 #[derive(Clone, Debug)]
 pub struct Budget(Arc<Mutex<State>>);
@@ -48,6 +50,8 @@ impl Budget {
             parent: None,
             member: None,
             shares: Default::default(),
+            future_peer: false,
+            backing: None,
         })))
     }
     /// Add an independent admission limit while retaining the aggregate limit.
@@ -59,6 +63,8 @@ impl Budget {
             parent: Some(self.clone()),
             member: None,
             shares: Default::default(),
+            future_peer: false,
+            backing: None,
         })))
     }
     /// Add a per-peer ceiling with an equal reserved share and a shared remainder.
@@ -76,6 +82,20 @@ impl Budget {
         child.0.lock().expect("budget lock").member = Some(member);
         child
     }
+    /// Reserve one additional fair share for a peer that has not registered yet.
+    /// Outstanding ownership is never revoked when membership changes.
+    pub fn fair_sub_budget_with_headroom(&self, limits: ResourceLimits) -> Self {
+        self.0.lock().expect("budget lock").future_peer = true;
+        self.fair_sub_budget(limits)
+    }
+    /// Prepay bounded byte-only control storage. Data exhaustion cannot consume
+    /// this reservation; all storage still counts against this budget's parents.
+    pub fn reserve_control(&self, bytes: usize) -> Result<Self> {
+        let backing = self.reserve(bytes, 0)?;
+        let pool = Self::new(ResourceLimits { bytes, requests: 0 });
+        pool.0.lock().expect("budget lock").backing = Some(backing);
+        Ok(pool)
+    }
     /// Inspect charged live storage and native operations.
     pub fn usage(&self) -> Usage {
         self.0.lock().expect("budget lock").usage
@@ -92,14 +112,18 @@ impl Budget {
         }
     }
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || self
-                .0
-                .lock()
-                .expect("budget lock")
-                .parent
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        let state = self.0.lock().expect("budget lock");
+        state
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.same(other))
+            || state
+                .backing
                 .as_ref()
-                .is_some_and(|p| p.same(other))
+                .is_some_and(|backing| backing.budget.same(other))
     }
     pub(crate) fn reserve(&self, bytes: usize, requests: usize) -> Result<Credit> {
         self.reserve_for(bytes, requests, None)
@@ -116,13 +140,17 @@ impl Budget {
             return Err(Error::Exhausted);
         }
         if let Some(member) = member {
-            let count = s.shares.len();
+            let count = s.shares.len() + usize::from(s.future_peer);
             let guaranteed = Usage {
                 bytes: s.limits.bytes / count / GUARANTEED_SHARE_DIVISOR,
                 requests: s.limits.requests / count / GUARANTEED_SHARE_DIVISOR,
             };
             let reserved = s.shares.iter().filter(|(id, _)| **id != member).fold(
-                Usage::default(),
+                if s.future_peer {
+                    guaranteed
+                } else {
+                    Usage::default()
+                },
                 |mut total, (_, usage)| {
                     total.bytes += guaranteed.bytes.saturating_sub(usage.bytes);
                     total.requests += guaranteed.requests.saturating_sub(usage.requests);
@@ -320,7 +348,31 @@ impl Budget {
     ) -> Result<IncomingDecoder> {
         Ok(IncomingDecoder {
             decoder: crate::usbip::Decoder::new(context, limits),
+            admission_failed: false,
             credit: Some(self.reserve(std::mem::size_of::<IncomingDecoder>(), 0)?),
+        })
+    }
+    /// Build a rejected request owner after its payload has been discarded.
+    /// ISO identity is still validated and charged; this can never become native work.
+    pub fn rejected_submit(
+        &self,
+        header: crate::usbip::SubmitHeader,
+        packets: &[u8],
+    ) -> Result<DecodedMessage> {
+        if packets.len()
+            != header.number_of_packets.max(0) as usize * crate::usbip::ISO_PACKET_BYTES
+        {
+            return Err(Error::Invalid);
+        }
+        let mut credit = self.reserve(size_of::<DecodedMessage>(), 0)?;
+        let packets = crate::usbip::submit_iso(packets, header.transfer_buffer_length, &mut |n| {
+            admit(&mut credit, n)
+        })
+        .map_err(|_| Error::Invalid)?;
+        Ok(DecodedMessage {
+            message: crate::usbip::Message::Submit(header.with_payload(Vec::new(), packets)),
+            credit,
+            rejected: true,
         })
     }
     /// Encode to an owned, charged transport buffer. The source message's storage
@@ -362,10 +414,39 @@ impl Credit {
 /// Charges conservatively include temporary/reallocation storage until the decoded
 /// owner is consumed or dropped. Drop this object after a fatal decoding error.
 pub struct IncomingDecoder {
+    admission_failed: bool,
     decoder: crate::usbip::Decoder,
     credit: Option<Credit>,
 }
 impl IncomingDecoder {
+    /// Consumed bytes, including progress before an allocation failure.
+    pub fn received_len(&self) -> usize {
+        self.decoder.received_len()
+    }
+    /// Validated rejection framing, only after aggregate admission failed.
+    pub fn rejected_submit(&self) -> Option<(crate::usbip::SubmitHeader, usize)> {
+        self.admission_failed
+            .then(|| self.decoder.rejected_submit())
+            .flatten()
+    }
+    /// Retained body bytes, used to preserve ISO identity during resource rejection.
+    pub fn transfer_body(&self) -> &[u8] {
+        self.decoder.transfer_body()
+    }
+    /// Move a partial request header to prepaid control admission after exhaustion.
+    /// The old allocation stays charged until replacement credit is established.
+    pub fn retry_header(&mut self, control: &Budget) -> Result<bool> {
+        if !self.admission_failed {
+            return Ok(false);
+        }
+        let credit = control.reserve(size_of::<Self>() + self.decoder.allocated_capacity(), 0)?;
+        if !self.decoder.retry_header_admission() {
+            return Ok(false);
+        }
+        self.credit = Some(credit);
+        self.admission_failed = false;
+        Ok(true)
+    }
     /// Whether direct reads can fill a validated transfer body.
     pub fn has_transfer_body(&self) -> bool {
         self.decoder.has_transfer_body()
@@ -383,14 +464,24 @@ impl IncomingDecoder {
                 crate::usbip::Error::Poisoned,
             )
         })?;
-        let (used, message) = self
-            .decoder
-            .read_with(maximum, &mut |n| admit(credit, n), read)?;
+        let mut failed = false;
+        let result = self.decoder.read_with(
+            maximum,
+            &mut |n| {
+                let result = admit(credit, n);
+                failed |= result.is_err();
+                result
+            },
+            read,
+        );
+        self.admission_failed = failed;
+        let (used, message) = result?;
         Ok((
             used,
             message.map(|message| DecodedMessage {
                 message,
                 credit: self.credit.take().unwrap(),
+                rejected: false,
             }),
         ))
     }
@@ -401,12 +492,20 @@ impl IncomingDecoder {
         input: &[u8],
     ) -> std::result::Result<(usize, Option<DecodedMessage>), crate::usbip::Error> {
         let credit = self.credit.as_mut().ok_or(crate::usbip::Error::Poisoned)?;
-        let (used, message) = self.decoder.push(input, &mut |n| admit(credit, n))?;
+        let mut failed = false;
+        let result = self.decoder.push(input, &mut |n| {
+            let result = admit(credit, n);
+            failed |= result.is_err();
+            result
+        });
+        self.admission_failed = failed;
+        let (used, message) = result?;
         Ok((
             used,
             message.map(|message| DecodedMessage {
                 message,
                 credit: self.credit.take().unwrap(),
+                rejected: false,
             }),
         ))
     }
@@ -418,11 +517,17 @@ impl IncomingDecoder {
 /// Decoded wire message whose allocation credits cannot be detached from storage.
 /// Field order ensures message storage is dropped before its charge.
 pub struct DecodedMessage {
+    rejected: bool,
     message: crate::usbip::Message,
     credit: Credit,
 }
 impl DecodedMessage {
-    /// Inspect validated wire fields without extracting uncharged storage.
+    /// Whether bounded resource rejection discarded this SUBMIT's payload.
+    pub fn is_resource_rejected(&self) -> bool {
+        self.rejected
+    }
+    /// Inspect validated wire metadata without extracting uncharged storage.
+    /// Resource-rejected SUBMITs omit discarded payload; they cannot become transfers.
     pub fn message(&self) -> &crate::usbip::Message {
         &self.message
     }
@@ -431,35 +536,102 @@ impl DecodedMessage {
     /// ISO metadata copies are admitted while the original decoded arrays remain
     /// charged. Unsupported message kinds are rejected and released.
     pub fn into_transfer(self) -> Result<crate::Transfer> {
+        self.into_submit()?.prepare_transfer()
+    }
+    /// Retain correlation and ISO layout across a failed native allocation.
+    pub fn into_submit(self) -> Result<SubmitOwner> {
         let Self {
             message,
-            mut credit,
+            credit,
+            rejected,
         } = self;
-        let submit = match message {
-            crate::usbip::Message::Submit(submit) => submit,
-            other => {
-                drop(other);
-                return Err(Error::Invalid);
-            }
+        let crate::usbip::Message::Submit(submit) = message else {
+            return Err(Error::Invalid);
         };
         let (header, data, layout) = submit.into_parts();
-        let budget = credit.budget.clone();
-        if header.direction == crate::usbip::Direction::Out {
-            let charge = credit.split(data.capacity());
+        Ok(SubmitOwner {
+            header,
+            data: Some(data),
+            layout,
+            credit,
+            rejected,
+        })
+    }
+}
+/// Charged request metadata retained until native admission or an error reply.
+pub struct SubmitOwner {
+    header: crate::usbip::SubmitHeader,
+    data: Option<Vec<u8>>,
+    layout: Vec<crate::usbip::IsoPacket>,
+    credit: Credit,
+    rejected: bool,
+}
+impl SubmitOwner {
+    /// Original request metadata.
+    pub fn header(&self) -> &crate::usbip::SubmitHeader {
+        &self.header
+    }
+    /// Validated original ISO ranges.
+    pub fn layout(&self) -> &[crate::usbip::IsoPacket] {
+        &self.layout
+    }
+    /// Attempt native allocation once, retaining metadata even on failure.
+    pub fn prepare_transfer(&mut self) -> Result<crate::Transfer> {
+        let data = self.data.take().ok_or(Error::State)?;
+        if self.rejected {
+            return Err(Error::Exhausted);
+        }
+        let budget = self.credit.budget.clone();
+        let result = if self.header.direction == crate::usbip::Direction::Out {
+            let charge = self.credit.split(data.capacity());
             let buffer = Buffer {
                 bytes: data,
                 _credit: charge,
             };
-            crate::Transfer::from_buffer(&budget, header, &layout, buffer)
+            crate::Transfer::from_buffer(&budget, self.header, &self.layout, buffer)
         } else {
-            crate::Transfer::new(&budget, header, &layout)
-        }
+            crate::Transfer::new(&budget, self.header, &self.layout)
+        };
+        // Only the retained layout remains live here. Return conservative decoder
+        // overlap charges before encoding a response from the control reserve.
+        self.credit.keep_bytes(
+            size_of::<Self>() + self.layout.capacity() * size_of::<crate::usbip::IsoPacket>(),
+        )?;
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_peers_keep_headroom_for_requests_bytes_and_control() {
+        let limits = ResourceLimits {
+            bytes: 8192,
+            requests: 256,
+        };
+        for peers in [2, 6] {
+            let root = Budget::new(limits);
+            let children: Vec<_> = (0..peers)
+                .map(|_| root.fair_sub_budget_with_headroom(limits))
+                .collect();
+            let mut owners = vec![];
+            for child in &children {
+                while let Ok(credit) = child.reserve(1, 1) {
+                    owners.push(credit);
+                }
+            }
+            let late = root.fair_sub_budget_with_headroom(limits);
+            let request = late.reserve(1, 1).unwrap();
+            let control = root.reserve_control(128).unwrap();
+            let held = root.reserve(limits.bytes - root.usage().bytes, 0).unwrap();
+            let reply = control.buffer(64).unwrap();
+            assert!(root.reserve(1, 0).is_err());
+            drop((held, reply, control, request, late, owners, children));
+            assert_eq!(root.usage(), Usage::default());
+        }
+    }
+
     #[test]
     fn peer_join_does_not_block_reply_bytes_or_unchanged_resource_usage() {
         let limits = ResourceLimits {

@@ -1,7 +1,5 @@
 """Run both real native hosts over the CI overlay network."""
 import argparse
-from http import HTTPStatus
-import http.server
 import ipaddress
 import json
 import os
@@ -11,16 +9,17 @@ import sys
 import threading
 import time
 import urllib.request
+import urllib.parse
 import urllib.error
 
 from native_host import NativeHost
+from coordination import Coordination, Server, TAILNET, authorization
 
 HTTP_PORT = 39472
 READY_SECONDS = 60
 PEER_SECONDS = 600
 REQUEST_SECONDS = 60
 POLL_SECONDS = 2
-MAX_BODY_BYTES = 1024 * 1024
 REQUIRED = frozenset({
     "hosted_windows_signed_controller_ready",
     "fresh_identities_paired_in_both_real_hosts",
@@ -38,68 +37,22 @@ REQUIRED = frozenset({
 
 def host(root):
     address = str(ipaddress.IPv4Address(os.environ["TAILSCALE_IP"]))
+    credential = authorization()
+    if ipaddress.ip_address(address) not in TAILNET:
+        raise ValueError("Native CI must bind its overlay address")
     native = NativeHost(root, address, address)
-    completed = threading.Event()
     result = {"passed": False, "error": "Windows peer did not complete", "assertions": []}
     server = None
     try:
         config = native.start()
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def reply(self, value, status=HTTPStatus.OK):
-                data = json.dumps(value).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def do_GET(self):
-                if self.path == "/config":
-                    self.reply(config)
-                else:
-                    self.reply({"error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
-
-            def do_POST(self):
-                nonlocal result
-                try:
-                    self.connection.settimeout(REQUEST_SECONDS)
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= MAX_BODY_BYTES:
-                        raise ValueError("Invalid request size")
-                    incoming = json.loads(self.rfile.read(length).decode("utf-8-sig"))
-                    if self.path == "/enroll":
-                        self.reply(native.enroll(incoming))
-                    elif self.path == "/result":
-                        result = incoming
-                        checks = result.get("assertions")
-                        if not isinstance(checks, list) or not all(isinstance(check, str) for check in checks):
-                            raise ValueError("Assertion report must be an array of strings")
-                        missing = REQUIRED.difference(result.get("assertions", []))
-                        result["passed"] = result.get("passed") is True and not missing
-                        if missing:
-                            result["missing"] = sorted(missing)
-                        try:
-                            native.close()
-                        except Exception as error:
-                            result["passed"] = False
-                            result["cleanup_error"] = str(error)
-                        result["assertions"] = result.get("assertions", []) + native.assertions
-                        self.reply(result)
-                        completed.set()
-                    else:
-                        self.reply({"error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)
-                except Exception as error:
-                    self.reply({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
-                    if self.path == "/result":
-                        result = {"passed": False, "error": str(error), "assertions": native.assertions}
-                        completed.set()
-
-        server = http.server.ThreadingHTTPServer((address, HTTP_PORT), Handler)
+        coordination = Coordination(native, config, credential, REQUIRED)
+        server = Server((address, HTTP_PORT), coordination.handler())
         threading.Thread(target=server.serve_forever, daemon=True).start()
         (root / "endpoint.json").write_text(json.dumps({"url": f"http://{address}:{HTTP_PORT}"}))
-        if not completed.wait(PEER_SECONDS):
+        if not coordination.completed.wait(PEER_SECONDS):
             raise TimeoutError("Windows peer did not complete before deadline")
+        result = coordination.result
     except Exception as error:
         result["passed"] = False
         result["error"] = str(error)
@@ -128,6 +81,7 @@ def start(root):
 
 
 def client(root):
+    credential = authorization()
     deadline = time.monotonic() + PEER_SECONDS
     endpoint = root / "peer"
     artifact = f"native-endpoint-{os.environ['GITHUB_RUN_ATTEMPT']}"
@@ -141,12 +95,16 @@ def client(root):
             raise TimeoutError("macOS endpoint artifact did not arrive")
         time.sleep(POLL_SECONDS)
     url = json.loads((endpoint / "endpoint.json").read_text())["url"]
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "http" or parsed.port != HTTP_PORT or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment or ipaddress.ip_address(parsed.hostname) not in TAILNET:
+        raise ValueError("Invalid native CI overlay endpoint")
+    environment = dict(os.environ, KNIGHTBUS_NATIVE_RUN_AUTH=credential)
     test = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-        str(root / "hosted-windows-test.ps1"), "-HostUrl", url], timeout=PEER_SECONDS)
+        str(root / "hosted-windows-test.ps1"), "-HostUrl", url], timeout=PEER_SECONDS, env=environment)
     result = json.loads((root / "windows-result.json").read_text(encoding="utf-8-sig"))
     result["passed"] = result.get("passed") is True and test.returncode == 0
     request = urllib.request.Request(url + "/result", data=json.dumps(result).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers={"Content-Type": "application/json", "Authorization": credential}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=REQUEST_SECONDS) as response:

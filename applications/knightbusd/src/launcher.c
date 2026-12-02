@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
-#include <sys/resource.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,19 +14,20 @@
 #include <sys/stat.h>
 #include <sysexits.h>
 #include <unistd.h>
+#include "launcher_log.h"
 
 /* Packaging tests verify these fixed paths match knightbus_sdk::macos. */
 #define DAEMON_PATH "/Library/Application Support/KnightBus/knightbusd"
 #define OWNER_PATH "/var/db/knightbus/desktop-user"
 #define STATE_PATH "/var/db/knightbus/identity"
 #define LOG_PATH "/var/db/knightbus/service.log"
+#define LOG_DIRECTORY "/var/db/knightbus"
 #define ENDPOINT_PATH "/var/run/knightbus/control"
 #define MAX_UID_BYTES 10
 #define NON_OWNER_ACCESS 0077
 #define NON_OWNER_WRITE 0022
-#define LOG_MODE 0600
 #define ROOT_UID 0
-/* Bound regular-file output; daemon state records are much smaller than this. */
+/* Each of the current and previous log files is bounded independently. */
 #define MAX_LOG_BYTES (8 * 1024 * 1024)
 #define DECIMAL_BASE 10
 
@@ -101,18 +101,13 @@ int main(int argc, char **argv) {
         if (dup2(input, fd) < 0 || fcntl(fd, F_SETFD, 0) < 0) return EX_OSERR;
     }
     if (input > STDERR_FILENO) close(input);
-    int log = open(LOG_PATH, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, LOG_MODE);
-    if (!trusted_file(log, NON_OWNER_WRITE) || fchmod(log, LOG_MODE)) return EX_CANTCREAT;
-    struct stat info;
-    if (fstat(log, &info) || (info.st_size >= MAX_LOG_BYTES && ftruncate(log, 0))) return EX_CANTCREAT;
-    struct rlimit limit = {MAX_LOG_BYTES, MAX_LOG_BYTES};
-    /* Ignored across exec: reaching the cap must not terminate USB sessions. */
-    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) return EX_OSERR;
-    if (dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) return EX_OSERR;
-    if (log > STDERR_FILENO) close(log);
     if (!close_inherited_files()) return EX_OSERR;
     umask(NON_OWNER_ACCESS);
     if (chdir("/") || setgroups(0, NULL) || setgid(ROOT_UID) || setuid(ROOT_UID)) return EX_NOPERM;
+    int log = log_start(LOG_DIRECTORY, ROOT_UID, MAX_LOG_BYTES);
+    if (log < 0) return EX_CANTCREAT;
+    if (dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) return EX_OSERR;
+    if (log > STDERR_FILENO) close(log);
     char uid[MAX_UID_BYTES + 1];
     snprintf(uid, sizeof(uid), "%u", (unsigned)caller);
     char *const args[] = {DAEMON_PATH, "--desktop-app-user", STATE_PATH, ENDPOINT_PATH, uid, NULL};

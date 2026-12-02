@@ -48,6 +48,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Validate protected coordination credential
+        shell: bash
+        env:
+          KNIGHTBUS_NATIVE_TEST_SEED: ${{ secrets.KNIGHTBUS_NATIVE_TEST_SEED }}
+        run: python -c "import sys; sys.path.insert(0, 'tests/ci'); from coordination import authorization; authorization()"
       - name: Prepare test directory
         shell: bash
         run: |
@@ -128,6 +133,8 @@ jobs:
           tailscale status
       - name: Start real macOS exporter
         if: matrix.role == 'mac'
+        env:
+          KNIGHTBUS_NATIVE_TEST_SEED: ${{ secrets.KNIGHTBUS_NATIVE_TEST_SEED }}
         run: python3 tests/ci/hosted_native.py start
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: matrix.role == 'mac'
@@ -139,6 +146,7 @@ jobs:
         if: matrix.role == 'windows'
         env:
           GH_TOKEN: ${{ github.token }}
+          KNIGHTBUS_NATIVE_TEST_SEED: ${{ secrets.KNIGHTBUS_NATIVE_TEST_SEED }}
         run: python tests/ci/hosted_native.py client
       - name: Verify both native hosts completed
         if: matrix.role == 'mac'

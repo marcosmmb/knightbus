@@ -65,6 +65,15 @@ or timeout does not prove that an OS callback has stopped: storage remains alive
 until native retirement is confirmed. Failed cleanup retains affected resources
 instead of freeing memory the OS may still access.
 
+Peer admission includes retained replies and reserves headroom for a later peer;
+existing native ownership is never revoked to rebalance shares. A late peer may
+still receive a temporary resource error when existing reservations exceed its
+new allowance. Each transport connection prepays bounded control storage. An
+unfunded SUBMIT is discarded within the normal frame deadline, with ISO ranges
+validated and retained for a correlated error reply. This keeps the stream
+synchronized so subsequent cancellation can proceed without closing the session.
+Malformed frames and unauthorized sequence/device references remain fatal.
+
 ## Native adapters
 
 On macOS, the exporter uses IOUSBHost to access the physical device. On Windows,
@@ -84,8 +93,14 @@ a small root-owned setuid launcher with one fixed operation: start the installed
 daemon for the installing account. It rejects other accounts, arbitrary arguments
 and writable executables, and clears inherited environment and file descriptors.
 The app invokes this launcher directly, retaining its user-session identity for
-removable-drive consent. The daemon itself is not setuid. The control socket still
-verifies the root server and the delegated local account. A system launch daemon
+removable-drive consent. The daemon itself is not setuid. The elevated supervisor owns native USB handles and starts a worker as the
+installing user. TLS, pairing, discovery, policy and management run in that worker.
+An inherited, bounded private channel carries validated USB operations to the
+supervisor, which drains native requests before terminating the worker. The
+control socket authenticates the installing account; its fixed root-owned alias
+points to a private directory created for each worker launch. On Windows, the
+supervisor similarly creates a medium-integrity worker with administrator groups
+disabled and privileges removed, retaining native controller ownership itself. A system launch daemon
 has no logged-in user session and cannot request this consent on the app's behalf.
 Closing the UI leaves the helper running. After a reboot or full quit, start the
 helper from the app. Administrator authorization is needed for installation or repair.
@@ -163,6 +178,14 @@ frames. Losing control liveness drains the associated device even if its USB
 socket stays open. Standard USB/IP compatibility connections use filtered
 DEVLIST requests to refresh discovery instead of the separate event channel.
 
+Control heartbeats wait for socket readiness, the next heartbeat, or an explicit
+close wake. Local management admission has its own cancellable accept task, so
+idle network listeners do not delay local commands. Native retirement uses wake
+notifications and lifecycle deadlines, with a bounded retry for incomplete OS
+notifications. Standalone forwarding retains a 10 ms host-check fallback when its
+caller supplies cancellation only as a predicate; this is separate from heartbeat
+and cleanup scheduling.
+
 Connection counts, handshakes, management frames, event queues and transfer
 storage have independent limits. Authentication and management limits do not
 throttle normal USB transfers. A restart uses a fresh host epoch and requires
@@ -170,12 +193,34 @@ new authentication and acquisition; it never resumes stale native handles.
 
 ## Pairing and sharing
 
-Each runner accepts `identity STATE_DIR` to create protected credentials and
-`fingerprint STATE_DIR` to display its public identity. Exchange the generated
+Each runner accepts `identity STATE_DIR` to create account-bound credentials on
+macOS (Keychain) and Windows (DPAPI), and owner-only filesystem credentials on
+Linux, which has no keystore provider. `identity STATE_DIR --owner-only` explicitly
+selects filesystem protection for headless or service contexts. Use
+`fingerprint STATE_DIR` to display the public identity. Exchange the generated
 `certificate.der` files through a trusted channel, confirm the full fingerprints,
 and enroll each side with `pair STATE_DIR CERTIFICATE.der FINGERPRINT`.
 Pairing alone grants no device access. Keep the state directory private; never
 copy `identity.bin` to another computer.
+
+Account-bound creation verifies the sealed key before publishing it and writes no
+plaintext identity file. User-mode companion startup migrates existing plaintext
+identities, publishing and verifying the envelope before removing the plaintext.
+A published envelope is authoritative: decryption failure never falls back to a
+leftover plaintext file. Repeating startup finishes interrupted plaintext removal.
+A failed initialization does not silently replace a partial identity.
+
+`knightbusd --desktop STATE ENDPOINT` uses account-bound storage on macOS user
+sessions and Windows, with an explicit `--identity-protection account|owner-only`
+override for headless deployments. The macOS network worker owns identity storage
+as the installing user and uses that user's Keychain in desktop app context.
+Installation resolves the user identity before elevation and verifies the private
+transfer snapshot under root; supervisor startup transfers validated private records
+to the worker account before launching it.
+Windows DPAPI binds to the scheduled task's account; changing that account requires
+an explicit identity migration, not copying the envelope. Root/headless filesystem
+protection and Linux's owner-only storage do not provide equivalent encryption at
+rest. Neither mode protects against code already executing as its owning account.
 
 The macOS exporter accepts:
 
@@ -218,3 +263,34 @@ and [standalone commands](standalone.md).
 The optional `knightbus-sdk/mdns` feature supplies untrusted address hints only.
 It never changes identity enrollment or device authorization. User configuration
 selects one native role; starting an importer does not automatically attach.
+
+Windows controller mutations share an immutable byte-lock record at the OS-known
+64-bit Program Files root (`KnightBusUsbipAdmission.lock`). Elevated
+administrators and SYSTEM share one lock across accounts; ordinary users cannot
+precreate its namespace. Opening validates the actual file owner and exact
+administrator/SYSTEM ACL, rejects reparse points and hard links, and excludes
+delete sharing. The record remains after shutdown; OS process exit releases the
+lock. Do not remove it while any importer is running. The driver bootstrap uses
+bounded concurrent loopback candidates with separate deadlines and accepts only
+the random import token issued for that attach. Other administrators remain
+inside the machine's trust boundary.
+
+The macOS root launcher sends daemon stdout/stderr to a dedicated pipe reader.
+It retains `service.log` and `service.log.1`, each limited to 8 MiB, under the
+root-owned state directory. Rotation preserves recent output across starts and
+uses one persistent lock record for concurrent launchers. Log files reject
+symlinks, hard links and non-owner access. A busy lock or unavailable log storage
+causes records to be dropped while the pipe continues draining; aggregate dropped
+bytes are reported through the OS log at most once per minute, with a final report
+on shutdown. The launcher imposes no regular-file size limit on identity or other
+daemon writes.
+
+Mass-storage capture holds a scoped Disk Arbitration claim and mount-approval
+callback from before the final unmounted-state check until the USB device and its
+native operations are released. Claims use the physical USB incarnation and exact
+IOMedia registry identities, so a reused BSD disk name does not authorize a
+replacement drive. Every volume must already be cleanly unmounted; capture never
+force-unmounts it. Mount and competing-claim attempts are rejected while the guard
+is held. Synthesized APFS layouts currently fail closed as Unsupported pending
+validation of their complete physical-store mapping; a consent flag cannot bypass
+that check.

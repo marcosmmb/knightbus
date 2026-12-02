@@ -56,9 +56,14 @@ fn library_capture_obeys_budget_before_usb_access() {
         bytes: 0,
         requests: 0,
     });
-    assert!(matches!(
-        Native::open(snapshot, true, budget.clone()),
-        Err(Error::Exhausted)
-    ));
+    let mut storage = snapshot.clone();
+    storage.device.configurations[0].interfaces[0].class.class =
+        knightbus_core::topology::CLASS_MASS_STORAGE;
+    for snapshot in [snapshot, storage] {
+        assert!(matches!(
+            Native::open(snapshot, true, budget.clone()),
+            Err(Error::Exhausted)
+        ));
+    }
     assert_eq!(budget.usage().bytes, 0);
 }
