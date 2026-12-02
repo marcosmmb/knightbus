@@ -10,6 +10,7 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,10 +57,22 @@ def main():
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=Path, default=root / "target/debug")
+    parser.add_argument("--prepare", type=Path, help="Compile Windows clients and stage built binaries for an isolated-account test")
     args = parser.parse_args()
     binaries = args.binaries.resolve()
     suffix = ".exe" if sys.platform == "win32" else ""
     library = binaries / ("knightbus.dll" if suffix else "libknightbus.dylib" if sys.platform == "darwin" else "libknightbus.so")
+    if args.prepare is not None:
+        if not suffix:
+            parser.error("--prepare requires Windows")
+        directory = args.prepare.resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        for language in ("c", "c++"):
+            command, _ = compiler_command(root, directory, binaries, language)
+            subprocess.run(command, check=True, cwd=directory)
+        for name in ("knightbus.exe", "knightbusd.exe", "knightbus.dll"):
+            shutil.copy2(binaries / name, directory / name)
+        return
     # Keep UNIX sockets below the native path limit, including long macOS TMPDIRs.
     with tempfile.TemporaryDirectory(prefix="kb-sdk-", dir=None if suffix else "/tmp") as temporary:
         directory = Path(temporary)
