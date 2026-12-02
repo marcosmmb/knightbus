@@ -504,3 +504,10 @@ that identity. The desktop tries bounded discovered alternatives and the saved
 address, and saves discovered addresses only after `check_import` succeeds.
 Advertised names are not promoted to trusted names by that check. Explicit manual
 addresses bypass discovery, including when the hint set is full.
+
+Standalone processes accept `KNIGHTBUS_LOG=debug` before launch to include
+operation failure phases and numeric OS/native codes. These local records omit
+error descriptions, peer certificates, PINs, private keys and USB payloads; public
+error codes are unchanged. Embedded users can enable the `knightbus::operation`
+logging target through their own logger. Installed privileged launchers retain
+their restricted environment and default logging policy.

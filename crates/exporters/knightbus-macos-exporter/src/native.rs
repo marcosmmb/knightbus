@@ -5,6 +5,7 @@
 use crate::constants::limits;
 use crate::{SLOTS, descriptors};
 use block2::RcBlock;
+use knightbus_core::diagnostics::{self, FailurePhase};
 use knightbus_core::exporter::{ControlError, Driver, SubmitError};
 use knightbus_core::usbip::status;
 use knightbus_core::{
@@ -311,7 +312,7 @@ fn open_device(
             Some(&mut error),
             RcBlock::as_ptr(&callback),
         )
-        .ok_or_else(|| native_error(error.as_deref()))
+        .ok_or_else(|| native_error(error.as_deref(), FailurePhase::NativeOpen))
     }
 }
 // Inventory uses Apple's cached descriptors. Sending endpoint-zero requests while
@@ -335,7 +336,10 @@ fn cached_snapshot(device: &IOUSBHostDevice, id: Identity, key: DeviceKey) -> Re
             let mut error = None;
             let config = device.configurationDescriptorWithIndex_error(index, Some(&mut error));
             if config.is_null() {
-                return Err(native_error(error.as_deref()));
+                return Err(native_error(
+                    error.as_deref(),
+                    FailurePhase::NativeDescriptors,
+                ));
             }
             let header = std::slice::from_raw_parts(config.cast::<u8>(), usb::configuration::BYTES);
             let length = usize::from(usb::u16_at(header, usb::configuration::TOTAL_LENGTH));
@@ -453,7 +457,7 @@ fn control(device: &IOUSBHostDevice, s: [u8; usb::SETUP_SIZE]) -> Result<Vec<u8>
             &mut count,
             limits::CONTROL_TIMEOUT_SECONDS,
         );
-        outcome.map_err(|e| native_error(Some(&e)))?;
+        outcome.map_err(|e| native_error(Some(&e), FailurePhase::NativeControl))?;
         if count > data.length() {
             return Err(Error::Invalid);
         }
@@ -502,7 +506,7 @@ impl NativeInterface {
                 self.handle
                     .copyPipeWithAddress_error(endpoint.address.into())
             }
-            .map_err(|e| native_error(Some(&e)))?;
+            .map_err(|e| native_error(Some(&e), FailurePhase::NativePipe))?;
             pipes.insert(endpoint.address, pipe);
         }
         self.pipes = pipes;
@@ -696,7 +700,8 @@ impl Native {
                             Some(&mut error),
                             ptr::null_mut(),
                         );
-                    let interface = interface.ok_or_else(|| native_error(error.as_deref()))?;
+                    let interface = interface
+                        .ok_or_else(|| native_error(error.as_deref(), FailurePhase::NativeOpen))?;
                     self.interfaces.insert(
                         number,
                         NativeInterface {
@@ -761,7 +766,8 @@ impl Native {
         }
         self.close_interfaces();
         // SAFETY: The worker serializes reset after retirement of outstanding operations.
-        let result = unsafe { self.device.resetWithError() }.map_err(|e| native_error(Some(&e)));
+        let result = unsafe { self.device.resetWithError() }
+            .map_err(|e| native_error(Some(&e), FailurePhase::NativeReset));
         self.gone.store(true, Ordering::Release);
         result
     }
@@ -1024,7 +1030,7 @@ impl Driver for Native {
                 }
             }
         }
-        result.map_err(|error| native_error(Some(&error)))
+        result.map_err(|error| native_error(Some(&error), FailurePhase::NativeCancel))
     }
     fn completion(&mut self) -> Option<(TransferId, Completion)> {
         let i = self.operations.iter().position(|o| {
@@ -1133,10 +1139,10 @@ thread_local! { static LAST_ERROR: std::cell::Cell<Option<u32>> = const { std::c
 pub fn last_native_error() -> Option<u32> {
     LAST_ERROR.get()
 }
-fn native_error(error: Option<&NSError>) -> Error {
+fn native_error(error: Option<&NSError>, phase: FailurePhase) -> Error {
     let code = error.map(|e| e.code() as u32);
     LAST_ERROR.set(code);
-    match code {
+    let public = match code {
         Some(
             objc2_io_kit::kIOReturnNotPrivileged
             | objc2_io_kit::kIOReturnNotPermitted
@@ -1152,7 +1158,8 @@ fn native_error(error: Option<&NSError>) -> Error {
         Some(objc2_io_kit::kIOReturnTimeout) => Error::Deadline,
         Some(objc2_io_kit::kIOReturnUnsupported) => Error::Unsupported,
         _ => Error::Internal,
-    }
+    };
+    diagnostics::native_failure(phase, code.map(i64::from), public)
 }
 /// Normalize IOReturn without treating arbitrary negative values as Linux errno.
 pub fn usb_status(code: u32) -> i32 {

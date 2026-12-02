@@ -5,6 +5,7 @@ use crate::{
     channel::{MAX_MESSAGE, ReadFrame},
     driver_abi as abi,
 };
+use knightbus_core::diagnostics::{self, FailurePhase};
 use knightbus_core::{Budget, Buffer, DescriptorSet, Error, Result, topology as usb, usbip};
 use std::{
     io::{Read, Write},
@@ -72,7 +73,7 @@ impl Io {
         // SAFETY: Null attributes/name request an unnamed event; the returned handle is checked and owned.
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if event.is_null() {
-            return Err(last_error());
+            return Err(last_error(FailurePhase::NativeEvent));
         }
         let event = Handle(event);
         let buffer = budget.buffer(input.len().max(output))?;
@@ -110,7 +111,7 @@ impl Io {
         } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
             io.pending = true;
         } else {
-            return Err(last_error());
+            return Err(last_error(FailurePhase::NativeSubmit));
         }
         Ok(io)
     }
@@ -137,7 +138,7 @@ impl Io {
             return Ok(None);
         }
         self.pending = false;
-        Err(last_error())
+        Err(last_error(FailurePhase::NativeCompletion))
     }
     fn cancel(&mut self, handle: HANDLE) -> Result<()> {
         if !self.pending {
@@ -711,7 +712,7 @@ fn path() -> Result<Vec<u16>> {
             DIGCF_DEVICEINTERFACE | DIGCF_PRESENT,
         );
         if set == INVALID_HANDLE_VALUE as HDEVINFO {
-            return Err(last_error());
+            return Err(last_error(FailurePhase::NativeEnumeration));
         }
         let set = Info(set);
         let mut result = None;
@@ -727,7 +728,7 @@ fn path() -> Result<Vec<u16>> {
                 if GetLastError() == ERROR_NO_MORE_ITEMS {
                     break;
                 }
-                return Err(last_error());
+                return Err(last_error(FailurePhase::NativeEnumeration));
             }
             index += 1;
             let mut count = 0;
@@ -763,7 +764,7 @@ fn path() -> Result<Vec<u16>> {
                 &mut device,
             ) == 0
             {
-                return Err(last_error());
+                return Err(last_error(FailurePhase::NativeEnumeration));
             }
             let mut hardware = [0u16; HARDWARE_ID_UNITS];
             let mut kind = 0;
@@ -777,7 +778,7 @@ fn path() -> Result<Vec<u16>> {
                 ptr::null_mut(),
             ) == 0
             {
-                return Err(last_error());
+                return Err(last_error(FailurePhase::NativeEnumeration));
             }
             if !hardware.split(|c| *c == 0).any(|id| {
                 String::from_utf16_lossy(id).eq_ignore_ascii_case("ROOT\\USBIP_WIN2\\UDE")
@@ -812,7 +813,7 @@ fn open() -> Result<HANDLE> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        Err(last_error())
+        Err(last_error(FailurePhase::NativeOpen))
     } else {
         Ok(handle)
     }
@@ -825,9 +826,10 @@ pub fn driver_staged() -> Result<bool> {
         Err(e) => Err(e),
     }
 }
-fn last_error() -> Error {
+fn last_error(phase: FailurePhase) -> Error {
     // SAFETY: GetLastError reads only the calling thread's last Win32 error.
-    match unsafe { GetLastError() } {
+    let code = unsafe { GetLastError() };
+    let public = match code {
         ERROR_ACCESS_DENIED => Error::Denied,
         ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND | ERROR_DEVICE_NOT_CONNECTED => Error::NotFound,
         ERROR_OPERATION_ABORTED => Error::Cancelled,
@@ -837,7 +839,8 @@ fn last_error() -> Error {
         }
         ERROR_TIMEOUT | ERROR_SEM_TIMEOUT => Error::Deadline,
         _ => Error::Unavailable,
-    }
+    };
+    diagnostics::native_failure(phase, Some(i64::from(code)), public)
 }
 
 #[cfg(test)]

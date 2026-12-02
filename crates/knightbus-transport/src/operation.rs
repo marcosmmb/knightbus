@@ -1,6 +1,9 @@
 //! A single deadline and cancellation signal for a multi-step network operation.
 #![forbid(unsafe_code)]
-use knightbus_core::{Error, Result};
+use knightbus_core::{
+    Error, Result,
+    diagnostics::{self, FailurePhase},
+};
 use std::{
     io,
     net::{SocketAddr, TcpStream},
@@ -72,33 +75,47 @@ impl<'a> Operation<'a> {
             match poll(self.wait()?) {
                 Ok(()) => return self.check(),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(Error::Unavailable),
+                Err(error) => {
+                    return Err(diagnostics::io_failure(
+                        FailurePhase::SocketWait,
+                        &error,
+                        Error::Unavailable,
+                    ));
+                }
             }
         }
     }
     /// Connect without blocking the worker for the OS's TCP timeout.
     pub fn connect(&self, address: SocketAddr) -> Result<TcpStream> {
         self.check()?;
-        let mut socket = mio::net::TcpStream::connect(address).map_err(|_| Error::Unavailable)?;
-        let mut poll = mio::Poll::new().map_err(|_| Error::Unavailable)?;
+        let mut socket = mio::net::TcpStream::connect(address).map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketConnect, &error, Error::Unavailable)
+        })?;
+        let mut poll = mio::Poll::new().map_err(|error| {
+            diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+        })?;
         let mut events = mio::Events::with_capacity(POLL_CAPACITY);
         poll.registry()
             .register(&mut socket, mio::Token(0), mio::Interest::WRITABLE)
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|error| {
+                diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+            })?;
         loop {
             self.poll(&mut poll, &mut events)?;
             self.check()?;
-            if socket
-                .take_error()
-                .map_err(|_| Error::Unavailable)?
-                .is_some()
-            {
-                return Err(Error::Unavailable);
+            if let Some(error) = socket.take_error().map_err(|error| {
+                diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+            })? {
+                return Err(diagnostics::io_failure(
+                    FailurePhase::SocketConnect,
+                    &error,
+                    Error::Unavailable,
+                ));
             }
             if socket.peer_addr().is_ok() {
-                poll.registry()
-                    .deregister(&mut socket)
-                    .map_err(|_| Error::Unavailable)?;
+                poll.registry().deregister(&mut socket).map_err(|error| {
+                    diagnostics::io_failure(FailurePhase::SocketSetup, &error, Error::Unavailable)
+                })?;
                 return Ok(socket.into());
             }
         }
