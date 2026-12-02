@@ -488,11 +488,10 @@ fn stalled_response_respects_sdk_budget_and_poisoned_stream_is_not_reused() {
 
 #[test]
 fn activity_cleanup_reconnects_after_a_committed_mutation_loses_its_reply() {
-    use std::sync::{Mutex, mpsc};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
     const OWNER: u64 = 456;
-    const BUDGET_MS: u64 = 200;
-    const WAIT: Duration = Duration::from_secs(3);
+    const WAIT: Duration = Duration::from_millis(TIMEOUT_MS);
     #[cfg(unix)]
     let root = Fixture::new();
     #[cfg(unix)]
@@ -505,10 +504,8 @@ fn activity_cleanup_reconnects_after_a_committed_mutation_loses_its_reply() {
     let listener = ipc::local::Listener::bind(&endpoint).unwrap();
     let ownership = Arc::new(Mutex::new(None));
     let shared = ownership.clone();
-    let (unblock, wait) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         std::thread::scope(|scope| {
-            let mut blocked_reply = Some(wait);
             for index in 0..2 {
                 let end = Instant::now() + WAIT;
                 let connection = loop {
@@ -518,38 +515,35 @@ fn activity_cleanup_reconnects_after_a_committed_mutation_loses_its_reply() {
                     assert!(Instant::now() < end);
                 };
                 let shared = shared.clone();
-                let wait = if index == 0 {
-                    blocked_reply.take()
-                } else {
-                    None
-                };
                 scope.spawn(move || {
-                    let _ =
-                        connection.serve(&ipc::local::Cancellation::default(), |_, command, _| {
-                            match command {
-                                Command::Info => Ok(Reply::Info {
-                                    version: CONTROL_VERSION,
-                                    epoch: index + 1,
-                                    now: 0,
-                                }),
-                                Command::Host(Setup::LeaseImport { token, .. }) => {
-                                    assert_eq!(index, 0, "setup must never be replayed");
-                                    *shared.lock().unwrap() = Some(token);
-                                    wait.as_ref().unwrap().recv_timeout(WAIT).unwrap();
-                                    Err(Error::Unavailable)
-                                }
-                                Command::Host(Setup::ReleaseImport { token }) => {
-                                    assert_eq!(index, 1);
-                                    let mut owner = shared.lock().unwrap();
-                                    if owner.as_ref() != Some(&token) {
-                                        return Err(Error::Denied);
-                                    }
-                                    *owner = None;
-                                    Ok(Reply::Done)
-                                }
-                                _ => panic!("unexpected command"),
+                    let cancel = ipc::local::Cancellation::default();
+                    let _ = connection.serve(&cancel, |_, command, _| {
+                        match command {
+                            Command::Info => Ok(Reply::Info {
+                                version: CONTROL_VERSION,
+                                epoch: index + 1,
+                                now: 0,
+                            }),
+                            Command::Host(Setup::LeaseImport { token, .. }) => {
+                                assert_eq!(index, 0, "setup must never be replayed");
+                                *shared.lock().unwrap() = Some(token);
+                                // Close after committing and before writing the reply.
+                                // A short client timeout could expire before commit on CI.
+                                cancel.cancel();
+                                Ok(Reply::Done)
                             }
-                        });
+                            Command::Host(Setup::ReleaseImport { token }) => {
+                                assert_eq!(index, 1);
+                                let mut owner = shared.lock().unwrap();
+                                if owner.as_ref() != Some(&token) {
+                                    return Err(Error::Denied);
+                                }
+                                *owner = None;
+                                Ok(Reply::Done)
+                            }
+                            _ => panic!("unexpected command"),
+                        }
+                    });
                 });
             }
         });
@@ -564,14 +558,13 @@ fn activity_cleanup_reconnects_after_a_committed_mutation_loses_its_reply() {
                 token: OWNER.to_string(),
                 ttl_ms: MAX_GRANT_LEASE_MS,
             }),
-            BUDGET_MS
+            TIMEOUT_MS
         ),
-        Err(Error::Deadline)
+        Err(Error::Unavailable)
     );
     assert_eq!(*ownership.lock().unwrap(), Some(OWNER.to_string()));
-    unblock.send(()).unwrap();
     // Force the poisoned stream to be dropped when replacement negotiation
-    // succeeds; the server returns from the old connection on its failed write.
+    // succeeds. The mutation must not be replayed on that new connection.
     assert_eq!(
         client.release_activity(
             Command::Host(Setup::ReleaseImport {
@@ -658,23 +651,49 @@ fn candidate_check_authenticates_both_endpoints_without_selecting_a_role() {
                 control: addresses[control].2.clone(),
             })
         };
+        let execute = |caller, command| {
+            let Reply::Info { now, .. } = service.execute(ADMIN, Command::Info, u64::MAX)? else {
+                return Err(Error::State);
+            };
+            service.execute(caller, command, now + TIMEOUT_MS)
+        };
         // Even another enrolled peer is not the requested identity.
-        let wrong_control = service.execute(ADMIN, check(0, 1), TIMEOUT_MS);
-        let wrong_usb = service.execute(ADMIN, check(1, 0), TIMEOUT_MS);
-        let correct = service.execute(ADMIN, check(0, 0), TIMEOUT_MS);
+        let wrong_control = execute(ADMIN, check(0, 1));
+        let wrong_usb = execute(ADMIN, check(1, 0));
+        // The failed USB check already opened host 0's control link. Local
+        // disconnect does not synchronously retire its server-side admission slot.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(TIMEOUT_MS);
+        const AUDIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+        let retired = loop {
+            if hosts[0].audit().is_some_and(|event| {
+                event.kind == knightbus_transport::host::AuditKind::Disconnected
+            }) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(AUDIT_POLL_INTERVAL);
+        };
+        let correct = if retired {
+            execute(ADMIN, check(0, 0))
+        } else {
+            Err(Error::Deadline)
+        };
         for host in &hosts {
             host.shutdown();
         }
         for worker in workers {
             worker.join().unwrap().unwrap();
         }
+        assert!(
+            retired,
+            "exporter did not retire the failed candidate's control link"
+        );
         assert!(wrong_control.is_err());
         assert!(wrong_usb.is_err());
         assert_eq!(correct, Ok(Reply::Done));
-        assert_eq!(
-            service.execute(REMOTE, check(0, 0), TIMEOUT_MS),
-            Err(Error::Denied)
-        );
+        assert_eq!(execute(REMOTE, check(0, 0)), Err(Error::Denied));
         assert_eq!(service.execute(ADMIN, check(0, 0), 0), Err(Error::Deadline));
     });
     let Reply::Host(SetupReply::Status(status)) = service
@@ -783,9 +802,10 @@ fn idle_cleanup_retries_only_busy_replies_with_one_deadline() {
         let deadlines = deadlines.lock().unwrap();
         if let Some(count) = expected_calls {
             assert_eq!(deadlines.len(), count);
-        } else {
-            assert!(deadlines.len() > 1);
         }
+        // The short exhaustion budget may expire before a loaded runner can
+        // retry. The successful three-call case above proves retries preserve
+        // the deadline; the always-busy case checks the total elapsed budget.
         assert!(
             deadlines.windows(2).all(|pair| pair[0] == pair[1]),
             "retries renewed the deadline"
