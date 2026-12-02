@@ -60,6 +60,8 @@ impl ImportLease {
     fn expired(&self, now: u64) -> bool {
         now >= self.expires.load(Ordering::Acquire)
     }
+    // Rust 1.88 predates the equivalent try_update spelling.
+    #[allow(deprecated)]
     fn expire(&self, now: u64) -> bool {
         self.expires
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |expires| {
@@ -67,6 +69,8 @@ impl ImportLease {
             })
             .is_ok()
     }
+    // Rust 1.88 predates the equivalent try_update spelling.
+    #[allow(deprecated)]
     fn renew(&self, replacement: &Self, now: u64) -> Result<()> {
         let expires = replacement.expires.load(Ordering::Acquire);
         self.expires

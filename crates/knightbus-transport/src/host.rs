@@ -126,12 +126,12 @@ struct UsbAdmission<'a> {
 }
 impl Drop for UsbAdmission<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(count) = state.waiting_usb.get_mut(&self.peer) {
-                *count -= 1;
-                if *count == 0 {
-                    state.waiting_usb.remove(&self.peer);
-                }
+        if let Ok(mut state) = self.state.lock()
+            && let Some(count) = state.waiting_usb.get_mut(&self.peer)
+        {
+            *count -= 1;
+            if *count == 0 {
+                state.waiting_usb.remove(&self.peer);
             }
         }
     }
@@ -761,10 +761,10 @@ impl<B: ExporterBackend + Send, C: Clock + Send> Host<B, C> {
                 }
                 wait = wait.min(remaining);
             }
-            if let Err(error) = poll.poll(&mut events, Some(wait)) {
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(Error::Unavailable);
-                }
+            if let Err(error) = poll.poll(&mut events, Some(wait))
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(Error::Unavailable);
             }
         }
     }
