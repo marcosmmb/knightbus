@@ -2682,3 +2682,69 @@ fn same_deadline_grants_expire_together_and_every_removal_clears_the_index() {
         assert!(engine.has_grants(OTHER));
     }
 }
+
+#[test]
+fn releasing_an_absent_generation_never_changes_a_replacement_grant() {
+    let (mut engine, _, _) = fixture(Config::default());
+    const OWNER: u64 = 41;
+    const REPLACEMENT_OWNER: u64 = 42;
+    let release = Command::ReleaseGrant {
+        device: KEY,
+        peer: PEER,
+        token: OWNER,
+    };
+    engine
+        .execute(
+            ADMIN,
+            Command::LeaseGrant {
+                device: KEY,
+                peer: PEER,
+                token: OWNER,
+                ttl_ms: 100,
+            },
+            END,
+        )
+        .unwrap();
+    engine.remove(KEY).unwrap();
+    assert_eq!(
+        engine.execute(ADMIN, release.clone(), END),
+        Err(knightbus_core::Error::NotFound)
+    );
+    let replacement = DeviceKey {
+        generation: KEY.generation + 1,
+        ..KEY
+    };
+    engine.register(device(replacement)).unwrap();
+    engine
+        .execute(
+            ADMIN,
+            Command::LeaseGrant {
+                device: replacement,
+                peer: PEER,
+                token: REPLACEMENT_OWNER,
+                ttl_ms: 100,
+            },
+            END,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.execute(ADMIN, release, END),
+        Err(knightbus_core::Error::NotFound)
+    );
+    assert_eq!(
+        engine.execute(ADMIN, Command::Permissions(replacement), END),
+        Ok(Reply::Peers(vec![PEER]))
+    );
+    assert_eq!(
+        engine.execute(
+            ADMIN,
+            Command::ReleaseGrant {
+                device: replacement,
+                peer: PEER,
+                token: OWNER
+            },
+            END
+        ),
+        Err(knightbus_core::Error::Denied)
+    );
+}

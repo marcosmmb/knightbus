@@ -223,7 +223,9 @@ impl State {
                 peer: self.peer,
                 token: self.token,
             }) {
-                Ok(()) => false,
+                // A missing physical generation cannot retain a usable grant.
+                // This is definitive cleanup, not an ambiguous transport failure.
+                Ok(()) | Err(Error::NotFound) => false,
                 Err(e) => {
                     error.get_or_insert(e);
                     true
@@ -729,6 +731,7 @@ mod tests {
         fail: Option<&'static str>,
         storage: bool,
         replug: bool,
+        absent_grants: bool,
         cancelled: Cell<bool>,
         cancel_at: Option<&'static str>,
         clock: Cell<Instant>,
@@ -770,6 +773,7 @@ mod tests {
                 fail: None,
                 storage: false,
                 replug: false,
+                absent_grants: false,
                 cancelled: Cell::new(false),
                 cancel_at: None,
                 clock: Cell::new(Instant::now()),
@@ -795,6 +799,14 @@ mod tests {
             }
             if self.fail == Some(op) {
                 return Err(Error::Unavailable);
+            }
+            if self.absent_grants
+                && matches!(
+                    command,
+                    Command::RenewGrant { .. } | Command::ReleaseGrant { .. }
+                )
+            {
+                return Err(Error::NotFound);
             }
             match command {
                 Command::Host(host::Request::Status) => {
@@ -1345,6 +1357,37 @@ mod tests {
         assert!(activity.state.is_none());
         assert!(fake.calls.iter().rev().take(2).all(|call| matches!(call, Command::ReleaseGrant { token: original, .. } if *original == token)));
     }
+    #[test]
+    fn unplugged_export_grants_do_not_strand_activity_cleanup_or_reuse() {
+        for poll in [false, true] {
+            let mut fake = Fake::default();
+            let mut activity = Activity::default();
+            fake.run(&mut activity, export(&[1])).unwrap();
+            // Removal invalidates that generation and its grant; release and
+            // renewal now return the real engine's definitive NotFound result.
+            fake.absent_grants = true;
+            fake.leases.clear();
+            fake.devices.clear();
+            if poll {
+                fake.clock.set(fake.clock.get() + Duration::from_secs(3));
+                assert_eq!(
+                    fake.run(&mut activity, Request::Poll {}),
+                    Err(Error::NotFound)
+                );
+            } else {
+                fake.run(&mut activity, Request::Stop {}).unwrap();
+            }
+            assert!(activity.state.is_none());
+            assert_eq!(fake.count("release_grant"), 1);
+            fake.run(&mut activity, Request::Stop {}).unwrap();
+            assert_eq!(fake.count("release_grant"), 1);
+            fake.run(&mut activity, Request::ClearIdle {}).unwrap();
+            fake.absent_grants = false;
+            fake.run(&mut activity, export(&[1])).unwrap();
+            assert!(activity.state.is_some());
+        }
+    }
+
     #[test]
     fn exporter_checks_expiry_instead_of_resurrecting_grants() {
         let mut fake = Fake::default();
