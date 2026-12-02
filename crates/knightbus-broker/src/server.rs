@@ -400,12 +400,13 @@ impl<F: Factory> Server<F> {
                     if backend.poll_removed().is_some() {
                         events.push(Event::Removed { handle });
                     }
-                    if entry.acquiring && !entry.releasing {
-                        if let Poll::Ready(result) = backend.claim(session, &entry.device) {
-                            entry.acquiring = false;
-                            entry.active = result.is_ok();
-                            events.push(Event::Claimed { handle, result });
-                        }
+                    if entry.acquiring
+                        && !entry.releasing
+                        && let Poll::Ready(result) = backend.claim(session, &entry.device)
+                    {
+                        entry.acquiring = false;
+                        entry.active = result.is_ok();
+                        events.push(Event::Claimed { handle, result });
                     }
                     while let Some((id, completion)) = backend.poll_completion() {
                         if !pending.remove(&id) {
@@ -444,12 +445,13 @@ impl<F: Factory> Server<F> {
                     }
                 }
                 Backend::Import { backend, pending } => {
-                    if entry.acquiring && !entry.releasing {
-                        if let Poll::Ready(result) = backend.attach(session, &entry.device) {
-                            entry.acquiring = false;
-                            entry.active = result.is_ok();
-                            events.push(Event::Attached { handle, result });
-                        }
+                    if entry.acquiring
+                        && !entry.releasing
+                        && let Poll::Ready(result) = backend.attach(session, &entry.device)
+                    {
+                        entry.acquiring = false;
+                        entry.active = result.is_ok();
+                        events.push(Event::Attached { handle, result });
                     }
                     if entry.active && !entry.releasing && !entry.released && !entry.closing {
                         while pending.len() < wire::MAX_REQUESTS {
