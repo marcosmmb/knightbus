@@ -54,8 +54,18 @@ if ($Worker) {
         }
         Write-Output 'C and C++ SDK client regression tests passed as an ordinary Windows account'
     } finally {
-        if (!$daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
+        if (!$daemon.HasExited) {
+            $daemon.Kill()
+            if (!$daemon.WaitForExit($shutdownMilliseconds)) { throw 'Fixture daemon did not exit' }
+        }
         Get-Content (Join-Path $Fixture 'daemon.err')
+        # Identity files intentionally exclude Administrators. Their owning
+        # account must remove them before the parent removes that account.
+        $state = Join-Path $Fixture 'state'
+        if (Test-Path $state) {
+            # Direct deletion avoids the PowerShell provider's forced attribute rewrite.
+            [IO.Directory]::Delete($state, $true)
+        }
     }
     exit 0
 }
