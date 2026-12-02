@@ -206,10 +206,11 @@ Pairing persists public certificates after exact fingerprint confirmation; it
 never grants device access. Runtime device grants remain core Authorize/Unshare
 operations. Setup exposes neither private key material nor arbitrary filesystem
 paths. Role selection uses the service's own identity directory and cannot spawn
-programs or install drivers. Clear refuses active/draining/quarantined sessions.
+programs or install drivers. Clear refuses active/draining/quarantined sessions, any remaining exporter grant,
+and an unexpired activity-owned importer selection.
 Selection and authorization mutations reserve one transition slot. A concurrent
 mutation returns Exhausted immediately; it does not occupy an IPC worker waiting
-for another request. Clear requests shutdown only after sessions are closed, and
+for another request. Clear requests shutdown only after sessions are closed and ownership is idle, and
 returns Exhausted while the background worker is retiring. Retry Clear to finish;
 the retiring selection remains reserved and rejects new attachment/grant work.
 Import lease expiry still cancels its runtime while another mutation is running.
@@ -440,7 +441,24 @@ devices are not adopted. This API does not accept storage-unmount/privacy consen
 storage requires the separate explicit export workflow. A successful stop revokes
 the activity's grants; an idle prepared exporter can be reused by a later activity
 only when both listener addresses match. The idempotent host `check_export`
-operation validates that pair without recapturing devices.
+operation validates that pair without recapturing devices. All selected physical
+models and descriptors are validated before persistent enrollment is published.
+
+To deliberately discard an idle prepared selection before switching roles, stop
+this activity, then issue this separate activity request:
+
+```json
+{"operation":"clear_idle"}
+```
+
+It returns `{"active":false}` only after the background runtime has retired. It
+refuses an active activity on the calling handle, grants belonging to any owner,
+any live/draining/quarantined session, or another activity's unexpired importer
+selection. `Exhausted` means retirement is in progress; retry this explicit
+request before beginning the new role. A lost reply is also safe to retry.
+Prepared selections remain reusable after stop or client exit until this deliberate
+cleanup. Expired grant leases do not automatically discard prepared devices.
+Enrollment remains persistent and is removed only by explicit peer revocation.
 
 Importer setup reserves an idle importer without attaching devices yet:
 

@@ -18,6 +18,7 @@ struct Host {
     gate: Mutex<Option<Gate>>,
     events: Mutex<Vec<&'static str>>,
     subscriptions: Mutex<BTreeSet<u64>>,
+    inventory: Mutex<Vec<DeviceInfo>>,
 }
 impl Managed for Host {
     fn execute(&self, _: Caller, command: Command, _: u64) -> Result<Reply> {
@@ -40,6 +41,7 @@ impl Managed for Host {
                 now: 0,
             }),
             Command::Sessions => Ok(Reply::Sessions(vec![])),
+            Command::List => Ok(Reply::Devices(self.inventory.lock().unwrap().clone())),
             Command::Subscribe => {
                 let mut subscriptions = self.subscriptions.lock().unwrap();
                 let id = subscriptions.last().copied().unwrap_or(0) + 1;
@@ -110,6 +112,7 @@ impl Fixture {
             })),
             events: Mutex::new(vec![]),
             subscriptions: Mutex::new(BTreeSet::new()),
+            inventory: Mutex::new(vec![]),
         });
         let runtime = Runtime::spawn(host.clone(), || Ok(())).unwrap();
         // Most tests need a retired worker, not a race with its immediate exit.
@@ -747,4 +750,88 @@ fn synchronous_setup_overrun_reports_deadline_and_keeps_committed_state() {
         *fixture.host.events.lock().unwrap(),
         vec!["shutdown", "shutdown"]
     );
+}
+
+#[test]
+fn clear_preserves_every_other_owners_idle_grant_and_busy_device() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .config
+        .role = Role::Exporter {
+        registry: 1,
+        capture: true,
+        storage_unmounted: false,
+        grants: vec![],
+    };
+    let idle = DeviceInfo {
+        name: None,
+        key: DEVICE,
+        busy: false,
+        shared: false,
+        vendor: 1,
+        product: 1,
+        speed: 2,
+        class: 0,
+    };
+    let clear = Command::Host(host::Request::Clear);
+    for (shared, busy) in [(true, false), (false, true)] {
+        let mut other = idle.clone();
+        other.key.id = DeviceId(11);
+        other.shared = shared;
+        other.busy = busy;
+        *fixture.host.inventory.lock().unwrap() = vec![idle.clone(), other];
+        assert_eq!(
+            fixture.service.execute(ADMIN, clear.clone(), u64::MAX),
+            Err(Error::State)
+        );
+        assert!(fixture.service.selected.lock().unwrap().is_some());
+        assert!(!fixture.host.events.lock().unwrap().contains(&"shutdown"));
+        assert!(
+            Store::open(&fixture.root)
+                .unwrap()
+                .peers()
+                .unwrap()
+                .contains(fixture.peer)
+        );
+    }
+    *fixture.host.inventory.lock().unwrap() = vec![idle];
+    assert_eq!(
+        fixture.service.execute(ADMIN, clear, u64::MAX),
+        Ok(Reply::Done)
+    );
+    assert!(fixture.service.selected.lock().unwrap().is_none());
+    assert!(
+        Store::open(&fixture.root)
+            .unwrap()
+            .peers()
+            .unwrap()
+            .contains(fixture.peer)
+    );
+}
+
+#[test]
+fn clear_refuses_an_importer_owned_by_an_activity_before_its_first_attachment() {
+    let (fixture, _, _) = Fixture::new(Command::Version);
+    fixture
+        .service
+        .selected
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lease = Some(ImportLease::new("42", host::MAX_IMPORT_LEASE_MS, 0).unwrap());
+    assert_eq!(
+        fixture
+            .service
+            .execute(ADMIN, Command::Host(host::Request::Clear), u64::MAX),
+        Err(Error::State)
+    );
+    assert!(!fixture.host.events.lock().unwrap().contains(&"shutdown"));
+    assert!(fixture.service.selected.lock().unwrap().is_some());
 }

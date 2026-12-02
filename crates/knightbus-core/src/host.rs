@@ -119,7 +119,7 @@ pub enum Request {
         /// Original decimal ownership token.
         token: String,
     },
-    /// Retire a selected runtime, after all sessions are closed.
+    /// Retire an idle selection after all grants, activity ownership and sessions end.
     Clear,
     /// Bounded untrusted address hints; never enrolls a peer.
     Browse,

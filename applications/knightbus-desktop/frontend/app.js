@@ -885,7 +885,7 @@ async function clearForSwitch() {
     if (status.role === "idle") return true;
     if (
         !(await confirmAction(
-            "Change the selected device or computer? All connections must be closed first. Existing sharing permissions will be removed.",
+            "Change the selected device or computer? Stop sharing every device and close all connections first. Paired computers will be kept.",
         ))
     )
         return false;

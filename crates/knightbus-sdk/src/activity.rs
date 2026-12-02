@@ -100,6 +100,9 @@ pub enum Request {
     Poll {},
     /// Release only this activity; native retirement remains asynchronous.
     Stop {},
+    /// Deliberately retire an idle prepared selection before switching roles.
+    /// Refuses any active activity, grant or session; never revokes enrollment.
+    ClearIdle {},
 }
 
 /// Decode a bounded activity request, rejecting trailing data and unknown fields.
@@ -370,6 +373,13 @@ impl Activity {
         }
         let result = match request {
             Request::Stop {} => self.stop(&mut ctx).map(|()| json!({"active":false})),
+            Request::ClearIdle {} => {
+                if self.state.is_some() {
+                    return Err(Error::State);
+                }
+                ctx.request(Command::Host(host::Request::Clear))
+                    .map(|_| json!({"active":false}))
+            }
             Request::Poll {} => match self.state.as_mut() {
                 Some(state) => state.poll(&mut ctx),
                 None => Err(Error::State),
@@ -467,6 +477,46 @@ impl Activity {
                 return Err(Error::State);
             }
         }
+        // Validate all selections before publishing persistent peer enrollment.
+        // Native setup still validates each physical generation when it opens it.
+        let mut inspected = std::collections::BTreeMap::new();
+        let physical = if let Some(selections) = &selections {
+            let Reply::Host(host::Reply::Physical(physical)) =
+                ctx.request(Command::Host(host::Request::Physical))?
+            else {
+                return Err(Error::Invalid);
+            };
+            for selection in selections {
+                let device = physical
+                    .iter()
+                    .find(|device| {
+                        device.id == selection.id
+                            && device.vendor == selection.vendor
+                            && device.product == selection.product
+                    })
+                    .ok_or(Error::NotFound)?;
+                let Reply::Inspection(descriptors) =
+                    ctx.request(Command::Host(host::Request::Inspect {
+                        registry: device.registry.clone(),
+                    }))?
+                else {
+                    return Err(Error::Invalid);
+                };
+                inspected.insert(selection.id.clone(), descriptors.key);
+                // This facade carries neither storage-unmount nor privacy consent.
+                if descriptors
+                    .configurations
+                    .iter()
+                    .flat_map(|c| &c.interfaces)
+                    .any(|i| i.class.class == topology::CLASS_MASS_STORAGE)
+                {
+                    return Err(Error::Unsupported);
+                }
+            }
+            physical
+        } else {
+            vec![]
+        };
         ctx.request(Command::Host(host::Request::Pair {
             certificate: peer.certificate,
             fingerprint: peer.fingerprint.clone(),
@@ -485,11 +535,6 @@ impl Activity {
         });
         let state = self.state.as_mut().ok_or(Error::Internal)?;
         if let Some(selections) = selections {
-            let Reply::Host(host::Reply::Physical(physical)) =
-                state.request(ctx, Command::Host(host::Request::Physical))?
-            else {
-                return Err(Error::Invalid);
-            };
             for selection in selections {
                 let device = physical
                     .iter()
@@ -499,22 +544,6 @@ impl Activity {
                             && d.product == selection.product
                     })
                     .ok_or(Error::NotFound)?;
-                let inspect = Command::Host(host::Request::Inspect {
-                    registry: device.registry.clone(),
-                });
-                let Reply::Inspection(descriptors) = state.request(ctx, inspect.clone())? else {
-                    return Err(Error::Invalid);
-                };
-                // This activity API has no storage-unmount or privacy consent
-                // token. Storage remains available through the explicit workflow.
-                if descriptors
-                    .configurations
-                    .iter()
-                    .flat_map(|c| &c.interfaces)
-                    .any(|i| i.class.class == topology::CLASS_MASS_STORAGE)
-                {
-                    return Err(Error::Unsupported);
-                }
                 let id = DeviceId(crate::config::number(&device.id)?);
                 let mut key = None;
                 let Reply::Devices(inventory) = state.request(ctx, Command::List)? else {
@@ -551,10 +580,16 @@ impl Activity {
                     key = inventory.iter().find(|d| d.key.id == id).map(|d| d.key);
                 }
                 let key = key.ok_or(Error::NotFound)?;
-                let Reply::Inspection(current) = state.request(ctx, inspect)? else {
+                let Reply::Inspection(current) = state.request(
+                    ctx,
+                    Command::Host(host::Request::Inspect {
+                        registry: device.registry.clone(),
+                    }),
+                )?
+                else {
                     return Err(Error::Invalid);
                 };
-                if current.key != descriptors.key || current.key.id != key.id {
+                if inspected.get(&selection.id) != Some(&current.key) || current.key.id != key.id {
                     return Err(Error::State);
                 }
                 state.renew(ctx)?;
@@ -707,6 +742,7 @@ mod tests {
     fn operation(command: &Command) -> &'static str {
         match command {
             Command::Host(host::Request::Status) => "host_status",
+            Command::Host(host::Request::Clear) => "clear",
             Command::Host(host::Request::Pair { .. }) => "pair",
             Command::Host(host::Request::LeaseImport { .. }) => "lease_import",
             Command::Host(host::Request::RenewImport { .. }) => "renew_import",
@@ -763,6 +799,15 @@ mod tests {
             match command {
                 Command::Host(host::Request::Status) => {
                     Ok(Reply::Host(host::Reply::Status(self.status.clone())))
+                }
+                Command::Host(host::Request::Clear) => {
+                    if !self.leases.is_empty() {
+                        return Err(Error::State);
+                    }
+                    self.devices.clear();
+                    self.endpoints = None;
+                    self.status.role = host::Role::Idle;
+                    Ok(Reply::Done)
                 }
                 Command::Host(host::Request::Physical) => {
                     Ok(Reply::Host(host::Reply::Physical(self.physical.clone())))
@@ -1199,6 +1244,43 @@ mod tests {
         assert_ne!(grants[0], grants[1]);
     }
     #[test]
+    fn explicit_idle_cleanup_allows_role_switch_without_revoking_enrollment() {
+        let mut fake = Fake::default();
+        let mut activity = Activity::default();
+        fake.run(&mut activity, export(&[1])).unwrap();
+        assert_eq!(
+            fake.run(&mut activity, Request::ClearIdle {}),
+            Err(Error::State)
+        );
+        assert_eq!(fake.count("clear"), 0);
+        assert!(activity.state.is_some());
+        fake.run(&mut activity, Request::Stop {}).unwrap();
+        assert_eq!(fake.count("clear"), 0); // Stop keeps prepared devices reusable.
+        assert!(!fake.devices.is_empty());
+        // Another application's grant prevents even deliberate cleanup.
+        fake.leases
+            .insert(DeviceId(2), fake.clock.get() + Duration::from_secs(15));
+        assert_eq!(
+            fake.run(&mut activity, Request::ClearIdle {}),
+            Err(Error::State)
+        );
+        assert!(!fake.devices.is_empty());
+        fake.leases.clear();
+        fake.fail = Some("clear");
+        assert_eq!(
+            fake.run(&mut activity, Request::ClearIdle {}),
+            Err(Error::Unavailable)
+        );
+        assert!(!fake.devices.is_empty());
+        fake.fail = None;
+        fake.run(&mut activity, Request::ClearIdle {}).unwrap();
+        assert!(fake.devices.is_empty());
+        fake.run(&mut activity, import()).unwrap();
+        assert_eq!(fake.count("lease_import"), 1);
+        assert_eq!(fake.count("pair"), 2);
+    }
+
+    #[test]
     fn exporter_rejects_storage_wrong_model_missing_or_shared_devices() {
         for scenario in [
             "storage",
@@ -1238,14 +1320,16 @@ mod tests {
         }
     }
     #[test]
-    fn exporter_rolls_back_partial_setup_and_attempts_every_release() {
+    fn exporter_preflights_all_devices_and_attempts_every_release() {
         let mut fake = Fake::default();
         let mut activity = Activity::default();
         assert_eq!(
             fake.run(&mut activity, export(&[1, 2])),
             Err(Error::NotFound)
         );
-        assert_eq!(fake.count("release_grant"), 1);
+        assert_eq!(fake.count("release_grant"), 0);
+        assert_eq!(fake.count("pair"), 0);
+        assert_eq!(fake.count("export"), 0);
         fake.physical.push(physical(2));
         fake.run(&mut activity, export(&[1, 2])).unwrap();
         fake.fail = Some("release_grant");
@@ -1253,7 +1337,7 @@ mod tests {
             fake.run(&mut activity, Request::Stop {}),
             Err(Error::Unavailable)
         );
-        assert_eq!(fake.count("release_grant"), 3);
+        assert_eq!(fake.count("release_grant"), 2);
         let token = activity.state.as_ref().unwrap().token;
         assert!(activity.state.as_ref().unwrap().stopping);
         fake.fail = None;

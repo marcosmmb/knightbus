@@ -576,6 +576,14 @@ impl Service {
                 Ok(Reply::Done)
             }
             host::Request::Clear => {
+                let now = self.clock.elapsed().as_millis() as u64;
+                if selected
+                    .as_ref()
+                    .and_then(|s| s.lease.as_ref())
+                    .is_some_and(|lease| !lease.expired(now))
+                {
+                    return Err(Error::State);
+                }
                 Self::clear(selected)?;
                 Ok(Reply::Done)
             }
@@ -757,6 +765,20 @@ impl Service {
     fn clear(selected: &mut Option<Selection>) -> Result<()> {
         if let Some(s) = selected.as_ref() {
             let mut endpoint = s.runtime.endpoint();
+            // Selection mutation admission excludes concurrent local grants.
+            // Remote callers cannot create grants; without one they cannot attach.
+            // Check every prepared device so cleanup never revokes another owner's
+            // idle grant merely because that owner has not attached yet.
+            if matches!(s.config.role, Role::Exporter { .. }) {
+                let Reply::Devices(devices) =
+                    endpoint.execute(crate::runtime::ADMIN, Command::List, u64::MAX)?
+                else {
+                    return Err(Error::Internal);
+                };
+                if devices.iter().any(|device| device.shared || device.busy) {
+                    return Err(Error::State);
+                }
+            }
             if let Reply::Sessions(ids) =
                 endpoint.execute(crate::runtime::ADMIN, Command::Sessions, u64::MAX)?
             {
