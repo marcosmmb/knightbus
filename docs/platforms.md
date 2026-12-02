@@ -78,8 +78,9 @@ cat /sys/devices/platform/vhci_hcd.0/status
 
 The service account needs write access to the controller's `attach` attribute.
 For export it needs read/write access to the selected `/dev/bus/usb/BBB/DDD` node.
-Root can provide these permissions for initial use; a deployment may instead
-grant narrowly scoped USB permissions to its dedicated service account. Avoid
+An administrator must grant narrowly scoped USB permissions to the dedicated
+service account. The daemon rejects execution as root before opening network
+listeners. Avoid
 world-writable USB device nodes or control sockets. A device node's permission
 does not grant another account access to the daemon's authenticated local socket.
 

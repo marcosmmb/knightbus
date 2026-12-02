@@ -3,7 +3,7 @@ use crate::{CAPABILITIES, MAX_ISO, MAX_QUEUED, MAX_TRANSFER, SLOTS, ports};
 use knightbus_core::{
     Budget, Completion, DecodedMessage, DescriptorSet, Error, IncomingDecoder, Result,
     ThreadSignal,
-    importer::{Driver, Request, Signal, Snapshot},
+    importer::{Driver, PendingRequest, Request, Signal, Snapshot},
     topology::{self as usb, Topology},
     usbip::{self, Direction, Message, SubmitHeader},
 };
@@ -246,6 +246,14 @@ impl Controller {
         }
         Ok(())
     }
+    fn eligible(&self, mask: u32) -> Option<usize> {
+        self.slots.iter().enumerate().position(|(i, slot)| {
+            mask & (1 << i) != 0
+                && slot
+                    .as_ref()
+                    .is_some_and(|slot| !slot.delivered && slot.unlink.is_none())
+        })
+    }
     fn promote(&mut self) -> Result<()> {
         let topology = self.topology.as_ref().ok_or(Error::State)?;
         let mut index = 0;
@@ -414,17 +422,23 @@ impl Driver for Controller {
         }
         Ok(snapshot)
     }
+    fn pending(&mut self, mask: u32, _: &Topology) -> Result<Option<PendingRequest>> {
+        Ok(self.eligible(mask).map(|index| {
+            let submit = self.slots[index].as_ref().unwrap().submit();
+            PendingRequest {
+                token: Some(u64::from(submit.seqnum)),
+                bytes: submit.transfer_buffer_length as usize,
+                packets: submit.iso_packets.len(),
+            }
+        }))
+    }
     fn fetch<'a>(
         &'a mut self,
         mask: u32,
         _: &Topology,
         _: &'a mut [u8],
     ) -> Result<Option<Request<'a>>> {
-        let Some(index) = self.slots.iter().enumerate().position(|(i, s)| {
-            mask & (1 << i) != 0
-                && s.as_ref()
-                    .is_some_and(|s| !s.delivered && s.unlink.is_none())
-        }) else {
+        let Some(index) = self.eligible(mask) else {
             return Ok(None);
         };
         let slot = self.slots[index].as_mut().ok_or(Error::Internal)?;
@@ -608,6 +622,36 @@ mod tests {
             actual_length: 0,
             start_frame: 0,
         }
+    }
+    #[test]
+    fn admission_uses_exact_eligible_request_without_consuming_it() {
+        let (mut controller, mut peer, _) = fixture();
+        send(&mut peer, &submit(11, 1));
+        send(&mut peer, &submit(12, 2));
+        until(&mut controller, |s| s.tokens[2] == 12);
+        let topology = controller.topology.unwrap();
+        let mask = 1 << 2;
+        for _ in 0..2 {
+            let pending = controller.pending(mask, &topology).unwrap().unwrap();
+            assert_eq!(pending.token, Some(12));
+            assert_eq!(pending.bytes, 8);
+            assert_eq!(pending.packets, 0);
+        }
+        let request = controller.fetch(mask, &topology, &mut []).unwrap().unwrap();
+        assert_eq!(request.token, 12);
+        assert_eq!(request.length, 8);
+        assert!(controller.pending(mask, &topology).unwrap().is_none());
+        assert_eq!(
+            controller
+                .pending(1 << 1, &topology)
+                .unwrap()
+                .unwrap()
+                .token,
+            Some(11)
+        );
+        controller.slots[1].as_mut().unwrap().unlink = Some(13);
+        assert!(controller.pending(1 << 1, &topology).unwrap().is_none());
+        assert!(controller.pending(0, &topology).unwrap().is_none());
     }
     #[test]
     fn fragmented_requests_cancel_only_after_remote_retirement() {
