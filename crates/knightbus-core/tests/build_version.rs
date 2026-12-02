@@ -26,13 +26,17 @@ fn development_versions_follow_the_project_version_and_commit() {
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
+// Windows wall clocks can return the same timestamp to concurrent test threads.
+static NEXT_REPOSITORY: AtomicU64 = AtomicU64::new(0);
 struct Repository(PathBuf);
 impl Repository {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
-            "kb-provenance-{}-{}",
+            "kb-provenance-{}-{}-{}",
             std::process::id(),
+            NEXT_REPOSITORY.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
