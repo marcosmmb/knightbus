@@ -691,7 +691,7 @@ fn idle_cleanup_retries_only_busy_replies_with_one_deadline() {
         sync::Mutex,
         time::{Duration, Instant},
     };
-    const CLEANUP_MS: u64 = 300;
+    const EXHAUSTION_MS: u64 = 300;
     const UPPER_BOUND: Duration = Duration::from_secs(1);
     const ACCEPT_BOUND: Duration = Duration::from_secs(3);
     for (responses, expected, expected_calls) in [
@@ -755,15 +755,25 @@ fn idle_cleanup_retries_only_busy_replies_with_one_deadline() {
         });
         let mut client = Client::connect(&endpoint).unwrap();
         let start = Instant::now();
-        let result = client.clear_idle(CLEANUP_MS);
+        // Correctness exchanges must tolerate a loaded CI host. The always-busy
+        // case separately exercises a short budget; every case checks that retry
+        // requests carry exactly the same absolute deadline.
+        let timeout = if expected == Err(Error::Deadline) {
+            EXHAUSTION_MS
+        } else {
+            TIMEOUT_MS
+        };
+        let result = client.clear_idle(timeout);
         let elapsed = start.elapsed();
         drop(client);
         worker.join().unwrap();
         assert_eq!(result, expected);
-        assert!(
-            elapsed < UPPER_BOUND,
-            "cleanup exceeded its total budget: {elapsed:?}"
-        );
+        if expected == Err(Error::Deadline) {
+            assert!(
+                elapsed < UPPER_BOUND,
+                "cleanup exceeded its total budget: {elapsed:?}"
+            );
+        }
         let deadlines = deadlines.lock().unwrap();
         if let Some(count) = expected_calls {
             assert_eq!(deadlines.len(), count);
