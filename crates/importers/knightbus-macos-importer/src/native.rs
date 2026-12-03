@@ -110,6 +110,7 @@ impl ImporterProvider for Provider {
 pub struct Controller {
     handle: Option<NonNull<c_void>>,
     tokens: [u64; ENDPOINTS],
+    admitted: Option<(usize, u64)>,
     addresses: [Option<u8>; SLOTS],
     wake: Option<Arc<ThreadSignal>>,
     _memory: MemoryReservation,
@@ -125,6 +126,7 @@ impl Controller {
         Ok(Self {
             handle: None,
             tokens: [0; ENDPOINTS],
+            admitted: None,
             addresses: [None; SLOTS],
             wake: None,
             _memory: budget.reserve_memory(bytes)?,
@@ -192,7 +194,9 @@ impl Driver for Controller {
         self.handle.ok_or(Error::Denied).map(|_| ())
     }
     fn pending(&mut self, mask: u32, _: &Topology) -> Result<Option<PendingRequest>> {
-        Ok(self.next(mask)?.map(|(_, request)| PendingRequest {
+        let next = self.next(mask)?;
+        self.admitted = next.as_ref().map(|(slot, request)| (*slot, request.token));
+        Ok(next.map(|(_, request)| PendingRequest {
             token: Some(request.token),
             bytes: request.length as usize,
             packets: 0,
@@ -204,8 +208,15 @@ impl Driver for Controller {
         _: &Topology,
         scratch: &'a mut [u8],
     ) -> Result<Option<Request<'a>>> {
-        let Some((slot, mut request)) = self.next(mask)? else {
+        let Some((slot, token)) = self.admitted.take() else {
             return Ok(None);
+        };
+        if mask & (1 << slot) == 0 {
+            return Err(Error::State);
+        }
+        let mut request = NativeRequest {
+            token,
+            ..Default::default()
         };
         // SAFETY: The synchronous bridge copies at most scratch.len() bytes. A
         // canceled token yields no request, and never dereferences a stale pointer.
@@ -300,6 +311,7 @@ impl Driver for Controller {
         }
         self.wake = None;
         self.tokens.fill(0);
+        self.admitted = None;
         Ok(())
     }
 }

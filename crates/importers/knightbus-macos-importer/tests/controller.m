@@ -96,6 +96,9 @@ static void boundsAndStale(void) {
     [c drain:indexFor(0x81)];
     uint64_t fresh = c->_pending[indexFor(0x81)].token;
     assert(old != fresh);
+    KBRequest missing;
+    assert(!kb_controller_read((__bridge void *)c, old, &missing, NULL, 0, true));
+    assert(!c->_pending[indexFor(0x81)].delivered);
     assert(kb_controller_complete((__bridge void *)c, old, 0, payload, sizeof(payload)));
     assert(ep->completions == 0 && buffer[0] == 0);
     KBRequest request;
@@ -125,7 +128,17 @@ static void admittedDescriptors(void) {
     assert(!c.failed && ep->completions == 3 && c.nextToken == 0);
     assert(memcmp(buffer, descriptor, sizeof(descriptor)) == 0);
 }
+static void emptyRingLink(void) {
+    TestEndpoint *ep; KBController *c = owner(0x81, &ep);
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeLink, 0, 0);
+    [c drain:indexFor(0x81)];
+    assert(!c.failed && ep->completions == 0 && c.nextToken == 0);
+    uint8_t inputBytes[8];
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(inputBytes), (uintptr_t)inputBytes);
+    [c drain:indexFor(0x81)];
+    assert(!c.failed && c->_pending[indexFor(0x81)].token != 0);
+}
 int main(void) {
-    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); }
+    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); }
     return EXIT_SUCCESS;
 }

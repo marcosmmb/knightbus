@@ -194,7 +194,7 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
             break;
         }
     }
-    if (!success) self.failed = YES;
+    if (!success) { NSLog(@"KnightBus controller command failed: type=%u", type); self.failed = YES; }
     [self signal];
 }
 - (void)drain:(NSUInteger)index {
@@ -205,6 +205,10 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
         const IOUSBHostCIMessage *message = endpoint.currentTransferMessage;
         if (!message || !(message->control & IOUSBHostCIMessageControlValid)) return;
         IOUSBHostCIMessageType type = messageType(message);
+        // The state machine follows populated links itself. A link still exposed
+        // here marks the end of the currently available ring; the next doorbell
+        // will refresh it. It is not a USB transfer or a malformed request.
+        if (type == IOUSBHostCIMessageTypeLink) return;
         NSUInteger length = 0;
         BOOL forward = NO;
         KBRequest request = {.endpoint = (uint8_t)endpoint.endpointAddress};

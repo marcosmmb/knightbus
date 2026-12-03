@@ -41,8 +41,9 @@ def importer(root, config, enroll):
             process = subprocess.Popen(["sudo", str(executable), remote['data'], remote['control'], state,
                                         config['fingerprint'], remote['bus'], stop], stdout=log, stderr=log)
         oracle = root / 'macos-hid-result.json'
-        subprocess.run(['sudo', str(oracle_exe), 'exercise', str(oracle), str(excluded)],
-                       check=True, timeout=TIMEOUT * 2)
+        with (root / 'hid-oracle.log').open('w') as log:
+            subprocess.run(['sudo', str(oracle_exe), 'exercise', str(oracle), str(excluded)],
+                           check=True, timeout=TIMEOUT * 2, stdout=log, stderr=log)
         checks += ['real_macos_importer_attached_over_knightbus_tls', *json.loads(oracle.read_text())['assertions']]
         stop.write_text('stop')
         process.wait(timeout=TIMEOUT)
