@@ -23,10 +23,11 @@ mod selected {
 #[cfg(windows)]
 mod selected {
     use super::*;
-    pub static EXPORTER: Option<&dyn ExporterProvider> = None;
+    pub static EXPORTER: Option<&dyn ExporterProvider> =
+        Some(&knightbus_windows_exporter::native::Provider);
     pub static IMPORTER: Option<&dyn ImporterProvider> =
         Some(&knightbus_windows_importer::native::Provider);
-    pub const BROKER_EXPORTER: bool = false;
+    pub const BROKER_EXPORTER: bool = true;
     pub const BROKER_IMPORTER: bool = true;
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]

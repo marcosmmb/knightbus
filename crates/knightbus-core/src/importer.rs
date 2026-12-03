@@ -154,12 +154,17 @@ impl Mailbox {
 struct Shared<S: Signal> {
     mailbox: Mutex<Mailbox>,
     wake: Arc<S>,
-    host: crate::WakeSource,
+    host: Arc<crate::WakeSource>,
 }
 
 impl<S: Signal> std::task::Wake for Shared<S> {
     fn wake(self: Arc<Self>) {
         self.wake.notify();
+        // Budget notifications may already be in flight when the worker exits.
+        // Wake the host after releasing their mailbox ownership as well.
+        let host = self.host.clone();
+        drop(self);
+        host.notify();
     }
     fn wake_by_ref(self: &Arc<Self>) {
         self.wake.notify();
@@ -189,7 +194,9 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> Backend<D, F> {
             return Err(Error::Unsupported);
         }
         let reservation = budget.reserve_memory(
-            std::mem::size_of::<Shared<D::Signal>>() + ARC_COUNTERS * std::mem::size_of::<usize>(),
+            std::mem::size_of::<Shared<D::Signal>>()
+                + std::mem::size_of::<crate::WakeSource>()
+                + 2 * ARC_COUNTERS * std::mem::size_of::<usize>(),
         )?;
         let wake = Arc::new(D::Signal::new(&budget)?);
         // Reject an unusable custom budget before opening or publishing native
@@ -224,7 +231,7 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> Backend<D, F> {
                     _reservation: reservation,
                 }),
                 wake,
-                host: crate::WakeSource::default(),
+                host: Arc::new(crate::WakeSource::default()),
             }),
         })
     }
@@ -268,7 +275,12 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> ImporterBackend for B
                         Err(e) => State::Failed(e),
                     };
                     drop(m);
-                    shared.notify_host();
+                    // The final scheduler callback must not retain USB storage.
+                    // Keep the registration live so replacing a scheduler during
+                    // retirement cannot lose this notification.
+                    let host = shared.host.clone();
+                    drop(shared);
+                    host.notify();
                 })
                 .is_err()
             {
@@ -347,6 +359,13 @@ impl<D: Driver, F: FnOnce() -> Result<D> + Send + 'static> ImporterBackend for B
         let mut m = self.lock();
         m.stop = true;
         self.shared.wake.notify();
+        if matches!(m.state, State::Retired | State::Failed(_))
+            && Arc::strong_count(&self.shared) != 1
+        {
+            // Terminal state is published before the worker releases its owner.
+            // Its final notification (or an in-flight budget wake) retries us.
+            return Poll::Pending;
+        }
         if m.native_retired
             && !matches!(m.state, State::Attaching | State::Active | State::Draining)
         {
@@ -413,6 +432,9 @@ fn run<D: Driver>(
         )
         .run()
     })();
+    // Errors and normal shutdown both withdraw credit notifications. Otherwise
+    // an exhausted budget could retain the mailbox after the worker has exited.
+    budget.cancel_notification(&Waker::from(shared.clone()));
     // No worker storage is released before native removal and handle teardown.
     let retired = driver.detach();
     drop(driver);
@@ -489,8 +511,6 @@ impl<'a, D: Driver> Pump<'a, D> {
         self.driver.notifications(self.shared.wake.clone())?;
         loop {
             if self.shared.mailbox.lock().unwrap().stop {
-                self.budget
-                    .cancel_notification(&Waker::from(self.shared.clone()));
                 return Ok(());
             }
             let mut progressed = self.complete()?;

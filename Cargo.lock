@@ -489,6 +489,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "knightbus-native-windows-test"
+version = "0.1.0"
+dependencies = [
+ "knightbus-core",
+ "knightbus-platform",
+ "knightbus-transport",
+ "knightbus-windows-importer",
+ "serde_json",
+]
+
+[[package]]
 name = "knightbus-platform"
 version = "0.1.0"
 dependencies = [
@@ -496,6 +507,7 @@ dependencies = [
  "knightbus-linux-exporter",
  "knightbus-linux-importer",
  "knightbus-macos-exporter",
+ "knightbus-windows-exporter",
  "knightbus-windows-importer",
  "rustix",
 ]
@@ -541,6 +553,15 @@ version = "0.1.0"
 [[package]]
 name = "knightbus-usbip"
 version = "0.1.0"
+
+[[package]]
+name = "knightbus-windows-exporter"
+version = "0.1.0"
+dependencies = [
+ "knightbus-core",
+ "knightbus-usb",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "knightbus-windows-importer"

@@ -40,7 +40,16 @@ public static class KnightBusHidOracle {
         if (!condition) throw new InvalidOperationException(assertion + ": " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
     }
 
-    static SafeFileHandle Find() {
+    static readonly HashSet<string> Existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    static string SelectedPath;
+
+    public static void ExcludePresentDevices() {
+        Existing.Clear();
+        SelectedPath = null;
+        using (var handle = Find(true)) { }
+    }
+
+    static SafeFileHandle Find(bool baseline = false) {
         Guid guid; HidD_GetHidGuid(out guid);
         IntPtr set = SetupDiGetClassDevsW(ref guid, null, IntPtr.Zero, Present | DeviceInterface);
         Check(set != Invalid, "enumerate HID devices");
@@ -55,10 +64,14 @@ public static class KnightBusHidOracle {
                     Marshal.WriteInt32(detail, DetailSizeX64);
                     Check(SetupDiGetDeviceInterfaceDetailW(set, ref info, detail, required, out required, IntPtr.Zero), "HID device path");
                     string path = Marshal.PtrToStringUni(IntPtr.Add(detail, DevicePathOffset));
+                    if (!baseline && (Existing.Contains(path) || (SelectedPath != null && !String.Equals(path, SelectedPath, StringComparison.OrdinalIgnoreCase)))) continue;
                     var handle = CreateFileW(path, ReadWrite, ShareReadWrite, IntPtr.Zero, OpenExisting, Overlapped, IntPtr.Zero);
                     if (handle.IsInvalid) { handle.Dispose(); continue; }
                     var attributes = new Attributes { Size = (uint)Marshal.SizeOf(typeof(Attributes)) };
-                    if (HidD_GetAttributes(handle, ref attributes) && attributes.Vendor == Vendor && attributes.Product == Product) return handle;
+                    if (HidD_GetAttributes(handle, ref attributes) && attributes.Vendor == Vendor && attributes.Product == Product) {
+                        if (baseline) Existing.Add(path);
+                        else { SelectedPath = path; return handle; }
+                    }
                     handle.Dispose();
                 } finally { Marshal.FreeHGlobal(detail); }
             }

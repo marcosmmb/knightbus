@@ -16,7 +16,7 @@ class NativeMatrixTests(unittest.TestCase):
                 'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '1', 'NATIVE_PAIR': pair}
 
     def test_pairs_have_distinct_coordination_credentials(self):
-        pairs = ['mac-windows', 'mac-linux', 'linux-windows', 'linux-linux']
+        pairs = ['mac-windows', 'mac-linux', 'linux-windows', 'linux-linux', 'windows-windows', 'windows-linux']
         self.assertEqual(len({authorization(self.environment(p)) for p in pairs}), len(pairs))
 
     def test_mac_windows_keeps_all_existing_assertions(self):
@@ -25,8 +25,11 @@ class NativeMatrixTests(unittest.TestCase):
     def test_linux_windows_requires_the_same_control_checks_as_mac_windows(self):
         self.assertEqual(required_checks('linux-windows'), WINDOWS_REQUIRED)
 
+    def test_windows_exporter_requires_all_windows_importer_checks(self):
+        self.assertEqual(required_checks('windows-windows'), WINDOWS_REQUIRED)
+
     def test_linux_pairs_require_roundtrip_and_native_retirement(self):
-        for selected in ['mac-linux', 'linux-linux']:
+        for selected in ['mac-linux', 'linux-linux', 'windows-linux']:
             checks = required_checks(selected)
             self.assertIn('linux_interrupt_round_trip_payload_exact', checks)
             self.assertIn('linux_control_input_payload_exact', checks)

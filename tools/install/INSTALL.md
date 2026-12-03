@@ -135,3 +135,26 @@ The app checks for the installed USB/IP controller before remote capture. If it
 is missing, rerun setup. If the driver cannot start, check Device Manager and
 restart Windows. After a daemon crash, a restart may be needed to release stale
 virtual devices. Normal **Quit KnightBus** disconnects them cleanly.
+
+## Windows USB capture
+
+Sharing a local Windows USB device requires the signed UsbDk 1.0.22 x64 runtime
+in addition to KnightBus. From an administrator PowerShell in a source checkout:
+
+```powershell
+python tools/windows_capture_driver.py "$env:TEMP/knightbus-usbdk"
+```
+
+This verifies the pinned upstream installer and its signature before installation.
+If installation reports a required restart, restart Windows before sharing devices.
+KnightBus uses the installed broker for privileged capture; do not run the network
+daemon as administrator. Select the exporter role using the normal daemon or SDK
+configuration. The existing importer driver remains installed independently.
+
+Capture is exclusive and temporary. Applications on the exporting computer lose
+access while the remote importer owns the device; the local driver returns when
+the session ends. This adapter currently rejects storage, devices with more than
+one configuration, and ambiguous Windows device identities. Unconfiguring or
+switching configurations is unsupported. Native virtual-device tests cover HID
+feature/control and interrupt transfers; they do not establish compatibility with
+every physical device or isochronous workload.

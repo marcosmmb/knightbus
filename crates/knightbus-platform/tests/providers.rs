@@ -6,7 +6,7 @@ const RESOURCES: ResourceLimits = ResourceLimits {
     requests: Capabilities::MAX_REQUESTS,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn invalid_capture_is_rejected_before_native_discovery_or_consent() {
     let budget = Budget::new(RESOURCES);

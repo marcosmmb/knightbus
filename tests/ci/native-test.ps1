@@ -9,6 +9,8 @@ $pollMilliseconds = 200
 $checks = [Collections.Generic.List[string]]::new()
 $importer = $null
 try {
+    Add-Type -Path (Join-Path $root 'hid-reader.cs')
+    [KnightBusHidOracle]::ExcludePresentDevices()
     $fingerprint = (& $executable identity $state).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Importer identity initialization failed' }
     $exporterCertificate = Join-Path $root 'exporter.der'
@@ -26,7 +28,6 @@ try {
     # Keep the OS handle so Windows PowerShell can retrieve ExitCode after exit.
     # https://github.com/PowerShell/PowerShell/issues/5421
     $null = $importer.Handle
-    Add-Type -Path (Join-Path $root 'hid-reader.cs')
     $deadline = (Get-Date).AddSeconds($timeoutSeconds)
     while (-not [KnightBusHidOracle]::PresentInWindows()) {
         if ($importer.HasExited) { throw 'Real importer exited before Windows HID enumeration' }
