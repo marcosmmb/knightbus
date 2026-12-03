@@ -86,9 +86,15 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
 - (void)command:(IOUSBHostCIMessage)command;
 - (void)drain:(NSUInteger)index;
 - (void)signal;
+- (void)fail:(NSString *)reason;
 @end
 
 @implementation KBController
+- (void)fail:(NSString *)reason {
+    if (!self.failed) NSLog(@"KnightBus virtual USB controller: %@", reason);
+    self.failed = YES;
+    [self signal];
+}
 - (void)signal { if (self.wake) self.wake(self.context); }
 - (BOOL)start {
     self.queue = dispatch_queue_create("org.knightbus.usb.import", DISPATCH_QUEUE_SERIAL);
@@ -172,7 +178,7 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
         IOUSBHostCIEndpointStateMachine *endpoint = [[IOUSBHostCIEndpointStateMachine alloc] initWithInterface:self.host command:&command error:NULL];
         if (endpoint) {
             NSUInteger index = indexFor(endpoint.endpointAddress);
-            if (_endpoints[index]) self.failed = YES;
+            if (_endpoints[index]) [self fail:@"Duplicate endpoint creation"];
             else {
                 _endpoints[index] = endpoint;
                 success = [endpoint respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:NULL];
@@ -245,34 +251,35 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
                 NSUInteger requested = message->data0 & IOUSBHostCINormalTransferData0Length;
                 void *buffer = (void *)(uintptr_t)message->data1;
                 if (self.controlInput) {
-                    if (!self.controlReady || self.controlOffset > self.controlLength) { self.failed = YES; return; }
+                    if (!self.controlReady || self.controlOffset > self.controlLength) { [self fail:@"Control input stage without a response"]; return; }
                     length = MIN(requested, self.controlLength - self.controlOffset);
                     if (length) memcpy(buffer, _control + self.controlOffset, length);
                     self.controlOffset += length;
                 } else {
-                    if (requested > self.controlExpected - self.controlLength) { self.failed = YES; return; }
+                    if (requested > self.controlExpected - self.controlLength) { [self fail:@"Control output exceeds setup length"]; return; }
                     if (requested) memcpy(_control + self.controlLength, buffer, requested);
                     self.controlLength += requested;
                     length = requested;
-                    forward = self.controlLength == self.controlExpected;
+                    forward = !self.controlReady && self.controlLength == self.controlExpected;
                 }
             } else if (type == IOUSBHostCIMessageTypeStatusTransfer) {
-                if (!self.controlReady) { self.failed = YES; return; }
-            } else { self.failed = YES; return; }
+                if (!self.controlReady) { [self fail:@"Control status stage without a response"]; return; }
+            } else { [self fail:[NSString stringWithFormat:@"Unexpected transfer type=%u endpoint=%lu", type, (unsigned long)endpoint.endpointAddress]]; return; }
             if (forward) { memcpy(request.setup, _setup, KB_SETUP_BYTES); request.length = (uint32_t)self.controlExpected; }
         } else if (type == IOUSBHostCIMessageTypeNormalTransfer) {
             request.length = message->data0 & IOUSBHostCINormalTransferData0Length;
-            if (request.length > KB_MAX_TRANSFER) { self.failed = YES; return; }
+            if (request.length > KB_MAX_TRANSFER) { [self fail:@"Transfer exceeds admitted buffer limit"]; return; }
             forward = YES;
-        } else { self.failed = YES; return; }
+        } else { [self fail:[NSString stringWithFormat:@"Unexpected transfer type=%u endpoint=%lu", type, (unsigned long)endpoint.endpointAddress]]; return; }
         if (forward) {
-            if (self.nextToken == UINT64_MAX) { self.failed = YES; return; }
+            if (self.nextToken == UINT64_MAX) { [self fail:@"Request token exhausted"]; return; }
             request.token = ++self.nextToken;
             _pending[index] = (Pending){.token=request.token, .message=message, .request=request};
             [self signal];
             return;
         }
-        if (![endpoint enqueueTransferCompletionForMessage:message status:IOUSBHostCIMessageStatusSuccess transferLength:length error:NULL]) { self.failed = YES; return; }
+        NSError *error = nil;
+        if (![endpoint enqueueTransferCompletionForMessage:message status:IOUSBHostCIMessageStatusSuccess transferLength:length error:&error]) { [self fail:[NSString stringWithFormat:@"Native stage completion failed: %@", error]]; return; }
     }
     // A bounded drain yields to command handling without losing pending work.
     __weak KBController *owner = self;
@@ -348,6 +355,7 @@ bool kb_controller_complete(void *handle, uint64_t token, int32_t status, const 
             IOUSBHostCIEndpointStateMachine *endpoint = controller->_endpoints[i];
             if (!pending->delivered || length > pending->request.length || endpoint.endpointState != IOUSBHostCIEndpointStateActive || endpoint.currentTransferMessage != pending->message) { success = false; return; }
             NSUInteger nativeLength = length;
+            IOUSBHostCIMessageStatus completionStatus = nativeStatus(status);
             if (i == 0) {
                 controller.controlReady = YES;
                 if (controller.controlInput) {
@@ -359,11 +367,14 @@ bool kb_controller_complete(void *handle, uint64_t token, int32_t status, const 
                     NSUInteger lastStage = pending->message->data0 & IOUSBHostCINormalTransferData0Length;
                     NSUInteger earlierStages = controller.controlExpected - lastStage;
                     nativeLength = length > earlierStages ? length - earlierStages : 0;
+                    // Earlier OUT stages were acknowledged while assembling the
+                    // request. Never report success if the peer accepted fewer.
+                    if (status == 0 && length < earlierStages) completionStatus = IOUSBHostCIMessageStatusProtocolError;
                 }
             } else if (pending->request.endpoint & DirectionIn) {
                 if (length) memcpy((void *)(uintptr_t)pending->message->data1, payload, length);
             }
-            success = [endpoint enqueueTransferCompletionForMessage:pending->message status:nativeStatus(status) transferLength:status == 0 ? nativeLength : 0 error:NULL];
+            success = [endpoint enqueueTransferCompletionForMessage:pending->message status:completionStatus transferLength:completionStatus == IOUSBHostCIMessageStatusSuccess ? nativeLength : 0 error:NULL];
             *pending = (Pending){0};
             if (success) [controller drain:i];
             else controller.failed = YES;

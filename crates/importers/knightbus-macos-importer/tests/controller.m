@@ -138,7 +138,32 @@ static void emptyRingLink(void) {
     [c drain:indexFor(0x81)];
     assert(!c.failed && c->_pending[indexFor(0x81)].token != 0);
 }
+static void zeroLengthControlIsForwardedOnce(void) {
+    TestEndpoint *ep; KBController *c = owner(0, &ep);
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeSetupTransfer, 0, UINT64_C(0x0000000000010940));
+    ep->messages[1] = stage(IOUSBHostCIMessageTypeNormalTransfer, 0, 0);
+    ep->messages[2] = stage(IOUSBHostCIMessageTypeStatusTransfer, 0, 0);
+    [c drain:0];
+    KBRequest request;
+    uint64_t token = c->_pending[0].token;
+    assert(kb_controller_read((__bridge void *)c, token, &request, NULL, 0, true));
+    assert(kb_controller_complete((__bridge void *)c, token, 0, NULL, 0));
+    assert(!c.failed && ep->completions == 3 && c.nextToken == 1);
+}
+static void shortOutputCannotUndoAcknowledgedStages(void) {
+    TestEndpoint *ep; KBController *c = owner(0, &ep);
+    uint8_t first[] = {1,2}, second[] = {3,4};
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeSetupTransfer, 0, UINT64_C(0x0004000003000921));
+    ep->messages[1] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(first), (uintptr_t)first);
+    ep->messages[2] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(second), (uintptr_t)second);
+    [c drain:0];
+    KBRequest request; uint8_t copy[4];
+    uint64_t token = c->_pending[0].token;
+    assert(kb_controller_read((__bridge void *)c, token, &request, copy, sizeof(copy), true));
+    assert(kb_controller_complete((__bridge void *)c, token, 0, copy, 1));
+    assert(ep->lastStatus == IOUSBHostCIMessageStatusProtocolError);
+}
 int main(void) {
-    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); }
+    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); zeroLengthControlIsForwardedOnce(); shortOutputCannotUndoAcknowledgedStages(); }
     return EXIT_SUCCESS;
 }

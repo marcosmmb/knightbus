@@ -62,3 +62,11 @@ def importer(root, config, enroll):
                 process.terminate()
                 process.wait(timeout=TIMEOUT)
 
+        # Keep native API failures diagnosable without enabling production hooks.
+        with (root / 'controller-system.log').open('w') as log:
+            try:
+                subprocess.run(['sudo', '/usr/bin/log', 'show', '--last', '2m', '--style', 'compact',
+                                '--predicate', 'process == "knightbus-native-macos-test"'],
+                               stdout=log, stderr=log, timeout=TIMEOUT, check=False)
+            except subprocess.TimeoutExpired:
+                pass
