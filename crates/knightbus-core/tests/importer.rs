@@ -245,6 +245,62 @@ fn malformed_native_request_fails_closed_and_retires() {
     drop(backend);
     wait(|| budget.usage().bytes == 0);
 }
+
+#[test]
+fn final_notification_does_not_retain_retired_native_storage() {
+    use std::{sync::mpsc, task::Wake};
+    const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(3);
+    struct PausedScheduler {
+        lab: Arc<Mutex<Lab>>,
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Wake for PausedScheduler {
+        fn wake(self: Arc<Self>) {
+            if self.lab.lock().unwrap().detached {
+                self.entered.send(()).unwrap();
+                self.resume.lock().unwrap().recv().unwrap();
+            }
+        }
+    }
+    struct Replacement(AtomicBool);
+    impl Wake for Replacement {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let budget = budget();
+    let lab = Arc::new(Mutex::new(Lab::default()));
+    let state = lab.clone();
+    let descriptors = DescriptorSet::new(&budget, &DEVICE, &CONFIG, &[], Speed::Full).unwrap();
+    let mut backend =
+        importer::Backend::new(move || Ok(Native(state)), descriptors, budget.clone()).unwrap();
+    let (entered, notification) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    backend.set_waker(Some(
+        Arc::new(PausedScheduler {
+            lab,
+            entered,
+            resume: Mutex::new(paused),
+        })
+        .into(),
+    ));
+    wait(|| matches!(backend.attach(SESSION, &device()), Poll::Ready(Ok(()))));
+    let _ = backend.detach(SESSION);
+    notification.recv_timeout(NOTIFICATION_TIMEOUT).unwrap();
+    // Registration remains usable while the previous scheduler is in a callback.
+    let replacement = Arc::new(Replacement(AtomicBool::new(false)));
+    backend.set_waker(Some(replacement.clone().into()));
+    let detached = backend.detach(SESSION);
+    drop(backend);
+    let usage = budget.usage();
+    // Release the worker even when an assertion below detects a regression.
+    resume.send(()).unwrap();
+    assert!(replacement.0.load(Ordering::SeqCst));
+    assert_eq!(detached, Poll::Ready(Ok(())));
+    assert_eq!(usage, Usage::default());
+}
+
 #[test]
 fn unsupported_device_is_rejected_before_native_factory_runs() {
     let budget = budget();
