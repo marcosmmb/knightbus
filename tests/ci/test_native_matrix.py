@@ -22,14 +22,15 @@ class NativeMatrixTests(unittest.TestCase):
     def test_mac_windows_keeps_all_existing_assertions(self):
         self.assertEqual(required_checks('mac-windows'), WINDOWS_REQUIRED)
 
-    def test_kernel_fixture_excludes_only_unsupported_feature_echo(self):
-        self.assertEqual(WINDOWS_REQUIRED - required_checks('linux-windows'),
-                         {'windows_control_input_payload_exact', 'windows_control_output_echo_exact'})
+    def test_linux_windows_requires_the_same_control_checks_as_mac_windows(self):
+        self.assertEqual(required_checks('linux-windows'), WINDOWS_REQUIRED)
 
     def test_linux_pairs_require_roundtrip_and_native_retirement(self):
         for selected in ['mac-linux', 'linux-linux']:
             checks = required_checks(selected)
             self.assertIn('linux_interrupt_round_trip_payload_exact', checks)
+            self.assertIn('linux_control_input_payload_exact', checks)
+            self.assertIn('linux_control_output_echo_exact', checks)
             self.assertIn('native_linux_importer_budget_zero_after_detach', checks)
             self.assertIn('linux_hid_device_removed_after_detach', checks)
 
@@ -43,18 +44,16 @@ class NativeMatrixTests(unittest.TestCase):
             (source / 'idVendor').write_text('1209')
             self.assertEqual(usb_device_path(hid), source.resolve())
 
-    def test_fixture_cleanup_never_detaches_a_reused_kernel_port(self):
+    def test_fixture_cleanup_never_terminates_a_reused_process(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / 'fixture-state.json').write_text(json.dumps({
-                'processes': [], 'port': 0, 'kernel_device': '00010001'}))
-            (root / 'status').write_text('hub port sta spd dev sockfd local_busid\n'
-                                       'hs 0000 006 003 00020002 000000 4-1\n')
-            with patch('linux_fixture.CONTROLLER', root), patch('linux_fixture.run') as command:
-                with self.assertRaisesRegex(RuntimeError, 'port was reused'):
+            state = root / 'fixture-state.json'
+            state.write_text(json.dumps({'processes': [{'pid': 1234, 'started': '10'}]}))
+            with patch('linux_fixture.process_identity', return_value='11'), patch('linux_fixture.os.kill') as kill:
+                with self.assertRaisesRegex(RuntimeError, 'PID was reused'):
                     cleanup(root)
-                command.assert_not_called()
-            self.assertTrue((root / 'fixture-state.json').exists())
+                kill.assert_not_called()
+            self.assertTrue(state.exists())
 
     def test_unknown_pair_is_rejected_everywhere(self):
         with patch.dict('os.environ', {'NATIVE_PAIR': 'unknown'}):

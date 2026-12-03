@@ -129,15 +129,19 @@ jobs:
         if: matrix.role == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y linux-tools-$(uname -r)
           # Azure kernels ship their modules without a modules-extra package.
           # Install that split package only on images that actually provide it.
           if apt-cache show "linux-modules-extra-$(uname -r)" >/dev/null 2>&1; then
             sudo apt-get install -y "linux-modules-extra-$(uname -r)"
           fi
           modinfo vhci_hcd
-          modinfo usbip_vudc
-          modinfo libcomposite
+          if [[ "${{ matrix.side }}" == exporter ]]; then
+            sudo apt-get install -y linux-headers-$(uname -r) build-essential
+            gcc_version=$(sed -n 's/^CONFIG_GCC_VERSION=//p' /lib/modules/$(uname -r)/build/.config)
+            sudo apt-get install -y "gcc-$((gcc_version / 10000))"
+            modinfo raw_gadget
+            python3 tests/ci/prepare_linux_fixture.py "$PROBE_DIR/dummy-controller"
+          fi
           cargo build -p knightbus -p knightbusd -p knightbus-native-linux-test --locked
       - name: Build OS-visible Mac USB peripheral
         if: matrix.role == 'mac'

@@ -1,44 +1,73 @@
-"""Gadget readiness races must not terminate the native test peripheral."""
-import errno
-from pathlib import Path
-import unittest
-from unittest.mock import call, patch
+"""The synthetic device must implement real HID control data stages."""
+from unittest import TestCase, main
+from unittest.mock import Mock
 
-import linux_fixture
+from hid_reports import INITIAL, FEATURE_OUTPUT, INTERRUPT_OUTPUT, REPORT_BYTES
+from linux_raw_hid import (HidDevice, Hid, ReportType, Descriptor, Standard, SETUP,
+                           REPORT_DESCRIPTOR, CONFIGURATION, CONFIGURATION_BYTES,
+                           CONTROL_IN_CLASS_INTERFACE, CONTROL_OUT_CLASS_INTERFACE,
+                           CONTROL_IN_STANDARD_INTERFACE, CONTROL_OUT_STANDARD_DEVICE,
+                           VALUE_TYPE_SHIFT)
 
-TEST_FD = 7
-FIRST_REPORT = bytes.fromhex('10 21 32 43 54 65 76 87')
-NEXT_REPORT = bytes.fromhex('ff ee dd cc bb aa 99 88')
+
+def setup(kind, command, value=0, length=0, index=0):
+    return SETUP.pack(kind, command, value, index, length)
 
 
-class GadgetEchoTests(unittest.TestCase):
-    def test_readiness_race_preserves_report_and_allows_later_echo(self):
-        with patch('linux_fixture.os.open', return_value=TEST_FD), \
-                patch('linux_fixture.os.close') as close, \
-                patch('linux_fixture.time.monotonic', side_effect=[0, 0, 0, 0, linux_fixture.LIFETIME]), \
-                patch('linux_fixture.select.select', return_value=([TEST_FD], [], [])), \
-                patch('linux_fixture.os.read', side_effect=[
-                    FIRST_REPORT, BlockingIOError(errno.EAGAIN, 'queue drained'), NEXT_REPORT]), \
-                patch('linux_fixture.os.write') as write:
-            linux_fixture.echo(Path('unused'))
-        self.assertEqual(write.call_args_list, [call(TEST_FD, FIRST_REPORT),
-                                              call(TEST_FD, FIRST_REPORT), call(TEST_FD, NEXT_REPORT)])
-        close.assert_called_once_with(TEST_FD)
+class GadgetControlTests(TestCase):
+    def test_feature_read_write_and_interrupt_share_real_device_state(self):
+        device = HidDevice()
+        gadget = Mock()
+        value = ReportType.FEATURE << VALUE_TYPE_SHIFT
+        read = setup(CONTROL_IN_CLASS_INTERFACE, Hid.GET_REPORT, value, REPORT_BYTES)
+        device.control(read, gadget)
+        gadget.write_control.assert_called_once_with(INITIAL)
+        gadget.read_control.return_value = FEATURE_OUTPUT
+        device.control(setup(CONTROL_OUT_CLASS_INTERFACE, Hid.SET_REPORT, value, REPORT_BYTES), gadget)
+        gadget.read_control.assert_called_once_with(REPORT_BYTES)
+        device.control(read, gadget)
+        self.assertEqual(gadget.write_control.call_args.args, (FEATURE_OUTPUT,))
+        device.accept(INTERRUPT_OUTPUT)
+        device.control(read, gadget)
+        self.assertEqual(gadget.write_control.call_args.args, (INTERRUPT_OUTPUT,))
+        gadget.stall.assert_not_called()
 
-    def test_invalid_report_and_real_io_failure_still_fail_and_close(self):
-        for outcome, expected in [(b'short', RuntimeError), (OSError(errno.EIO, 'device failed'), OSError)]:
-            with self.subTest(outcome=outcome), \
-                    patch('linux_fixture.os.open', return_value=TEST_FD), \
-                    patch('linux_fixture.os.close') as close, \
-                    patch('linux_fixture.time.monotonic', return_value=0), \
-                    patch('linux_fixture.select.select', return_value=([TEST_FD], [], [])), \
-                    patch('linux_fixture.os.read', side_effect=[outcome]), \
-                    patch('linux_fixture.os.write') as write:
-                with self.assertRaises(expected):
-                    linux_fixture.echo(Path('unused'))
-                write.assert_not_called()
-                close.assert_called_once_with(TEST_FD)
+    def test_feature_invalid_id_interface_type_and_width_stall_without_changing_data(self):
+        for value, length, interface in [(ReportType.FEATURE << VALUE_TYPE_SHIFT | 1, REPORT_BYTES, 0),
+                                         (ReportType.INPUT << VALUE_TYPE_SHIFT, REPORT_BYTES, 0),
+                                         (ReportType.FEATURE << VALUE_TYPE_SHIFT, REPORT_BYTES - 1, 0),
+                                         (ReportType.FEATURE << VALUE_TYPE_SHIFT, REPORT_BYTES, 1)]:
+            with self.subTest(value=value, length=length, interface=interface):
+                device, gadget = HidDevice(), Mock()
+                device.control(setup(CONTROL_OUT_CLASS_INTERFACE, Hid.SET_REPORT, value, length, interface), gadget)
+                gadget.stall.assert_called_once_with()
+                gadget.read_control.assert_not_called()
+                self.assertEqual(device.report, INITIAL)
+
+    def test_short_native_control_receive_fails_instead_of_claiming_echo(self):
+        device, gadget = HidDevice(), Mock()
+        gadget.read_control.return_value = FEATURE_OUTPUT[:-1]
+        with self.assertRaisesRegex(RuntimeError, 'report width'):
+            device.control(setup(CONTROL_OUT_CLASS_INTERFACE, Hid.SET_REPORT,
+                                 ReportType.FEATURE << VALUE_TYPE_SHIFT, REPORT_BYTES), gadget)
+        self.assertEqual(device.report, INITIAL)
+
+    def test_enumeration_advertises_feature_reports_and_bounds_descriptor_reads(self):
+        self.assertEqual(len(CONFIGURATION), CONFIGURATION_BYTES)
+        self.assertIn(bytes.fromhex('b1 02'), REPORT_DESCRIPTOR)
+        device, gadget = HidDevice(), Mock()
+        device.control(setup(CONTROL_IN_STANDARD_INTERFACE, Standard.GET_DESCRIPTOR,
+                             Descriptor.REPORT << VALUE_TYPE_SHIFT, REPORT_BYTES), gadget)
+        gadget.write_control.assert_called_once_with(REPORT_DESCRIPTOR[:REPORT_BYTES])
+
+    def test_configuration_ack_follows_successful_endpoint_setup(self):
+        device, gadget = HidDevice(), Mock()
+        gadget.configure.side_effect = OSError('cannot enable endpoints')
+        with self.assertRaises(OSError):
+            device.control(setup(CONTROL_OUT_STANDARD_DEVICE, Standard.SET_CONFIGURATION, 1), gadget)
+        gadget.read_control.assert_not_called()
+        self.assertEqual(device.configuration, 0)
 
 
 if __name__ == '__main__':
-    unittest.main()
+    main()

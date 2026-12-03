@@ -1,16 +1,37 @@
 """Native Linux hidraw application oracle, restricted to the virtual CI device."""
 import argparse
 import json
+from enum import IntEnum
 import os
 from pathlib import Path
 import select
 import time
 
+from hid_reports import INITIAL, FEATURE_OUTPUT, INTERRUPT_OUTPUT as OUTPUT, REPORT_BYTES, REPORT_ID, REPORT_WITH_ID_BYTES
+from linux_ioctl import Direction, request
+
 TIMEOUT = 30
 POLL = .05
-REPORT_BYTES = 8
-INITIAL = bytes.fromhex('4b 42 01 23 45 67 89 ab')
-OUTPUT = bytes.fromhex('ff ee dd cc bb aa 99 88')
+
+
+class Feature(IntEnum):
+    SET = request(Direction.READ_WRITE, 'H', 0x06, REPORT_WITH_ID_BYTES)
+    GET = request(Direction.READ_WRITE, 'H', 0x07, REPORT_WITH_ID_BYTES)
+
+
+def feature_read(fd, expected):
+    import fcntl
+    report = bytearray([REPORT_ID]) + bytearray(REPORT_BYTES)
+    count = fcntl.ioctl(fd, Feature.GET, report, True)
+    if count != REPORT_WITH_ID_BYTES or report != bytes([REPORT_ID]) + expected:
+        raise RuntimeError('Native feature input payload did not match')
+
+
+def feature_write(fd, payload):
+    import fcntl
+    report = bytearray([REPORT_ID]) + bytearray(payload)
+    if fcntl.ioctl(fd, Feature.SET, report, True) != REPORT_WITH_ID_BYTES:
+        raise RuntimeError('Incomplete native feature output report')
 
 
 def devices():
@@ -45,11 +66,15 @@ def exercise(output, excluded):
     identity = str(selected.resolve())
     fd = os.open(Path('/dev') / selected.name, os.O_RDWR | os.O_NONBLOCK)
     try:
+        feature_read(fd, INITIAL)
         read_exact(fd, INITIAL)
-        if os.write(fd, b'\0' + OUTPUT) != REPORT_BYTES + 1:
+        feature_write(fd, FEATURE_OUTPUT)
+        feature_read(fd, FEATURE_OUTPUT)
+        if os.write(fd, bytes([REPORT_ID]) + OUTPUT) != REPORT_WITH_ID_BYTES:
             raise RuntimeError('Incomplete HID output report')
         read_exact(fd, OUTPUT)
-        output.write_text(json.dumps({'device': identity, 'assertions': ['linux_hid_vid_pid_enumerated', 'linux_interrupt_input_payload_exact',
+        output.write_text(json.dumps({'device': identity, 'assertions': ['linux_hid_vid_pid_enumerated', 'linux_control_input_payload_exact',
+                                      'linux_control_output_echo_exact', 'linux_interrupt_input_payload_exact',
                                       'linux_interrupt_round_trip_payload_exact']}))
     finally:
         os.close(fd)

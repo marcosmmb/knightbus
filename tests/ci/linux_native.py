@@ -19,6 +19,8 @@ REQUIRED = frozenset({
     'real_linux_importer_attached_over_knightbus_tls',
     'linux_hid_vid_pid_enumerated',
     'linux_interrupt_input_payload_exact',
+    'linux_control_input_payload_exact',
+    'linux_control_output_echo_exact',
     'linux_interrupt_round_trip_payload_exact',
     'linux_hid_device_removed_after_detach',
     'native_linux_importer_budget_zero_after_detach',
@@ -53,7 +55,7 @@ class LinuxHost(NativeHost):
         self.assertions += ['real_linux_exporter_enumerates_native_usb_fixture',
                             'real_linux_exporter_reads_native_descriptors']
         fingerprint = self.command('identity', self.state)
-        return {'mode': 'native-usb-e2e', 'profile': 'interrupt', 'fingerprint': fingerprint,
+        return {'mode': 'native-usb-e2e', 'fingerprint': fingerprint,
                 'certificate': base64.b64encode((self.state / 'certificate.der').read_bytes()).decode()}
 
     def enroll(self, enrollment):

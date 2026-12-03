@@ -34,7 +34,7 @@ try {
         Start-Sleep -Milliseconds $pollMilliseconds
     }
     $checks.Add('real_windows_importer_attached_over_knightbus_tls')
-    foreach ($assertion in [KnightBusHidOracle]::Run($Configuration.profile -ne 'interrupt')) { $checks.Add($assertion) }
+    foreach ($assertion in [KnightBusHidOracle]::Run()) { $checks.Add($assertion) }
     [IO.File]::WriteAllText($stop, 'stop')
     if (-not $importer.WaitForExit($timeoutSeconds * 1000)) { throw 'Importer did not retire its native device' }
     if ($null -eq $importer.ExitCode) { throw 'Importer exit code was unavailable' }

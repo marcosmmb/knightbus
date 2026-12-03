@@ -49,10 +49,7 @@ def required_checks(selected):
     if selected in {'mac-linux', 'linux-linux'}:
         from linux_native import REQUIRED
         return REQUIRED
-    if selected == 'linux-windows':
-        # The kernel HID gadget implements interrupt reports, not feature echo.
-        return WINDOWS_REQUIRED - {'windows_control_input_payload_exact', 'windows_control_output_echo_exact'}
-    if selected == 'mac-windows':
+    if selected in {'mac-windows', 'linux-windows'}:
         return WINDOWS_REQUIRED
     raise ValueError('Unknown native exporter/importer pair')
 
