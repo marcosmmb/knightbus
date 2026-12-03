@@ -273,7 +273,24 @@ not USB payloads or private keys.
 
 ## Application hosting
 
-`knightbus-sdk` composes the native backends and existing core/transport hosts.
+`knightbus-core::platform` defines exporter discovery, inspection and capture
+preparation, and importer capabilities and backend construction. Each native
+crate implements these setup contracts as well as the existing transfer-driver
+contract. Native handles, storage-consent mechanisms and controller APIs stay
+inside those crates. Preparation creates a lazy backend; an authorized attachment
+still owns physical capture.
+
+`knightbus-platform` selects the available providers and broker-supported roles
+at compile time. `knightbus-sdk` composes these providers with the existing
+core/transport hosts and privileged broker proxies. Shared hosting does not
+select OS APIs. Broker-issued device generations remain authoritative, and broker
+errors never cause a fallback to direct native access.
+
+Native backend libraries do not depend on transport. The standalone
+`knightbus-macos-exporter-cli` and `knightbus-windows-importer-cli` application
+packages own their network wiring and retain the executable names
+`knightbus-macos-exporter` and `knightbus-windows-importer`.
+
 `knightbusd` adds an authenticated local listener and process shutdown handling;
 `knightbus-ffi` adds opaque C handles, explicit response ownership and panic
 containment. Neither adapter implements USB forwarding. Service management clients

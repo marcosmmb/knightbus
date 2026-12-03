@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use knightbus_core::{Budget, Error, ResourceLimits, SessionId, usbip::WireString};
+    use knightbus_core::{
+        Budget, Error, ResourceLimits, SessionId, platform::ImporterProvider, usbip::WireString,
+    };
+    use knightbus_linux_importer::Provider;
     use knightbus_transport::{host::Remote, importer, security};
     use std::{
         net::TcpStream,
@@ -40,7 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &peers,
     )?;
     let budget = Budget::new(RESOURCES);
-    let mut forwarding = importer::connect(
+    let operation =
+        knightbus_transport::operation::Operation::new(Instant::now() + REQUEST_TIMEOUT, &|| false);
+    let mut forwarding = importer::connect_backend_until(
         stream,
         WireString::new(bus.as_bytes())?,
         SessionId {
@@ -49,7 +54,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         budget.clone(),
         REQUEST_TIMEOUT,
-        knightbus_linux_importer::native::Controller::new,
+        &operation,
+        Provider.capabilities(),
+        |_, descriptors, budget| Provider.create(descriptors, budget),
     )?;
     let deadline = Instant::now() + LIFETIME;
     let mut expired = false;

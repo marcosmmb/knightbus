@@ -2,6 +2,7 @@
 //! backends. Management clients carry metadata only; USB streams stay in the host.
 #![forbid(unsafe_code)]
 pub mod activity;
+mod backends;
 pub mod cli;
 pub mod config;
 #[cfg(feature = "mdns")]
@@ -212,7 +213,7 @@ pub fn guidance(error: Error) -> &'static str {
 /// Idle-capable service administration using the common control contract.
 pub mod service;
 #[cfg(target_os = "macos")]
-pub use knightbus_macos_exporter::storage_access;
+pub use knightbus_platform::macos::storage_access;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -233,7 +234,7 @@ impl Client {
             return Err(Error::Invalid);
         };
         if *storage_unmounted {
-            knightbus_macos_exporter::native::request_storage_consent(
+            knightbus_platform::macos::native::request_storage_consent(
                 registry.parse().map_err(|_| Error::Invalid)?,
             )?;
         }

@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Windows USB importer using the signed usbip-win2 UDE driver"
 
 [dependencies]
-knightbus-transport = { path = "../../knightbus-transport" }
 knightbus-core = { path = "../../knightbus-core" }
 
 [target.'cfg(windows)'.dependencies]

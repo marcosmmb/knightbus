@@ -1,0 +1,18 @@
+[package]
+name = "knightbus-macos-exporter-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "knightbus-macos-exporter"
+path = "src/main.rs"
+
+[dependencies]
+knightbus-core = { path = "../../crates/knightbus-core" }
+knightbus-transport = { path = "../../crates/knightbus-transport" }
+knightbus-macos-exporter = { path = "../../crates/exporters/knightbus-macos-exporter" }
+
+[lints]
+workspace = true

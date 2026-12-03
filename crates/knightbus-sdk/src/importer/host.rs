@@ -1,8 +1,6 @@
 use super::*;
 use crate::runtime::Managed;
-#[cfg(any(windows, target_os = "linux"))]
 use crate::runtime::Runtime;
-#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -182,7 +180,6 @@ impl Host {
         let peers = self.peers.lock().map_err(|_| Error::Internal)?.clone();
         connect_with_trust(&self.config, &self.identity, &peers, operation)
     }
-    #[cfg(any(windows, target_os = "linux"))]
     fn run(&self) -> Result<()> {
         self.run_jobs(|id, key, deadline| self.forward(id, key, deadline))
     }
@@ -263,7 +260,6 @@ impl Host {
             }
         })
     }
-    #[cfg(any(windows, target_os = "linux"))]
     fn forward(&self, id: SessionId, key: DeviceKey, deadline: u64) -> Result<()> {
         let cancelled = || self.cancelled(id);
         let operation = Operation::new(
@@ -274,7 +270,7 @@ impl Host {
         );
         let (stream, remote) = self.connect(&operation)?;
         let budget = self.budget.clone();
-        #[cfg(windows)]
+        let provider = knightbus_platform::importer().ok_or(Error::Unsupported)?;
         let mut forwarding = knightbus_transport::importer::connect_backend_until(
             stream,
             key.id.bus_id(),
@@ -282,28 +278,8 @@ impl Host {
             budget,
             Duration::from_millis(deadline.saturating_sub(self.now()).min(ATTACH_TIMEOUT_MS)),
             &operation,
-            knightbus_windows_importer::backend::CAPABILITIES,
-            |device, descriptors, budget| -> Result<Box<dyn ImporterBackend>> {
-                if let Some(broker) = knightbus_broker::client::inherited() {
-                    Ok(Box::new(broker.importer(device, &descriptors, budget)?))
-                } else {
-                    Ok(Box::new(knightbus_windows_importer::backend::new(
-                        || Ok(knightbus_windows_importer::native::Controller::owned()),
-                        descriptors,
-                        budget,
-                    )?))
-                }
-            },
-        )?;
-        #[cfg(target_os = "linux")]
-        let mut forwarding = knightbus_transport::importer::connect_until(
-            stream,
-            key.id.bus_id(),
-            id,
-            budget,
-            Duration::from_millis(deadline.saturating_sub(self.now()).min(ATTACH_TIMEOUT_MS)),
-            &operation,
-            knightbus_linux_importer::native::Controller::new,
+            provider.capabilities(),
+            crate::backends::importer,
         )?;
         loop {
             let expired = self.now() >= deadline && forwarding.state() == ImporterState::Attaching;
@@ -541,8 +517,8 @@ impl Managed for Host {
         }
     }
 }
-#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn start(config: &Configuration) -> Result<Runtime> {
+    knightbus_platform::importer().ok_or(Error::Unsupported)?;
     let Role::Importer { peer } = config.role else {
         return Err(Error::Invalid);
     };

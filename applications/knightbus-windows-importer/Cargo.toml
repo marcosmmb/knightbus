@@ -1,0 +1,18 @@
+[package]
+name = "knightbus-windows-importer-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "knightbus-windows-importer"
+path = "src/main.rs"
+
+[dependencies]
+knightbus-core = { path = "../../crates/knightbus-core" }
+knightbus-transport = { path = "../../crates/knightbus-transport" }
+knightbus-windows-importer = { path = "../../crates/importers/knightbus-windows-importer" }
+
+[lints]
+workspace = true

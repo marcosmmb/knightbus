@@ -42,19 +42,19 @@ jobs:
             role: mac
             side: exporter
             pair: mac-windows
-            package: knightbus-macos-exporter
+            package: knightbus-macos-exporter-cli
             cache: native-usb
           - os: windows-2022
             role: windows
             side: importer
             pair: mac-windows
-            package: knightbus-windows-importer
+            package: knightbus-windows-importer-cli
             cache: native-importer
           - os: macos-15-intel
             role: mac
             side: exporter
             pair: mac-linux
-            package: knightbus-macos-exporter
+            package: knightbus-macos-exporter-cli
             cache: native-usb
           - os: ubuntu-24.04
             role: linux
@@ -72,7 +72,7 @@ jobs:
             role: windows
             side: importer
             pair: linux-windows
-            package: knightbus-windows-importer
+            package: knightbus-windows-importer-cli
             cache: native-importer
           - os: ubuntu-24.04
             role: linux
