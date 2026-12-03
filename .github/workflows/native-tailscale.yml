@@ -6,22 +6,26 @@ on:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
       - tests/native-linux/**
+      - tests/native-windows/**
       - applications/knightbus*/**
       - crates/**
       - Cargo.*
       - rust-toolchain.toml
       - tools/windows_driver.py
+      - tools/windows_capture_driver.py
       - tools/install/install-driver.ps1
   pull_request:
     paths:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
       - tests/native-linux/**
+      - tests/native-windows/**
       - applications/knightbus*/**
       - crates/**
       - Cargo.*
       - rust-toolchain.toml
       - tools/windows_driver.py
+      - tools/windows_capture_driver.py
       - tools/install/install-driver.ps1
   workflow_dispatch:
 permissions:
@@ -86,6 +90,30 @@ jobs:
             pair: linux-linux
             package: knightbus-native-linux-test
             cache: native-linux
+          - os: windows-2022
+            role: windows
+            side: exporter
+            pair: windows-linux
+            package: knightbus-native-windows-test
+            cache: native-windows-exporter
+          - os: ubuntu-24.04
+            role: linux
+            side: importer
+            pair: windows-linux
+            package: knightbus-native-linux-test
+            cache: native-linux
+          - os: windows-2022
+            role: windows
+            side: exporter
+            pair: windows-windows
+            package: knightbus-native-windows-test
+            cache: native-windows-exporter
+          - os: windows-2022
+            role: windows
+            side: importer
+            pair: windows-windows
+            package: knightbus-windows-importer
+            cache: native-importer
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -121,7 +149,7 @@ jobs:
         shell: bash
         run: |
           args=(build -p "${{ matrix.package }}" --locked)
-          if [[ "${{ matrix.role }}" != linux ]]; then
+          if [[ "${{ matrix.package }}" == knightbus-macos-exporter || "${{ matrix.package }}" == knightbus-windows-importer ]]; then
             args+=(--features standalone)
           fi
           cargo "${args[@]}"
@@ -146,13 +174,15 @@ jobs:
       - name: Build OS-visible Mac USB peripheral
         if: matrix.role == 'mac'
         run: clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework IOUSBHost tests/ci/usb-fixture.m -o "$PROBE_DIR/usb-fixture"
-      - name: Prepare real Windows importer and signed driver
+      - name: Prepare real Windows USB controller and signed driver
         if: matrix.role == 'windows'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $tool = Get-ChildItem 'C:/Program Files (x86)/Windows Kits/10/bin/*/x64/signtool.exe' | Sort-Object FullName | Select-Object -Last 1
           $env:PATH = $tool.DirectoryName + ';' + $env:PATH
+          cargo build -p knightbus-windows-importer --features standalone --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Windows importer build failed' }
           @'
           import os, sys, shutil
           from pathlib import Path
@@ -165,6 +195,10 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Native test preparation failed' }
           & (Join-Path $env:PROBE_DIR 'install-driver.ps1')
+      - name: Install signed Windows capture driver
+        if: matrix.role == 'windows' && matrix.side == 'exporter'
+        shell: powershell
+        run: python tools/windows_capture_driver.py "$env:PROBE_DIR/capture-driver"
       - name: Preserve hosted Mac DNS configuration
         if: matrix.role == 'mac'
         run: |
@@ -202,6 +236,9 @@ jobs:
         run: |
           echo "TAILSCALE_IP=$(tailscale ip -4)" >> "$GITHUB_ENV"
           tailscale status
+      - name: Allow Windows exporter over the overlay
+        if: matrix.role == 'windows' && matrix.side == 'exporter'
+        run: python -c "import sys; sys.path.insert(0, 'tests/ci'); from windows_native import firewall; firewall(True)"
       - name: Start real exporter
         if: matrix.side == 'exporter'
         env:
@@ -222,12 +259,15 @@ jobs:
       - name: Verify both native hosts completed
         if: matrix.side == 'exporter'
         run: python3 tests/ci/hosted_native.py wait
+      - name: Remove Windows exporter firewall rule
+        if: always() && matrix.role == 'windows' && matrix.side == 'exporter'
+        run: python -c "import sys; sys.path.insert(0, 'tests/ci'); from windows_native import firewall; firewall(False)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: native-tailscale-result-${{ matrix.pair }}-${{ matrix.side }}
           path: |
             ${{ env.PROBE_DIR }}/*.json
-            ${{ env.PROBE_DIR }}/*.log
+            ${{ env.PROBE_DIR }}/**/*.log
             ${{ env.PROBE_DIR }}/*.txt
           retention-days: 1

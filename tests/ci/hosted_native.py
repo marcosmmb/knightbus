@@ -35,7 +35,7 @@ WINDOWS_REQUIRED = frozenset({
 })
 
 
-PAIRS = frozenset({'mac-windows', 'mac-linux', 'linux-windows', 'linux-linux'})
+PAIRS = frozenset({'mac-windows', 'mac-linux', 'linux-windows', 'linux-linux', 'windows-linux', 'windows-windows'})
 
 
 def pair():
@@ -46,10 +46,10 @@ def pair():
 
 
 def required_checks(selected):
-    if selected in {'mac-linux', 'linux-linux'}:
+    if selected in {'mac-linux', 'linux-linux', 'windows-linux'}:
         from linux_native import REQUIRED
         return REQUIRED
-    if selected in {'mac-windows', 'linux-windows'}:
+    if selected in {'mac-windows', 'linux-windows', 'windows-windows'}:
         return WINDOWS_REQUIRED
     raise ValueError('Unknown native exporter/importer pair')
 
@@ -62,6 +62,9 @@ def host(root):
     if pair().startswith('linux-'):
         from linux_native import LinuxHost
         native = LinuxHost(root, address, address)
+    elif pair().startswith('windows-'):
+        from windows_native import WindowsHost
+        native = WindowsHost(root, address, address)
     else:
         native = NativeHost(root, address, address)
     result = {"passed": False, "error": "Importer peer did not complete", "assertions": []}

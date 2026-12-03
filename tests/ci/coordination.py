@@ -30,7 +30,7 @@ def authorization(environment=None):
     context = f"KnightBus native CI v1\n{repository}\n{run}\n{attempt}".encode()
     pair = environment.get("NATIVE_PAIR")
     if pair is not None:
-        if pair not in {"mac-windows", "mac-linux", "linux-windows", "linux-linux"}:
+        if pair not in {"mac-windows", "mac-linux", "linux-windows", "linux-linux", "windows-linux", "windows-windows"}:
             raise ValueError("Invalid native CI pair")
         context += ("\n" + pair).encode()
     return "Bearer " + hmac.new(bytes.fromhex(seed), context, hashlib.sha256).hexdigest()

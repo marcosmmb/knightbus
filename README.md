@@ -32,7 +32,7 @@ KnightBus is in early development. Current platform support:
 | OS | Share local devices (export) | Use remote devices (import) |
 | --- | :---: | :---: |
 | macOS | ✅ | ❌ |
-| Windows 11 x64 | ❌ | ✅ |
+| Windows 11 x64 | Experimental | ✅ |
 | Linux | Experimental | Experimental |
 | Android | ❌ | ❌ |
 
@@ -42,7 +42,11 @@ Linux uses libusb for export and the kernel `vhci_hcd` controller for import.
 Physical-device validation of the Linux adapters is pending; native virtual-device
 tests do not establish compatibility with your hardware.
 
-Windows packages include the Microsoft-signed **usbip-win2** driver.
+Windows packages include the Microsoft-signed **usbip-win2** importer driver.
+Windows export additionally requires [UsbDk](https://github.com/daynix/UsbDk/releases/tag/v1.00-22)
+and the KnightBus broker. Capture temporarily replaces the local device driver,
+which returns on detach. Storage and multiple-configuration devices are currently
+rejected. See [Windows capture setup](tools/install/INSTALL.md#windows-usb-capture).
 Device compatibility depends on USB features
 and OS permissions; see the [adapter limits](docs/architecture.md#native-adapters).
 

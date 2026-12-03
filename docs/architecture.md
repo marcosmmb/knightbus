@@ -43,6 +43,7 @@ Paths below are relative to the repository root. Crates live under `crates/`.
 | [`knightbus-ipc`](../crates/knightbus-ipc/src/lib.rs) | OS-authenticated local management, protected host storage and the core control framing |
 | [`exporters/knightbus-macos-exporter`](../crates/exporters/knightbus-macos-exporter/src/lib.rs) | IOUSBHost discovery, capture, transfers and native callbacks |
 | [`importers/knightbus-windows-importer`](../crates/importers/knightbus-windows-importer/src/lib.rs) | Virtual controller ownership, driver channel encoding and Windows notifications |
+| [`exporters/knightbus-windows-exporter`](../crates/exporters/knightbus-windows-exporter/src/lib.rs) | UsbDk discovery, temporary exclusive capture and overlapped USB transfers |
 | [`exporters/knightbus-linux-exporter`](../crates/exporters/knightbus-linux-exporter/src/lib.rs) | sysfs inventory, libusb interface ownership and asynchronous transfers |
 | [`importers/knightbus-linux-importer`](../crates/importers/knightbus-linux-importer/src/lib.rs) | Kernel vhci_hcd attachment and bounded native USB/IP channel |
 
@@ -77,6 +78,20 @@ synchronized so subsequent cancellation can proceed without closing the session.
 Malformed frames and unauthorized sequence/device references remain fatal.
 
 ## Native adapters
+
+Windows exporter discovery reads UsbDk's cached descriptors without capturing.
+Device selection combines the driver identity with the Windows PnP arrival time;
+ambiguous PnP matches fail closed. The broker creates a lazy capture worker, and
+attachment rechecks the identity and descriptors before forwarding. The installed
+System32 UsbDk helper is loaded with a restricted DLL search path. Each overlapped
+request retains its buffers, packet results and event until terminal completion;
+cancellation targets that exact request. Release returns the device to Windows.
+
+The Windows exporter accepts one configuration and control, bulk, interrupt and
+ASAP isochronous transfers. UsbDk cannot change configurations, so switching or
+unconfiguring is rejected. Storage capture is rejected until the adapter can
+verify Windows volume dismounts. No automatic driver installation occurs during
+discovery or capture; the signed UsbDk runtime is a separate prerequisite.
 
 Linux exporter discovery reads kernel-cached sysfs metadata without claiming
 interfaces. Authorized acquisition opens the exact selected USB device node,
@@ -285,7 +300,8 @@ core/transport hosts and privileged broker proxies. Shared hosting does not
 select OS APIs. Broker-issued device generations remain authoritative, and broker
 errors never cause a fallback to direct native access.
 
-Each native package keeps its library and standalone executable together.
+Native packages with a standalone executable keep it beside their library.
+The Linux and Windows exporters are also available through the shared daemon and SDK.
 The `standalone` feature enables the executable and its optional transport
 dependency; ordinary backend-library builds leave that feature disabled.
 Build the standalone tools with `cargo build -p knightbus-macos-exporter

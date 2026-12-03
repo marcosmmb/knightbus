@@ -19,6 +19,7 @@ knightbus-linux-exporter = { path = "../exporters/knightbus-linux-exporter" }
 knightbus-linux-importer = { path = "../importers/knightbus-linux-importer" }
 
 [target.'cfg(windows)'.dependencies]
+knightbus-windows-exporter = { path = "../exporters/knightbus-windows-exporter" }
 knightbus-windows-importer = { path = "../importers/knightbus-windows-importer" }
 
 [lints]

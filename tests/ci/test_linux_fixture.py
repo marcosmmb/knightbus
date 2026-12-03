@@ -3,7 +3,7 @@ from unittest import TestCase, main
 from unittest.mock import Mock
 
 from hid_reports import INITIAL, FEATURE_OUTPUT, INTERRUPT_OUTPUT, REPORT_BYTES
-from linux_raw_hid import (HidDevice, Hid, ReportType, Descriptor, Standard, SETUP,
+from hid_device import (HidDevice, Hid, ReportType, Descriptor, Standard, SETUP,
                            REPORT_DESCRIPTOR, CONFIGURATION, CONFIGURATION_BYTES,
                            CONTROL_IN_CLASS_INTERFACE, CONTROL_OUT_CLASS_INTERFACE,
                            CONTROL_IN_STANDARD_INTERFACE, CONTROL_OUT_STANDARD_DEVICE,

@@ -1,0 +1,18 @@
+[package]
+name = "knightbus-windows-exporter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Windows USB exporter using temporary UsbDk capture"
+
+[dependencies]
+knightbus-core = { path = "../../knightbus-core" }
+knightbus-usb = { path = "../../knightbus-usb" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties"] }
+
+[lints]
+workspace = true
