@@ -42,6 +42,10 @@ static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
 static NSUInteger indexFor(NSUInteger address) {
     return (address & EndpointNumber) + ((address & DirectionIn) ? InOffset : 0);
 }
+static NSUInteger commandEndpoint(const IOUSBHostCIMessage *command) {
+    return (command->data0 & IOUSBHostCICommandMessageData0EndpointAddress)
+        >> IOUSBHostCICommandMessageData0EndpointAddressPhase;
+}
 static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
     // USB/IP uses Linux errno values, independent of the importing OS.
     enum { Pipe = -32, Timeout = -110, Removed = -19, Canceled = -104, Overflow = -75 };
@@ -177,11 +181,17 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
     } else if (type == IOUSBHostCIMessageTypeEndpointCreate) {
         IOUSBHostCIEndpointStateMachine *endpoint = [[IOUSBHostCIEndpointStateMachine alloc] initWithInterface:self.host command:&command error:NULL];
         if (endpoint) {
-            NSUInteger index = indexFor(endpoint.endpointAddress);
+            // The state machine publishes its endpointAddress only when the
+            // create command is answered. Use the command selector beforehand.
+            NSUInteger address = commandEndpoint(&command);
+            NSUInteger index = indexFor(address);
             if (_endpoints[index]) [self fail:@"Duplicate endpoint creation"];
             else {
                 _endpoints[index] = endpoint;
                 success = [endpoint respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:NULL];
+                if (success && endpoint.endpointAddress != address) {
+                    [self fail:@"Endpoint creation changed its command selector"];
+                }
             }
         }
     } else {

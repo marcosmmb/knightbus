@@ -163,7 +163,20 @@ static void shortOutputCannotUndoAcknowledgedStages(void) {
     assert(kb_controller_complete((__bridge void *)c, token, 0, copy, 1));
     assert(ep->lastStatus == IOUSBHostCIMessageStatusProtocolError);
 }
+static void endpointCreationUsesCommandSelector(void) {
+    // Apple does not publish the endpoint object's address until responding to
+    // EndpointCreate. Decode the selector independently, including its direction.
+    for (NSUInteger number = 0; number <= EndpointNumber; ++number) {
+        for (NSUInteger direction = 0; direction <= 1; ++direction) {
+            NSUInteger address = number | (direction ? DirectionIn : 0);
+            IOUSBHostCIMessage command = stage(IOUSBHostCIMessageTypeEndpointCreate,
+                (uint32_t)(address << IOUSBHostCICommandMessageData0EndpointAddressPhase) | Address, 0);
+            assert(commandEndpoint(&command) == address);
+            assert(indexFor(commandEndpoint(&command)) == number + (direction ? InOffset : 0));
+        }
+    }
+}
 int main(void) {
-    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); zeroLengthControlIsForwardedOnce(); shortOutputCannotUndoAcknowledgedStages(); }
+    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); zeroLengthControlIsForwardedOnce(); shortOutputCannotUndoAcknowledgedStages(); endpointCreationUsesCommandSelector(); }
     return EXIT_SUCCESS;
 }
