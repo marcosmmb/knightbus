@@ -38,7 +38,8 @@ class NativeMatrixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             hub = Path(temporary) / 'usb4'
             source = hub / '4-1'
-            hid = source / '4-1:1.0' / 'hidraw0'
+            # Only ancestry matters; avoid ':' so this regression also runs on Windows.
+            hid = source / 'interface-0' / 'hidraw0'
             hid.mkdir(parents=True)
             (hub / 'idVendor').write_text('1d6b')
             (source / 'idVendor').write_text('1209')
