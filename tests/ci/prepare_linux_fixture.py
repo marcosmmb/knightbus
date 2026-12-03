@@ -51,7 +51,13 @@ def prepare(root):
     compiler = f'gcc-{int(gcc[1]) // GCC_MAJOR_DIVISOR}'
     subprocess.run(['make', '-C', str(headers), f'M={root.resolve()}', f'CC={compiler}', 'modules'],
                    check=True, timeout=BUILD_SECONDS)
-    subprocess.run(['sudo', 'insmod', str(root / 'dummy_hcd.ko')], check=True, timeout=COMMAND_SECONDS)
+    load_controller(root / 'dummy_hcd.ko')
+
+
+def load_controller(module):
+    # insmod cannot resolve dependencies as modprobe does for installed modules.
+    subprocess.run(['sudo', 'modprobe', 'udc-core'], check=True, timeout=COMMAND_SECONDS)
+    subprocess.run(['sudo', 'insmod', str(module)], check=True, timeout=COMMAND_SECONDS)
 
 
 if __name__ == '__main__':

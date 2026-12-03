@@ -2,13 +2,27 @@
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import subprocess
 from unittest import TestCase, main
 from unittest.mock import MagicMock, patch
 
-from prepare_linux_fixture import prepare
+from prepare_linux_fixture import prepare, load_controller
 
 
 class ProvisionTests(TestCase):
+    def test_built_controller_loads_gadget_dependency_first(self):
+        with patch('prepare_linux_fixture.subprocess.run') as run:
+            load_controller(Path('dummy_hcd.ko'))
+            self.assertEqual([c.args[0] for c in run.call_args_list], [
+                ['sudo', 'modprobe', 'udc-core'], ['sudo', 'insmod', 'dummy_hcd.ko']])
+
+    def test_dependency_failure_prevents_controller_load(self):
+        with patch('prepare_linux_fixture.subprocess.run',
+                   side_effect=subprocess.CalledProcessError(1, 'modprobe')) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                load_controller(Path('dummy_hcd.ko'))
+            self.assertEqual(run.call_count, 1)
+
     def test_available_kernel_module_needs_no_download_or_build(self):
         with patch('prepare_linux_fixture.Path.exists', return_value=False), \
                 patch('prepare_linux_fixture.subprocess.run', return_value=SimpleNamespace(returncode=0)) as run, \
