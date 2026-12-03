@@ -10,6 +10,8 @@ use std::{
 /// Linux USB device inventory, excluding interface entries.
 pub const SYSFS_DEVICES: &str = "/sys/bus/usb/devices";
 const USBFS_DEVICES: &str = "/dev/bus/usb";
+const DECIMAL_RADIX: u32 = 10;
+const HEX_RADIX: u32 = 16;
 const MAX_ATTRIBUTE: usize = 4096;
 const MAX_DEVICES: usize = 1024;
 
@@ -80,17 +82,17 @@ pub fn enumerate() -> Result<Vec<Identity>> {
         let path = entry.map_err(io_error)?.path();
         // Interface directories have no idVendor. Hot-unplug races are skipped.
         let result = (|| {
-            let vendor = number(&path, "idVendor", 16)?;
+            let vendor = number(&path, "idVendor", HEX_RADIX)?;
             let identity = Identity {
                 registry_id: fs::metadata(&path).map_err(io_error)?.ino(),
-                bus: number(&path, "busnum", 10)?,
-                address: number(&path, "devnum", 10)?,
+                bus: number(&path, "busnum", DECIMAL_RADIX)?,
+                address: number(&path, "devnum", DECIMAL_RADIX)?,
                 vendor,
-                product: number(&path, "idProduct", 16)?,
+                product: number(&path, "idProduct", HEX_RADIX)?,
                 name: attribute(&path, "product")
                     .ok()
                     .map(|s| s.trim().to_owned()),
-                class: number(&path, "bDeviceClass", 16)?
+                class: number(&path, "bDeviceClass", HEX_RADIX)?
                     .try_into()
                     .map_err(|_| Error::Invalid)?,
                 path,
@@ -132,7 +134,7 @@ pub fn inspect(identity: Identity, key: DeviceKey) -> Result<Snapshot> {
         &identity.path.join("descriptors"),
         crate::descriptors::MAX_DESCRIPTORS,
     )?;
-    let active = number(&identity.path, "bConfigurationValue", 10)?
+    let active = number(&identity.path, "bConfigurationValue", DECIMAL_RADIX)?
         .try_into()
         .map_err(|_| Error::Invalid)?;
     let speed = crate::descriptors::speed(&attribute(&identity.path, "speed")?)?;
