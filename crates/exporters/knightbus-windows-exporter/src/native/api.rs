@@ -232,7 +232,7 @@ mod tests {
         };
         let mut second = first.clone();
         second.filter = 2;
-        assert!(unique_identity(&[first.clone()], &first));
+        assert!(unique_identity(std::slice::from_ref(&first), &first));
         assert!(!unique_identity(&[first.clone(), second.clone()], &first));
         assert!(!unique_identity(&[first.clone(), second.clone()], &second));
         assert!(!unique_identity(&[], &first));

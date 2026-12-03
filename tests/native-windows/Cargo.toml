@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 knightbus-core = { path = "../../crates/knightbus-core" }
 knightbus-windows-importer = { path = "../../crates/importers/knightbus-windows-importer" }
 serde_json = "1"
