@@ -105,7 +105,7 @@ public static class KnightBusHidOracle {
                 Check(HidD_SetFeature(handle, output, output.Length), "feature output completed");
                 received = new byte[ReportWithIdBytes];
                 Check(HidD_GetFeature(handle, received, received.Length), "feature echo completed");
-                Check(received.SequenceEqual(output), "feature output reached Mac peripheral");
+                Check(received.SequenceEqual(output), "feature output reached exported peripheral");
                 checks.Add("windows_control_output_echo_exact");
                 var interrupt = Report(0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88);
                 var pending = stream.BeginWrite(interrupt, 0, interrupt.Length, null, null);

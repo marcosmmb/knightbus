@@ -20,7 +20,7 @@ READY_SECONDS = 60
 PEER_SECONDS = 600
 REQUEST_SECONDS = 60
 POLL_SECONDS = 2
-REQUIRED = frozenset({
+WINDOWS_REQUIRED = frozenset({
     "hosted_windows_signed_controller_ready",
     "fresh_identities_paired_in_both_real_hosts",
     "real_windows_importer_attached_over_knightbus_tls",
@@ -35,23 +35,46 @@ REQUIRED = frozenset({
 })
 
 
+PAIRS = frozenset({'mac-windows', 'mac-linux', 'linux-windows', 'linux-linux'})
+
+
+def pair():
+    value = os.environ.get('NATIVE_PAIR', 'mac-windows')
+    if value not in PAIRS:
+        raise ValueError('Unknown native exporter/importer pair')
+    return value
+
+
+def required_checks(selected):
+    if selected in {'mac-linux', 'linux-linux'}:
+        from linux_native import REQUIRED
+        return REQUIRED
+    if selected in {'mac-windows', 'linux-windows'}:
+        return WINDOWS_REQUIRED
+    raise ValueError('Unknown native exporter/importer pair')
+
+
 def host(root):
     address = str(ipaddress.IPv4Address(os.environ["TAILSCALE_IP"]))
     credential = authorization()
     if ipaddress.ip_address(address) not in TAILNET:
         raise ValueError("Native CI must bind its overlay address")
-    native = NativeHost(root, address, address)
-    result = {"passed": False, "error": "Windows peer did not complete", "assertions": []}
+    if pair().startswith('linux-'):
+        from linux_native import LinuxHost
+        native = LinuxHost(root, address, address)
+    else:
+        native = NativeHost(root, address, address)
+    result = {"passed": False, "error": "Importer peer did not complete", "assertions": []}
     server = None
     try:
         config = native.start()
 
-        coordination = Coordination(native, config, credential, REQUIRED)
+        coordination = Coordination(native, config, credential, required_checks(pair()))
         server = Server((address, HTTP_PORT), coordination.handler())
         threading.Thread(target=server.serve_forever, daemon=True).start()
         (root / "endpoint.json").write_text(json.dumps({"url": f"http://{address}:{HTTP_PORT}"}))
         if not coordination.completed.wait(PEER_SECONDS):
-            raise TimeoutError("Windows peer did not complete before deadline")
+            raise TimeoutError("Importer peer did not complete before deadline")
         result = coordination.result
     except Exception as error:
         result["passed"] = False
@@ -84,7 +107,7 @@ def client(root):
     credential = authorization()
     deadline = time.monotonic() + PEER_SECONDS
     endpoint = root / "peer"
-    artifact = f"native-endpoint-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    artifact = f"native-endpoint-{pair()}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     while True:
         downloaded = subprocess.run(["gh", "run", "download", os.environ["GITHUB_RUN_ID"],
             "--repo", os.environ["GITHUB_REPOSITORY"], "--name", artifact, "--dir", str(endpoint)],
@@ -92,17 +115,33 @@ def client(root):
         if downloaded.returncode == 0:
             break
         if time.monotonic() >= deadline:
-            raise TimeoutError("macOS endpoint artifact did not arrive")
+            raise TimeoutError("Exporter endpoint artifact did not arrive")
         time.sleep(POLL_SECONDS)
     url = json.loads((endpoint / "endpoint.json").read_text())["url"]
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "http" or parsed.port != HTTP_PORT or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment or ipaddress.ip_address(parsed.hostname) not in TAILNET:
         raise ValueError("Invalid native CI overlay endpoint")
-    environment = dict(os.environ, KNIGHTBUS_NATIVE_RUN_AUTH=credential)
-    test = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-        str(root / "hosted-windows-test.ps1"), "-HostUrl", url], timeout=PEER_SECONDS, env=environment)
-    result = json.loads((root / "windows-result.json").read_text(encoding="utf-8-sig"))
-    result["passed"] = result.get("passed") is True and test.returncode == 0
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        if pair().endswith('-linux'):
+            from linux_native import importer
+            request = urllib.request.Request(url + '/config', headers={'Authorization': credential})
+            with opener.open(request, timeout=REQUEST_SECONDS) as response:
+                config = json.load(response)
+            def enroll(identity):
+                request = urllib.request.Request(url + '/enroll', data=json.dumps(identity).encode(),
+                    headers={'Content-Type': 'application/json', 'Authorization': credential}, method='POST')
+                with opener.open(request, timeout=REQUEST_SECONDS) as response:
+                    return json.load(response)
+            result = importer(root, config, enroll)
+        else:
+            environment = dict(os.environ, KNIGHTBUS_NATIVE_RUN_AUTH=credential)
+            test = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(root / "hosted-windows-test.ps1"), "-HostUrl", url], timeout=PEER_SECONDS, env=environment)
+            result = json.loads((root / "windows-result.json").read_text(encoding="utf-8-sig"))
+            result["passed"] = result.get("passed") is True and test.returncode == 0
+    except Exception as error:
+        result = {'passed': False, 'assertions': [], 'error': str(error)}
     request = urllib.request.Request(url + "/result", data=json.dumps(result).encode(),
                                      headers={"Content-Type": "application/json", "Authorization": credential}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

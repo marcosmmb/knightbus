@@ -33,10 +33,14 @@ KnightBus is in early development. Current platform support:
 | --- | :---: | :---: |
 | macOS | ✅ | ❌ |
 | Windows 11 x64 | ❌ | ✅ |
-| Linux | ❌ | ❌ |
+| Linux | Experimental | Experimental |
 | Android | ❌ | ❌ |
 
 ✅ Supported · ❌ Not implemented yet
+
+Linux uses libusb for export and the kernel `vhci_hcd` controller for import.
+Physical-device validation of the Linux adapters is pending; native virtual-device
+tests do not establish compatibility with your hardware.
 
 Windows packages include the Microsoft-signed **usbip-win2** driver.
 Device compatibility depends on USB features

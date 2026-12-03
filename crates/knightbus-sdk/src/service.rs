@@ -1,5 +1,6 @@
 //! Idle-capable service host. Owns setup and native runtimes independently of UI
 //! connections. Runtime changes never replay grants, device claims or attachments.
+use crate::backends::{capture_ready, driver_status, prerequisites};
 use crate::{
     Runtime,
     config::{Configuration, Role},
@@ -108,14 +109,11 @@ pub use knightbus_transport::security::IdentityProtection;
 impl Service {
     /// Open an existing identity, or initialize a new absent directory once.
     pub fn open(state: &Path) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        let policy = if rustix::process::geteuid().is_root() {
+        let policy = if knightbus_platform::owner_only_identity() {
             IdentityProtection::OwnerOnly
         } else {
             IdentityProtection::user_default()
         };
-        #[cfg(not(target_os = "macos"))]
-        let policy = IdentityProtection::user_default();
         Self::open_with_protection(state, policy)
     }
     /// Select an explicit storage policy for an embedded/headless context.
@@ -149,7 +147,6 @@ impl Service {
         })
     }
     /// Open the desktop worker after the app authorizes supervisor startup.
-    #[cfg(target_os = "macos")]
     pub fn open_desktop(state: &Path) -> Result<Self> {
         if !capture_ready() {
             return Err(Error::Denied);
@@ -381,8 +378,8 @@ impl Service {
                         .identities()
                         .map(security::display_fingerprint)
                         .collect(),
-                    exporter: cfg!(target_os = "macos"),
-                    importer: cfg!(windows),
+                    exporter: knightbus_platform::exporter().is_some(),
+                    importer: knightbus_platform::importer().is_some(),
                     discovery: cfg!(feature = "mdns"),
                     pin_pairing: true,
                     grant_leases: true,
@@ -392,7 +389,7 @@ impl Service {
                     driver: self.driver,
                     role,
                     selection,
-                    guidance: prerequisites(self.driver).into(),
+                    guidance: prerequisites(self.driver),
                 })))
             }
 
@@ -928,56 +925,6 @@ fn unhex(value: &str) -> Result<Vec<u8>> {
                 .map_err(|_| Error::Invalid)
         })
         .collect()
-}
-
-fn capture_ready() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        knightbus_broker::client::inherited().is_some()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
-
-fn driver_status() -> Option<host::DriverStatus> {
-    #[cfg(windows)]
-    {
-        Some(match knightbus_windows_importer::native::driver_staged() {
-            Ok(true) => host::DriverStatus::Staged,
-            Ok(false) => host::DriverStatus::Missing,
-            Err(_) => host::DriverStatus::Unavailable,
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
-fn prerequisites(driver: Option<host::DriverStatus>) -> &'static str {
-    if cfg!(target_os = "macos") {
-        if capture_ready() {
-            "Administrator capture is available. Only an authorized device attachment takes control from OS drivers; replug or release requires a fresh selection."
-        } else {
-            "Approve administrator setup when sharing a device to enable USB capture. Pairing and inspection do not need capture access."
-        }
-    } else if cfg!(windows) {
-        match driver {
-            Some(host::DriverStatus::Missing) => {
-                "The KnightBus USB driver is missing. Install a Windows-trusted driver package, then restart the service."
-            }
-            Some(host::DriverStatus::Staged) => {
-                "A compatible driver package is staged. Driver ABI, load policy and controller access are checked at attachment."
-            }
-            _ => {
-                "The Windows driver store could not be checked. Repair the installed service and retry."
-            }
-        }
-    } else {
-        "No native exporter or importer is available in this build."
-    }
 }
 
 #[cfg(test)]

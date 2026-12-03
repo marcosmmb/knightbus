@@ -43,6 +43,8 @@ Paths below are relative to the repository root. Crates live under `crates/`.
 | [`knightbus-ipc`](../crates/knightbus-ipc/src/lib.rs) | OS-authenticated local management, protected host storage and the core control framing |
 | [`exporters/knightbus-macos-exporter`](../crates/exporters/knightbus-macos-exporter/src/lib.rs) | IOUSBHost discovery, capture, transfers and native callbacks |
 | [`importers/knightbus-windows-importer`](../crates/importers/knightbus-windows-importer/src/lib.rs) | Virtual controller ownership, driver channel encoding and Windows notifications |
+| [`exporters/knightbus-linux-exporter`](../crates/exporters/knightbus-linux-exporter/src/lib.rs) | sysfs inventory, libusb interface ownership and asynchronous transfers |
+| [`importers/knightbus-linux-importer`](../crates/importers/knightbus-linux-importer/src/lib.rs) | Kernel vhci_hcd attachment and bounded native USB/IP channel |
 
 The core has no sockets or OS USB bindings. The transport uses the core and wire
 codec. Native adapters implement core traits; the shared crates do not depend on
@@ -76,6 +78,24 @@ Malformed frames and unauthorized sequence/device references remain fatal.
 
 ## Native adapters
 
+Linux exporter discovery reads kernel-cached sysfs metadata without claiming
+interfaces. Authorized acquisition opens the exact selected USB device node,
+checks its incarnation, detaches interface drivers, and submits asynchronous
+libusb transfers. Cancellation retains each buffer until its terminal callback.
+Release drains transfers, restores the original configuration, and reattaches
+drivers detached by that owner. A crash may require rebinding or replugging the
+device; normal capture never changes persistent driver binding rules.
+
+The Linux importer uses the system `vhci_hcd` controller through its sysfs
+attachment API. A private loopback socket connects that controller to the shared
+importer worker; TLS still terminates in KnightBus userspace. Kernel request
+identities are translated to the shared worker's tokens, with bounded queues,
+per-endpoint ordering, and cancellation acknowledged only after remote retirement.
+Closing the attachment's own socket requests removal; cleanup checks that its
+port has retired and never detaches another client's port by number. Kernel and
+libusb internal allocations are outside KnightBus's userspace admission budget.
+The adapters do not invoke `usbip`, `usbipd`, or another forwarding application.
+
 On macOS, the exporter uses IOUSBHost to access the physical device. On Windows,
 the importer opens the signed usbip-win2 UDE controller. Each attachment owns a
 private loopback socket with a random, one-use bus identifier. The adapter translates
@@ -105,7 +125,7 @@ has no logged-in user session and cannot request this consent on the app's behal
 Closing the UI leaves the helper running. After a reboot or full quit, start the
 helper from the app. Administrator authorization is needed for installation or repair.
 
-The importer accepts one configuration, descriptor trees up to 4 KiB, transfers
+The Windows importer accepts one configuration, descriptor trees up to 4 KiB, transfers
 up to 1 MiB, and up to 1,024 ISO packets. Bulk and interrupt endpoints have one
 forwarded request per endpoint; ISO may use spare slots. Requests awaiting a slot
 have a separate bounded queue. When that queue fills, the adapter stops reading
@@ -252,7 +272,27 @@ not USB payloads or private keys.
 
 ## Application hosting
 
-`knightbus-sdk` composes the native backends and existing core/transport hosts.
+`knightbus-core::platform` defines exporter discovery, inspection and capture
+preparation, and importer capabilities and backend construction. Each native
+crate implements these setup contracts as well as the existing transfer-driver
+contract. Native handles, storage-consent mechanisms and controller APIs stay
+inside those crates. Preparation creates a lazy backend; an authorized attachment
+still owns physical capture.
+
+`knightbus-platform` selects the available providers and broker-supported roles
+at compile time. `knightbus-sdk` composes these providers with the existing
+core/transport hosts and privileged broker proxies. Shared hosting does not
+select OS APIs. Broker-issued device generations remain authoritative, and broker
+errors never cause a fallback to direct native access.
+
+Each native package keeps its library and standalone executable together.
+The `standalone` feature enables the executable and its optional transport
+dependency; ordinary backend-library builds leave that feature disabled.
+Build the standalone tools with `cargo build -p knightbus-macos-exporter
+--features standalone` or `cargo build -p knightbus-windows-importer
+--features standalone`. Their networking code uses the same provider contracts
+as the SDK.
+
 `knightbusd` adds an authenticated local listener and process shutdown handling;
 `knightbus-ffi` adds opaque C handles, explicit response ownership and panic
 containment. Neither adapter implements USB forwarding. Service management clients

@@ -32,9 +32,9 @@ pub struct Configuration {
 /// Platform-specific consent and selection; identities are certificate fingerprints.
 #[derive(Clone, Debug)]
 pub enum Role {
-    /// One physical macOS generation, initially unshared unless grants are explicit.
+    /// One physical generation, initially unshared unless grants are explicit.
     Exporter {
-        /// IORegistry generation, never VID/PID.
+        /// OS incarnation (macOS IORegistry ID or Linux sysfs inode), never VID/PID.
         registry: u64,
         /// Explicit consent to capture when an authorized peer imports.
         capture: bool,
@@ -43,7 +43,7 @@ pub enum Role {
         /// Explicit startup grants; live grants remain ephemeral.
         grants: Vec<PeerId>,
     },
-    /// Native Windows importer. Starting the host does not attach a device.
+    /// Native importer. Starting the host does not attach a device.
     Importer {
         /// Expected exporter certificate fingerprint, already paired in state.
         peer: PeerId,

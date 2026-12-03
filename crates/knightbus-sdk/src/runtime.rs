@@ -14,12 +14,10 @@ use std::{
 
 const MAX_CONTROL_CONNECTIONS: usize = 16;
 const CONNECTION_CAPACITY_POLL: std::time::Duration = std::time::Duration::from_millis(20);
-#[cfg(target_os = "macos")]
 const EXPORTER_RESOURCES: ResourceLimits = ResourceLimits {
     bytes: 32 * 1024 * 1024,
     requests: 64,
 };
-#[cfg(target_os = "macos")]
 const EXPORTER_LEASE_MS: u64 = 60_000;
 
 pub(crate) const ADMIN: Caller = Caller {
@@ -255,31 +253,15 @@ impl Runtime {
     }
     /// Reject local sockets inside the credential store (including symlink aliases).
     pub fn validate_endpoint(config: &Configuration, path: &Path) -> Result<()> {
-        #[cfg(unix)]
-        {
-            let state = config.state.canonicalize().map_err(|_| Error::NotFound)?;
-            let parent = path
-                .parent()
-                .ok_or(Error::Invalid)?
-                .canonicalize()
-                .map_err(|_| Error::NotFound)?;
-            if parent.starts_with(state) {
-                return Err(Error::Denied);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (config, path);
-        Ok(())
+        knightbus_platform::validate_endpoint(&config.state, path)
     }
 }
-#[cfg(target_os = "macos")]
-struct MacExporter {
+struct PhysicalExporter {
     generation: std::sync::atomic::AtomicU64,
     host: Arc<Host<knightbus_core::exporter::Group, Mono>>,
     budget: Budget,
 }
-#[cfg(target_os = "macos")]
-impl Managed for MacExporter {
+impl Managed for PhysicalExporter {
     fn execute(&self, caller: Caller, command: Command, deadline: u64) -> Result<Reply> {
         self.host.execute(caller, command, deadline)
     }
@@ -293,7 +275,6 @@ impl Managed for MacExporter {
         self.host.audit()
     }
     fn add_exporter(&self, config: &Configuration) -> Result<()> {
-        use knightbus_macos_exporter::native::{self, Native};
         let Role::Exporter {
             registry,
             capture,
@@ -310,39 +291,6 @@ impl Managed for MacExporter {
         if grants.iter().any(|peer| !peers.contains(*peer)) {
             return Err(Error::Denied);
         }
-        if let Some(broker) = knightbus_broker::client::inherited() {
-            let (device, backend) =
-                broker.exporter(*registry, *storage_unmounted, self.budget.clone())?;
-            let key = device.key;
-            let name = native::enumerate().ok().and_then(|devices| {
-                devices
-                    .into_iter()
-                    .find(|id| id.registry_id == *registry)
-                    .and_then(native::display_name)
-            });
-            self.host.register_backend(device.clone(), name, |group| {
-                group.insert(&device, Box::new(backend), &self.budget)
-            })?;
-            for peer in grants {
-                self.host.execute(
-                    ADMIN,
-                    Command::Authorize {
-                        device: key,
-                        peer: *peer,
-                        allow: true,
-                    },
-                    u64::MAX,
-                )?;
-            }
-            return Ok(());
-        }
-        let id = native::enumerate()?
-            .into_iter()
-            .find(|d| d.registry_id == *registry)
-            .ok_or(Error::NotFound)?;
-        if *storage_unmounted {
-            native::request_storage_access(id.registry_id)?;
-        }
         // Capture generations advance even when the physical device was not replugged.
         // Rust 1.88 does not yet support try_update; retain its compatible alias.
         #[allow(deprecated)]
@@ -354,34 +302,22 @@ impl Managed for MacExporter {
                 |current| current.checked_add(1),
             )
             .map_err(|_| Error::Exhausted)?;
-        let snapshot = native::inspect(
-            id,
-            DeviceKey {
-                id: id.device_key().id,
+        let platform::PreparedExport {
+            device,
+            name,
+            backend,
+        } = crate::backends::prepare(
+            platform::Capture {
+                registry: *registry,
                 generation,
+                storage_unmounted: *storage_unmounted,
             },
+            &self.budget,
         )?;
-        if !storage_unmounted
-            && snapshot
-                .device
-                .configurations
-                .iter()
-                .flat_map(|c| &c.interfaces)
-                .any(|i| i.class.class == topology::CLASS_MASS_STORAGE)
-        {
-            return Err(Error::Denied);
-        }
-        let device = snapshot.device.clone();
         let key = device.key;
-        let budget = self.budget.clone();
-        let backend =
-            knightbus_core::exporter::Backend::new(device.clone(), &self.budget, move || {
-                Native::open(snapshot, true, budget)
-            })?;
-        self.host
-            .register_backend(device.clone(), native::display_name(id), |group| {
-                group.insert(&device, Box::new(backend), &self.budget)
-            })?;
+        self.host.register_backend(device.clone(), name, |group| {
+            group.insert(&device, backend, &self.budget)
+        })?;
         for peer in grants {
             self.host.execute(
                 ADMIN,
@@ -396,8 +332,8 @@ impl Managed for MacExporter {
         Ok(())
     }
 }
-#[cfg(target_os = "macos")]
 fn exporter(config: &Configuration) -> Result<Runtime> {
+    knightbus_platform::exporter().ok_or(Error::Unsupported)?;
     let store = Store::open(&config.state)?;
     let usb = TcpListener::bind(config.usb).map_err(|_| Error::Unavailable)?;
     let control = TcpListener::bind(config.control).map_err(|_| Error::Unavailable)?;
@@ -413,15 +349,11 @@ fn exporter(config: &Configuration) -> Result<Runtime> {
     )?;
     let budget = engine.budget();
     let host = Arc::new(Host::new(engine, store.identity()?, store.peers()?));
-    let managed = Arc::new(MacExporter {
+    let managed = Arc::new(PhysicalExporter {
         generation: std::sync::atomic::AtomicU64::new(1),
         host: host.clone(),
         budget,
     });
     managed.add_exporter(config)?;
     Runtime::spawn(managed, move || host.run(usb, control, None, Some(&store)))
-}
-#[cfg(not(target_os = "macos"))]
-fn exporter(_: &Configuration) -> Result<Runtime> {
-    Err(Error::Unsupported)
 }

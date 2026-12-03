@@ -1,5 +1,5 @@
 //! Capture admission without physical USB access.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "standalone"))]
 #[test]
 fn capture_cli_requires_valid_explicit_selector() {
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_knightbus-macos-exporter"))

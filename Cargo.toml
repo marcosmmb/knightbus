@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "crates/knightbus-platform",
+    "tests/native-linux",
     "crates/knightbus-broker",
     "tests/host-mode-parity",
     "crates/knightbus-ffi",
@@ -12,7 +14,9 @@ members = [
     "crates/knightbus-ipc",
     "crates/knightbus-transport",
     "crates/importers/knightbus-windows-importer",
+    "crates/importers/knightbus-linux-importer",
     "crates/exporters/knightbus-macos-exporter",
+    "crates/exporters/knightbus-linux-exporter",
 ]
 exclude = ["applications/knightbus-desktop", "tests/fuzz"]
 resolver = "3"

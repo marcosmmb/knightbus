@@ -28,6 +28,11 @@ def authorization(environment=None):
     if not repository or "\n" in repository or not run.isascii() or not run.isdecimal() or not attempt.isascii() or not attempt.isdecimal():
         raise ValueError("Invalid native CI run identity")
     context = f"KnightBus native CI v1\n{repository}\n{run}\n{attempt}".encode()
+    pair = environment.get("NATIVE_PAIR")
+    if pair is not None:
+        if pair not in {"mac-windows", "mac-linux", "linux-windows", "linux-linux"}:
+            raise ValueError("Invalid native CI pair")
+        context += ("\n" + pair).encode()
     return "Bearer " + hmac.new(bytes.fromhex(seed), context, hashlib.sha256).hexdigest()
 
 

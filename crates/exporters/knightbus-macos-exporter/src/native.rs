@@ -2,6 +2,7 @@
 //! No forwarding implementation is imported: objc2 supplies ordinary API/ABI
 //! bindings. Native storage is retained until the terminal callback publishes
 //! with release ordering; only then may Rust inspect or free the buffer.
+mod provider;
 use crate::constants::limits;
 use crate::{SLOTS, descriptors};
 use block2::RcBlock;
@@ -17,6 +18,7 @@ use objc2::{AnyThread, rc::Retained};
 use objc2_foundation::{NSError, NSMutableData};
 use objc2_io_kit::{IOUSBDeviceRequest, tIOUSBHostConnectionSpeed as HostSpeed};
 use objc2_io_usb_host::*;
+pub use provider::Provider;
 use std::{
     collections::BTreeMap,
     ffi::{c_char, c_void},

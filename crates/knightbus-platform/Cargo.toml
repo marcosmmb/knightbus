@@ -1,0 +1,25 @@
+[package]
+name = "knightbus-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+knightbus-core = { path = "../knightbus-core" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+knightbus-macos-exporter = { path = "../exporters/knightbus-macos-exporter" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+knightbus-linux-exporter = { path = "../exporters/knightbus-linux-exporter" }
+knightbus-linux-importer = { path = "../importers/knightbus-linux-importer" }
+
+[target.'cfg(windows)'.dependencies]
+knightbus-windows-importer = { path = "../importers/knightbus-windows-importer" }
+
+[lints]
+workspace = true

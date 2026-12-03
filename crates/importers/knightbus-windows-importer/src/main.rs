@@ -5,8 +5,9 @@ mod options;
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     knightbus_core::diagnostics::stderr();
+    use knightbus_core::platform::ImporterProvider;
     use knightbus_core::{Budget, ResourceLimits, SessionId};
-    use knightbus_windows_importer::{backend, native::Controller};
+    use knightbus_windows_importer::native::Provider;
     use std::{
         task::Poll,
         time::{Duration, Instant},
@@ -35,13 +36,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         epoch: knightbus_transport::security::epoch()?,
         serial: 1,
     };
-    let mut forwarding = backend::connect(
+    let operation =
+        knightbus_transport::operation::Operation::new(Instant::now() + timeout, &|| false);
+    let mut forwarding = knightbus_transport::importer::connect_backend_until(
         stream,
         options.bus,
         session,
         budget.clone(),
         timeout,
-        || Ok(Controller::owned()),
+        &operation,
+        Provider.capabilities(),
+        |_, descriptors, budget| Provider.create(descriptors, budget),
     )?;
     let device = forwarding.device().ok_or(knightbus_core::Error::State)?;
     eprintln!(

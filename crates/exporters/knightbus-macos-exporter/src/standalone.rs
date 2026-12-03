@@ -1,7 +1,10 @@
 //! Single-device host with an explicit importer grant.
-use knightbus_core::exporter::Backend;
 use knightbus_core::*;
-use knightbus_macos_exporter::native::{self, Native};
+use knightbus_core::{
+    exporter::Group,
+    platform::{Capture, ExporterProvider},
+};
+use knightbus_macos_exporter::native::Provider;
 use knightbus_transport::exporter::{self as transport, Mono};
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
@@ -13,26 +16,6 @@ pub fn run(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error
     let options = Options::parse(args)?;
     let secure = options.security.prepare()?;
     let registry = options.registry;
-    let id = native::enumerate()?
-        .into_iter()
-        .find(|d| d.registry_id == registry)
-        .ok_or(Error::NotFound)?;
-    let snapshot = native::inspect(id, id.device_key())?;
-    if snapshot
-        .device
-        .configurations
-        .iter()
-        .flat_map(|c| &c.interfaces)
-        .any(|i| i.class.class == MASS_STORAGE_CLASS)
-        && !options.unmounted
-    {
-        return Err(
-            "storage capture requires clean unmount of every volume and --storage-unmounted".into(),
-        );
-    }
-    let device = snapshot.device.clone();
-    let key = device.key;
-    let bus = String::from_utf8_lossy(device.wire.bus_id.as_bytes()).into_owned();
     let epoch = knightbus_transport::security::epoch()?;
     let mut engine = Engine::new(
         Mono::default(),
@@ -43,14 +26,24 @@ pub fn run(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error
             ..Config::default()
         },
         epoch,
-        |budget| {
-            let b = budget.clone();
-            Backend::new(device.clone(), budget, move || {
-                Native::open(snapshot, true, b)
-            })
-        },
+        |_| Ok(Group::default()),
     )?;
-    engine.register(device)?;
+    let budget = engine.budget();
+    let prepared = Provider.prepare(
+        Capture {
+            registry,
+            // This standalone process selects one physical incarnation once.
+            generation: registry,
+            storage_unmounted: options.unmounted,
+        },
+        &budget,
+    )?;
+    let device = prepared.device;
+    let key = device.key;
+    let bus = String::from_utf8_lossy(device.wire.bus_id.as_bytes()).into_owned();
+    engine.register_backend(device.clone(), prepared.name, |group| {
+        group.insert(&device, prepared.backend, &budget)
+    })?;
     let caller = Caller {
         peer: secure.as_ref().map_or(LOOPBACK_PEER, |secure| secure.peer),
         administrator: false,
@@ -67,6 +60,7 @@ pub fn run(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error
         },
         u64::MAX,
     )?;
+    drop(budget);
     let listener = TcpListener::bind(options.address)?;
     if let Some(secure) = secure {
         return secure.serve(engine, listener, &bus);
@@ -115,7 +109,6 @@ fn serve_insecure<B: ExporterBackend>(
     Ok(())
 }
 
-const MASS_STORAGE_CLASS: u8 = 0x08;
 const RESOURCE_LIMITS: ResourceLimits = ResourceLimits {
     bytes: 32 * 1024 * 1024,
     requests: 64,
