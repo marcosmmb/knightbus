@@ -136,8 +136,10 @@ class HidDevice:
             elif command == Hid.GET_PROTOCOL:
                 response = bytes([self.protocol])
         elif kind == CONTROL_OUT_CLASS_INTERFACE and index == INTERFACE_NUMBER:
+            # Do not let an OS fall back to control SET_REPORT for the output
+            # assertion: that payload must traverse the interrupt OUT endpoint.
             if (command == Hid.SET_REPORT and value & VALUE_INDEX_MASK == REPORT_ID and
-                    value >> VALUE_TYPE_SHIFT in (ReportType.OUTPUT, ReportType.FEATURE) and
+                    value >> VALUE_TYPE_SHIFT == ReportType.FEATURE and
                     length == REPORT_BYTES):
                 self.accept(gadget.read_control(length))
                 return

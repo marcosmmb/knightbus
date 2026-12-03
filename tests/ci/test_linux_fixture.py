@@ -44,6 +44,14 @@ class GadgetControlTests(TestCase):
                 gadget.read_control.assert_not_called()
                 self.assertEqual(device.report, INITIAL)
 
+    def test_control_output_fallback_cannot_satisfy_interrupt_echo(self):
+        device, gadget = HidDevice(), Mock()
+        device.control(setup(CONTROL_OUT_CLASS_INTERFACE, Hid.SET_REPORT,
+                             ReportType.OUTPUT << VALUE_TYPE_SHIFT, REPORT_BYTES), gadget)
+        gadget.stall.assert_called_once_with()
+        gadget.read_control.assert_not_called()
+        self.assertEqual(device.report, INITIAL)
+
     def test_short_native_control_receive_fails_instead_of_claiming_echo(self):
         device, gadget = HidDevice(), Mock()
         gadget.read_control.return_value = FEATURE_OUTPUT[:-1]
