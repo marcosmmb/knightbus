@@ -5,7 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use knightbus_core::{
         Budget, Error, ResourceLimits, SessionId, platform::ImporterProvider, usbip::WireString,
     };
-    use knightbus_linux_importer::Provider;
+    use knightbus_linux_importer::native::Provider;
     use knightbus_transport::{host::Remote, importer, security};
     use std::{
         net::TcpStream,

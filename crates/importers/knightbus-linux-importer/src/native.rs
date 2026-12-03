@@ -1,4 +1,5 @@
 //! Private loopback USB/IP channel to Linux vhci_hcd. No forwarding executable.
+mod provider;
 use crate::{CAPABILITIES, MAX_ISO, MAX_QUEUED, MAX_TRANSFER, SLOTS, ports};
 use knightbus_core::{
     Budget, Completion, DecodedMessage, DescriptorSet, Error, IncomingDecoder, Result,
@@ -7,6 +8,7 @@ use knightbus_core::{
     topology::{self as usb, Topology},
     usbip::{self, Direction, Message, SubmitHeader},
 };
+pub use provider::Provider;
 use std::{
     collections::VecDeque,
     fs,

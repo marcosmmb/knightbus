@@ -4,7 +4,8 @@ use knightbus_core::platform::{ExporterProvider, ImporterProvider};
 #[cfg(target_os = "macos")]
 mod selected {
     use super::*;
-    pub static EXPORTER: Option<&dyn ExporterProvider> = Some(&knightbus_macos_exporter::Provider);
+    pub static EXPORTER: Option<&dyn ExporterProvider> =
+        Some(&knightbus_macos_exporter::native::Provider);
     pub static IMPORTER: Option<&dyn ImporterProvider> = None;
     pub const BROKER_EXPORTER: bool = true;
     pub const BROKER_IMPORTER: bool = false;
@@ -12,8 +13,10 @@ mod selected {
 #[cfg(target_os = "linux")]
 mod selected {
     use super::*;
-    pub static EXPORTER: Option<&dyn ExporterProvider> = Some(&knightbus_linux_exporter::Provider);
-    pub static IMPORTER: Option<&dyn ImporterProvider> = Some(&knightbus_linux_importer::Provider);
+    pub static EXPORTER: Option<&dyn ExporterProvider> =
+        Some(&knightbus_linux_exporter::native::Provider);
+    pub static IMPORTER: Option<&dyn ImporterProvider> =
+        Some(&knightbus_linux_importer::native::Provider);
     pub const BROKER_EXPORTER: bool = false;
     pub const BROKER_IMPORTER: bool = false;
 }
@@ -22,7 +25,7 @@ mod selected {
     use super::*;
     pub static EXPORTER: Option<&dyn ExporterProvider> = None;
     pub static IMPORTER: Option<&dyn ImporterProvider> =
-        Some(&knightbus_windows_importer::Provider);
+        Some(&knightbus_windows_importer::native::Provider);
     pub const BROKER_EXPORTER: bool = false;
     pub const BROKER_IMPORTER: bool = true;
 }

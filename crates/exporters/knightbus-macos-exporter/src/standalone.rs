@@ -4,7 +4,7 @@ use knightbus_core::{
     exporter::Group,
     platform::{Capture, ExporterProvider},
 };
-use knightbus_macos_exporter::Provider;
+use knightbus_macos_exporter::native::Provider;
 use knightbus_transport::exporter::{self as transport, Mono};
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},

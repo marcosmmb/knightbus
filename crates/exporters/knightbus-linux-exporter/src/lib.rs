@@ -24,8 +24,3 @@ pub const CAPABILITIES: knightbus_core::Capabilities = knightbus_core::Capabilit
     configurations: MAX_CONFIGURATIONS,
     remote_wakeup: true,
 };
-
-#[cfg(target_os = "linux")]
-mod provider;
-#[cfg(target_os = "linux")]
-pub use provider::Provider;

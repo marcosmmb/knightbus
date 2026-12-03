@@ -1,7 +1,9 @@
 //! Signed usbip-win2 controller and a bounded, private loopback USB/IP adapter.
+mod provider;
 use crate::{DriverWake, backend::Driver, channel::ReadFrame, driver_abi as abi};
 use knightbus_core::diagnostics::{self, FailurePhase};
 use knightbus_core::{Budget, Buffer, DescriptorSet, Error, Result, topology as usb, usbip};
+pub use provider::Provider;
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},

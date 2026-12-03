@@ -10,8 +10,3 @@ pub use notification::Notification as DriverWake;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod native;
-
-#[cfg(target_os = "windows")]
-mod provider;
-#[cfg(target_os = "windows")]
-pub use provider::Provider;

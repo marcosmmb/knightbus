@@ -15,8 +15,3 @@ pub const SLOTS: usize = 64;
 pub const MAX_TRANSFER: usize = 1024 * 1024;
 /// Maximum ISO transactions per request.
 pub const MAX_ISO: usize = 1024;
-
-#[cfg(target_os = "macos")]
-mod provider;
-#[cfg(target_os = "macos")]
-pub use provider::Provider;

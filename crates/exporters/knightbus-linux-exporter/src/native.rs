@@ -1,4 +1,5 @@
 //! Asynchronous libusb ownership. Each buffer survives until its terminal callback.
+mod provider;
 use crate::{
     CAPABILITIES, SLOTS,
     inventory::{Snapshot, io_error},
@@ -11,6 +12,7 @@ use knightbus_core::{
 };
 use knightbus_usb as usb;
 use libusb1_sys::{self as ffi, constants::*};
+pub use provider::Provider;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,

@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     knightbus_core::diagnostics::stderr();
     use knightbus_core::platform::ImporterProvider;
     use knightbus_core::{Budget, ResourceLimits, SessionId};
-    use knightbus_windows_importer::Provider;
+    use knightbus_windows_importer::native::Provider;
     use std::{
         task::Poll,
         time::{Duration, Instant},
