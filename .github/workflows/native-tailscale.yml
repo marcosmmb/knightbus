@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
+      - tests/native-macos/**
+      - tests/native-importer.rs
       - tests/native-linux/**
       - tests/native-windows/**
       - applications/knightbus*/**
@@ -18,6 +20,8 @@ on:
     paths:
       - .github/workflows/native-tailscale.yml
       - tests/ci/**
+      - tests/native-macos/**
+      - tests/native-importer.rs
       - tests/native-linux/**
       - tests/native-windows/**
       - applications/knightbus*/**
@@ -114,6 +118,42 @@ jobs:
             pair: windows-windows
             package: knightbus-windows-importer
             cache: native-importer
+          - os: macos-15-intel
+            role: mac
+            side: exporter
+            pair: mac-mac
+            package: knightbus-macos-exporter
+            cache: native-usb
+          - os: macos-15-intel
+            role: mac
+            side: importer
+            pair: mac-mac
+            package: knightbus-native-macos-test
+            cache: native-macos-importer
+          - os: ubuntu-24.04
+            role: linux
+            side: exporter
+            pair: linux-mac
+            package: knightbusd
+            cache: native-linux
+          - os: macos-15-intel
+            role: mac
+            side: importer
+            pair: linux-mac
+            package: knightbus-native-macos-test
+            cache: native-macos-importer
+          - os: windows-2022
+            role: windows
+            side: exporter
+            pair: windows-mac
+            package: knightbus-native-windows-test
+            cache: native-windows-exporter
+          - os: macos-15-intel
+            role: mac
+            side: importer
+            pair: windows-mac
+            package: knightbus-native-macos-test
+            cache: native-macos-importer
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -171,8 +211,11 @@ jobs:
             python3 tests/ci/prepare_linux_fixture.py "$PROBE_DIR/dummy-controller"
           fi
           cargo build -p knightbus -p knightbusd -p knightbus-native-linux-test --locked
+      - name: Build native Mac HID oracle
+        if: matrix.role == 'mac' && matrix.side == 'importer'
+        run: clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework IOKit tests/ci/macos-hid.m -o "$PROBE_DIR/macos-hid"
       - name: Build OS-visible Mac USB peripheral
-        if: matrix.role == 'mac'
+        if: matrix.role == 'mac' && matrix.side == 'exporter'
         run: clang -fobjc-arc -fblocks -Wall -Wextra -Werror -framework Foundation -framework IOUSBHost tests/ci/usb-fixture.m -o "$PROBE_DIR/usb-fixture"
       - name: Prepare real Windows USB controller and signed driver
         if: matrix.role == 'windows'

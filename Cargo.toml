@@ -2,6 +2,7 @@
 members = [
     "crates/knightbus-platform",
     "tests/native-linux",
+    "tests/native-macos",
     "tests/native-windows",
     "crates/knightbus-broker",
     "tests/host-mode-parity",
@@ -16,6 +17,7 @@ members = [
     "crates/knightbus-transport",
     "crates/importers/knightbus-windows-importer",
     "crates/importers/knightbus-linux-importer",
+    "crates/importers/knightbus-macos-importer",
     "crates/exporters/knightbus-macos-exporter",
     "crates/exporters/knightbus-linux-exporter",
     "crates/exporters/knightbus-windows-exporter",

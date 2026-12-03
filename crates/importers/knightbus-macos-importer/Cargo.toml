@@ -1,0 +1,16 @@
+[package]
+name = "knightbus-macos-importer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "macOS IOUSBHost virtual USB controller"
+
+[dependencies]
+knightbus-core = { path = "../../knightbus-core" }
+
+[build-dependencies]
+cc = "=1.11.2"
+
+[lints]
+workspace = true

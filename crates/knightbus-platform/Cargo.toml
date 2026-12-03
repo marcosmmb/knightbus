@@ -13,6 +13,7 @@ rustix = { version = "=1.1.6", features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 knightbus-macos-exporter = { path = "../exporters/knightbus-macos-exporter" }
+knightbus-macos-importer = { path = "../importers/knightbus-macos-importer" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 knightbus-linux-exporter = { path = "../exporters/knightbus-linux-exporter" }

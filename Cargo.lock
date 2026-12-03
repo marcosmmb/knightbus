@@ -480,11 +480,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "knightbus-macos-importer"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "knightbus-core",
+]
+
+[[package]]
 name = "knightbus-native-linux-test"
 version = "0.1.0"
 dependencies = [
  "knightbus-core",
  "knightbus-linux-importer",
+ "knightbus-transport",
+]
+
+[[package]]
+name = "knightbus-native-macos-test"
+version = "0.1.0"
+dependencies = [
+ "knightbus-core",
+ "knightbus-macos-importer",
  "knightbus-transport",
 ]
 
@@ -507,6 +524,7 @@ dependencies = [
  "knightbus-linux-exporter",
  "knightbus-linux-importer",
  "knightbus-macos-exporter",
+ "knightbus-macos-importer",
  "knightbus-windows-exporter",
  "knightbus-windows-importer",
  "rustix",
