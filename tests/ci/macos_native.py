@@ -27,6 +27,8 @@ def importer(root, config, enroll):
     checks = []
     process = None
     try:
+        subprocess.run(['sudo', '/usr/bin/log', 'config', '--subsystem', 'org.knightbus.usb.import',
+                        '--mode', 'level:debug'], check=True, timeout=TIMEOUT)
         fingerprint = subprocess.check_output(["sudo", str(executable), 'identity', state], text=True, timeout=TIMEOUT).strip()
         certificate = root / 'exporter.der'
         certificate.write_bytes(base64.b64decode(config['certificate'], validate=True))
@@ -65,8 +67,10 @@ def importer(root, config, enroll):
         # Keep native API failures diagnosable without enabling production hooks.
         with (root / 'controller-system.log').open('w') as log:
             try:
-                subprocess.run(['sudo', '/usr/bin/log', 'show', '--last', '2m', '--style', 'compact',
+                subprocess.run(['sudo', '/usr/bin/log', 'show', '--last', '2m', '--style', 'compact', '--debug', '--info',
                                 '--predicate', 'process == "knightbus-native-macos-test"'],
                                stdout=log, stderr=log, timeout=TIMEOUT, check=False)
             except subprocess.TimeoutExpired:
                 pass
+        subprocess.run(['sudo', '/usr/bin/log', 'config', '--subsystem', 'org.knightbus.usb.import',
+                        '--mode', 'level:default'], check=False, timeout=TIMEOUT)

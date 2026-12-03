@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <IOUSBHost/IOUSBHost.h>
 #import <mach/mach_time.h>
+#import <os/log.h>
 #include "controller.h"
 #include <string.h>
 
@@ -35,6 +36,13 @@ typedef struct {
     bool delivered;
     KBRequest request;
 } Pending;
+
+static os_log_t controllerLog(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ log = os_log_create("org.knightbus.usb.import", "controller"); });
+    return log;
+}
 
 static IOUSBHostCIMessageType messageType(const IOUSBHostCIMessage *message) {
     return (message->control & IOUSBHostCIMessageControlType) >> IOUSBHostCIMessageControlTypePhase;
@@ -148,6 +156,7 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
 }
 - (void)command:(IOUSBHostCIMessage)command {
     IOUSBHostCIMessageType type = messageType(&command);
+    os_log_debug(controllerLog(), "command type=%{public}u selector=%{public}x", type, command.data0);
     BOOL success = NO;
     if ([self.host.controllerStateMachine inspectCommand:&command error:NULL]) {
         if (type == IOUSBHostCIMessageTypeControllerFrameNumber) {
@@ -199,9 +208,10 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
             IOUSBHostCIEndpointStateMachine *endpoint = _endpoints[i];
             if (![endpoint inspectCommand:&command error:NULL]) continue;
             if (type == IOUSBHostCIMessageTypeEndpointPause || type == IOUSBHostCIMessageTypeEndpointDestroy) {
-                if (_pending[i].token && endpoint.endpointState == IOUSBHostCIEndpointStateActive) {
-                    if (![endpoint enqueueTransferCompletionForMessage:_pending[i].message status:IOUSBHostCIMessageStatusEndpointStopped transferLength:0 error:NULL]) self.failed = YES;
-                }
+                // Quiesce unfinished remote work without manufacturing a
+                // completion. respondToCommand advances the native stop state;
+                // a paused transfer may be presented again after a doorbell.
+                // Only completed remote work goes through the completion API.
                 _pending[i] = (Pending){0};
                 if (i == 0) self.controlReady = NO;
             }
@@ -284,6 +294,7 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
         if (forward) {
             if (self.nextToken == UINT64_MAX) { [self fail:@"Request token exhausted"]; return; }
             request.token = ++self.nextToken;
+            os_log_debug(controllerLog(), "request token=%{public}llu endpoint=%{public}u stage=%{public}u length=%{public}u request=%{public}u", request.token, request.endpoint, type, request.length, request.setup[SetupRequestOffset]);
             _pending[index] = (Pending){.token=request.token, .message=message, .request=request};
             [self signal];
             return;
@@ -364,6 +375,7 @@ bool kb_controller_complete(void *handle, uint64_t token, int32_t status, const 
             if (!token || pending->token != token) continue; // Canceled token: never touch a replacement.
             IOUSBHostCIEndpointStateMachine *endpoint = controller->_endpoints[i];
             if (!pending->delivered || length > pending->request.length || endpoint.endpointState != IOUSBHostCIEndpointStateActive || endpoint.currentTransferMessage != pending->message) { success = false; return; }
+            os_log_debug(controllerLog(), "completion token=%{public}llu status=%{public}d length=%{public}zu stage=%{public}u flags=%{public}x", token, status, length, messageType(pending->message), pending->message->control);
             NSUInteger nativeLength = length;
             IOUSBHostCIMessageStatus completionStatus = nativeStatus(status);
             if (i == 0) {

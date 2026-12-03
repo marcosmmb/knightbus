@@ -89,7 +89,7 @@ static void boundsAndStale(void) {
     uint64_t old = c->_pending[indexFor(0x81)].token;
     // Exercise the real command cancellation path, then reuse the kernel address.
     [c command:stage(IOUSBHostCIMessageTypeEndpointPause, 0, 0)];
-    assert(!c.failed && ep->lastStatus == IOUSBHostCIMessageStatusEndpointStopped);
+    assert(!c.failed && ep->completions == 0 && ep.endpointState == IOUSBHostCIEndpointStatePaused);
     assert(c->_pending[indexFor(0x81)].token == 0);
     ep->cursor = ep->completions = 0;
     ep.state = IOUSBHostCIEndpointStateActive;
