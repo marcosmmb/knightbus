@@ -471,20 +471,12 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "knightbus-core",
+ "knightbus-transport",
  "knightbus-usb",
  "objc2",
  "objc2-foundation",
  "objc2-io-kit",
  "objc2-io-usb-host",
-]
-
-[[package]]
-name = "knightbus-macos-exporter-cli"
-version = "0.1.0"
-dependencies = [
- "knightbus-core",
- "knightbus-macos-exporter",
- "knightbus-transport",
 ]
 
 [[package]]
@@ -556,17 +548,9 @@ version = "0.1.0"
 dependencies = [
  "knightbus-core",
  "knightbus-ipc",
+ "knightbus-transport",
  "socket2",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "knightbus-windows-importer-cli"
-version = "0.1.0"
-dependencies = [
- "knightbus-core",
- "knightbus-transport",
- "knightbus-windows-importer",
 ]
 
 [[package]]

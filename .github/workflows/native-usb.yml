@@ -44,7 +44,7 @@ jobs:
       - name: Build actual macOS exporter
         shell: bash
         run: |
-          cargo build -p knightbus-macos-exporter-cli --locked
+          cargo build -p knightbus-macos-exporter --features standalone --locked
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         if: steps.rust-cache.outputs.cache-hit != 'true'
         with:

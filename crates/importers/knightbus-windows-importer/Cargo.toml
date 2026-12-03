@@ -7,7 +7,17 @@ license.workspace = true
 repository.workspace = true
 description = "Windows USB importer using the signed usbip-win2 UDE driver"
 
+[features]
+default = []
+standalone = ["dep:knightbus-transport"]
+
+[[bin]]
+name = "knightbus-windows-importer"
+path = "src/main.rs"
+required-features = ["standalone"]
+
 [dependencies]
+knightbus-transport = { path = "../../knightbus-transport", optional = true }
 knightbus-core = { path = "../../knightbus-core" }
 
 [target.'cfg(windows)'.dependencies]

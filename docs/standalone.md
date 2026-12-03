@@ -1,6 +1,8 @@
 # Standalone operation
 
 Build the applications and library with `cargo build --workspace --release --locked`.
+To also build the platform-specific standalone exporter/importer tools, add
+`--all-features`, or build their package with `--features standalone`.
 The main programs are `knightbusd`, the forwarding daemon, and `knightbus`, the
 CLI for pairing, exporter and importer management, inspection, and diagnostics.
 The host determines which operations its backend supports. The library is

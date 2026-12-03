@@ -6,7 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 description = "Original macOS IOUSBHost physical USB exporter"
 
+[features]
+default = []
+standalone = ["dep:knightbus-transport"]
+
+[[bin]]
+name = "knightbus-macos-exporter"
+path = "src/main.rs"
+required-features = ["standalone"]
+
 [dependencies]
+knightbus-transport = { path = "../../knightbus-transport", optional = true }
 knightbus-usb = { path = "../../knightbus-usb" }
 knightbus-core = { path = "../../knightbus-core" }
 

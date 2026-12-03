@@ -286,10 +286,13 @@ core/transport hosts and privileged broker proxies. Shared hosting does not
 select OS APIs. Broker-issued device generations remain authoritative, and broker
 errors never cause a fallback to direct native access.
 
-Native backend libraries do not depend on transport. The standalone
-`knightbus-macos-exporter-cli` and `knightbus-windows-importer-cli` application
-packages own their network wiring and retain the executable names
-`knightbus-macos-exporter` and `knightbus-windows-importer`.
+Each native package keeps its library and standalone executable together.
+The `standalone` feature enables the executable and its optional transport
+dependency; ordinary backend-library builds leave that feature disabled.
+Build the standalone tools with `cargo build -p knightbus-macos-exporter
+--features standalone` or `cargo build -p knightbus-windows-importer
+--features standalone`. Their networking code uses the same provider contracts
+as the SDK.
 
 `knightbusd` adds an authenticated local listener and process shutdown handling;
 `knightbus-ffi` adds opaque C handles, explicit response ownership and panic

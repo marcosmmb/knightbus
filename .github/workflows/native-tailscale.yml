@@ -42,19 +42,19 @@ jobs:
             role: mac
             side: exporter
             pair: mac-windows
-            package: knightbus-macos-exporter-cli
+            package: knightbus-macos-exporter
             cache: native-usb
           - os: windows-2022
             role: windows
             side: importer
             pair: mac-windows
-            package: knightbus-windows-importer-cli
+            package: knightbus-windows-importer
             cache: native-importer
           - os: macos-15-intel
             role: mac
             side: exporter
             pair: mac-linux
-            package: knightbus-macos-exporter-cli
+            package: knightbus-macos-exporter
             cache: native-usb
           - os: ubuntu-24.04
             role: linux
@@ -72,7 +72,7 @@ jobs:
             role: windows
             side: importer
             pair: linux-windows
-            package: knightbus-windows-importer-cli
+            package: knightbus-windows-importer
             cache: native-importer
           - os: ubuntu-24.04
             role: linux
@@ -117,7 +117,14 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ matrix.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - run: cargo build -p ${{ matrix.package }} --locked
+      - name: Build native entry point
+        shell: bash
+        run: |
+          args=(build -p "${{ matrix.package }}" --locked)
+          if [[ "${{ matrix.role }}" != linux ]]; then
+            args+=(--features standalone)
+          fi
+          cargo "${args[@]}"
       - name: Prepare native Linux tools
         if: matrix.role == 'linux'
         run: |

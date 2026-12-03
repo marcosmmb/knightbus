@@ -1,7 +1,5 @@
 [workspace]
 members = [
-    "applications/knightbus-windows-importer",
-    "applications/knightbus-macos-exporter",
     "crates/knightbus-platform",
     "tests/native-linux",
     "crates/knightbus-broker",
