@@ -223,7 +223,18 @@ static void pausedControlOutputDoesNotAppendTheSameFragmentTwice(void) {
     assert(kb_controller_complete((__bridge void *)c, fresh, 0, payload, sizeof(payload)));
     assert(ep->completions == 3 && c.controlReady);
 }
+static void fetchNeverReadsAnInactiveMappedBuffer(void) {
+    TestEndpoint *ep; KBController *c = owner(1, &ep);
+    uint8_t source[] = {1,2,3,4}, destination[4] = {0};
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(source), (uintptr_t)source);
+    [c drain:indexFor(1)];
+    uint64_t token = c->_pending[indexFor(1)].token;
+    ep.state = IOUSBHostCIEndpointStatePaused;
+    KBRequest request;
+    assert(!kb_controller_read((__bridge void *)c, token, &request, destination, sizeof(destination), true));
+    assert(c.failed && destination[0] == 0 && !c->_pending[indexFor(1)].delivered);
+}
 int main(void) {
-    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); zeroLengthControlIsForwardedOnce(); shortOutputCannotUndoAcknowledgedStages(); endpointCreationUsesCommandSelector(); remoteCancellationIsNotANativeStopCommand(); snapshotsDoNotConsumeUnannouncedRingEntries(); pausedControlOutputDoesNotAppendTheSameFragmentTwice(); }
+    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); zeroLengthControlIsForwardedOnce(); shortOutputCannotUndoAcknowledgedStages(); endpointCreationUsesCommandSelector(); remoteCancellationIsNotANativeStopCommand(); snapshotsDoNotConsumeUnannouncedRingEntries(); pausedControlOutputDoesNotAppendTheSameFragmentTwice(); fetchNeverReadsAnInactiveMappedBuffer(); }
     return EXIT_SUCCESS;
 }

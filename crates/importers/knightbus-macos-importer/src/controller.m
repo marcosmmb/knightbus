@@ -368,6 +368,11 @@ bool kb_controller_read(void *handle, uint64_t token, KBRequest *request, uint8_
         for (NSUInteger i = 0; i < KB_ENDPOINTS; ++i) {
             Pending *pending = &controller->_pending[i];
             if (!token || pending->token != token || pending->delivered) continue;
+            IOUSBHostCIEndpointStateMachine *endpoint = controller->_endpoints[i];
+            if (endpoint.endpointState != IOUSBHostCIEndpointStateActive || endpoint.currentTransferMessage != pending->message) {
+                [controller fail:@"Native request changed before fetch"];
+                return;
+            }
             *request = pending->request;
             BOOL input = (request->endpoint == 0 ? request->setup[0] : request->endpoint) & DirectionIn;
             if (consume && !input && request->length) {
