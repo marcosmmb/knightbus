@@ -176,7 +176,54 @@ static void endpointCreationUsesCommandSelector(void) {
         }
     }
 }
+static void remoteCancellationIsNotANativeStopCommand(void) {
+    enum { UsbipConnectionReset = -104 };
+    TestEndpoint *ep; KBController *c = owner(0x81, &ep);
+    uint8_t buffer[8] = {0};
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(buffer), (uintptr_t)buffer);
+    [c drain:indexFor(0x81)];
+    uint64_t token = c->_pending[indexFor(0x81)].token;
+    KBRequest request;
+    assert(kb_controller_read((__bridge void *)c, token, &request, NULL, 0, true));
+    assert(kb_controller_complete((__bridge void *)c, token, UsbipConnectionReset, NULL, 0));
+    assert(ep->lastStatus == IOUSBHostCIMessageStatusTransactionError);
+    assert(ep->lastLength == 0);
+}
+static void snapshotsDoNotConsumeUnannouncedRingEntries(void) {
+    TestEndpoint *ep; KBController *c = owner(0x81, &ep);
+    uint8_t buffer[8] = {0};
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(buffer), (uintptr_t)buffer);
+    uint64_t tokens[KB_ENDPOINTS] = {0};
+    assert(kb_controller_snapshot((__bridge void *)c, tokens));
+    assert(tokens[indexFor(0x81)] == 0 && c.nextToken == 0);
+    [c drain:indexFor(0x81)]; // The native doorbell handler publishes this request.
+    assert(kb_controller_snapshot((__bridge void *)c, tokens));
+    assert(tokens[indexFor(0x81)] == c->_pending[indexFor(0x81)].token && c.nextToken == 1);
+}
+static void pausedControlOutputDoesNotAppendTheSameFragmentTwice(void) {
+    TestEndpoint *ep; KBController *c = owner(0, &ep);
+    uint8_t first[] = {1,2}, second[] = {3,4};
+    ep->messages[0] = stage(IOUSBHostCIMessageTypeSetupTransfer, 0, UINT64_C(0x0004000003000921));
+    ep->messages[1] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(first), (uintptr_t)first);
+    ep->messages[2] = stage(IOUSBHostCIMessageTypeNormalTransfer, sizeof(second), (uintptr_t)second);
+    [c drain:0];
+    uint64_t old = c->_pending[0].token;
+    assert(old && ep->completions == 2 && c.controlLength == 4);
+    [c command:stage(IOUSBHostCIMessageTypeEndpointPause, 0, 0)];
+    assert(!c.failed && c.controlLength == sizeof(first) && ep->completions == 2);
+    ep.state = IOUSBHostCIEndpointStateActive;
+    [c drain:0];
+    uint64_t fresh = c->_pending[0].token;
+    assert(!c.failed && fresh && fresh != old);
+    KBRequest request; uint8_t payload[4];
+    assert(kb_controller_read((__bridge void *)c, fresh, &request, payload, sizeof(payload), true));
+    assert(memcmp(payload, "\1\2\3\4", sizeof(payload)) == 0);
+    assert(kb_controller_complete((__bridge void *)c, old, 0, payload, sizeof(payload)));
+    assert(ep->completions == 2);
+    assert(kb_controller_complete((__bridge void *)c, fresh, 0, payload, sizeof(payload)));
+    assert(ep->completions == 3 && c.controlReady);
+}
 int main(void) {
-    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); zeroLengthControlIsForwardedOnce(); shortOutputCannotUndoAcknowledgedStages(); endpointCreationUsesCommandSelector(); }
+    @autoreleasepool { inputControl(); outputControl(); boundsAndStale(); invalidControlLength(); admittedDescriptors(); emptyRingLink(); zeroLengthControlIsForwardedOnce(); shortOutputCannotUndoAcknowledgedStages(); endpointCreationUsesCommandSelector(); remoteCancellationIsNotANativeStopCommand(); snapshotsDoNotConsumeUnannouncedRingEntries(); pausedControlOutputDoesNotAppendTheSameFragmentTwice(); }
     return EXIT_SUCCESS;
 }

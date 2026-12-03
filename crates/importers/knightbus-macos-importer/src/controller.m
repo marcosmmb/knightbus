@@ -34,6 +34,8 @@ typedef struct {
     uint64_t token;
     const IOUSBHostCIMessage *message;
     bool delivered;
+    IOUSBHostCIMessageType stage;
+    NSUInteger stageLength;
     KBRequest request;
 } Pending;
 
@@ -62,7 +64,9 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
         case Pipe: return IOUSBHostCIMessageStatusStallError;
         case Timeout: return IOUSBHostCIMessageStatusTimeout;
         case Removed: return IOUSBHostCIMessageStatusOffline;
-        case Canceled: return IOUSBHostCIMessageStatusEndpointStopped;
+        // EndpointStopped is reserved for a native pause command. A remote
+        // cancellation cannot manufacture that command's completion event.
+        case Canceled: return IOUSBHostCIMessageStatusTransactionError;
         case Overflow: return IOUSBHostCIMessageStatusOverrunError;
         default: return IOUSBHostCIMessageStatusTransactionError;
     }
@@ -212,8 +216,16 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
                 // completion. respondToCommand advances the native stop state;
                 // a paused transfer may be presented again after a doorbell.
                 // Only completed remote work goes through the completion API.
+                if (i == 0 && _pending[i].token && !self.controlInput
+                    && _pending[i].stage == IOUSBHostCIMessageTypeNormalTransfer) {
+                    // This last OUT fragment was copied but not acknowledged.
+                    // A resumed ring presents it again; retain earlier fragments
+                    // and roll back only this unacknowledged copy.
+                    if (_pending[i].stageLength > self.controlLength) [self fail:@"Invalid paused control fragment"];
+                    else self.controlLength -= _pending[i].stageLength;
+                }
                 _pending[i] = (Pending){0};
-                if (i == 0) self.controlReady = NO;
+                if (i == 0 && type == IOUSBHostCIMessageTypeEndpointDestroy) self.controlReady = NO;
             }
             success = [endpoint respondToCommand:&command status:IOUSBHostCIMessageStatusSuccess error:NULL];
             if (type == IOUSBHostCIMessageTypeEndpointDestroy) _endpoints[i] = nil;
@@ -295,7 +307,9 @@ static IOUSBHostCIMessageStatus nativeStatus(int32_t status) {
             if (self.nextToken == UINT64_MAX) { [self fail:@"Request token exhausted"]; return; }
             request.token = ++self.nextToken;
             os_log_debug(controllerLog(), "request token=%{public}llu endpoint=%{public}u stage=%{public}u length=%{public}u request=%{public}u", request.token, request.endpoint, type, request.length, request.setup[SetupRequestOffset]);
-            _pending[index] = (Pending){.token=request.token, .message=message, .request=request};
+            _pending[index] = (Pending){.token=request.token, .message=message, .stage=type,
+                .stageLength=type == IOUSBHostCIMessageTypeNormalTransfer ? message->data0 & IOUSBHostCINormalTransferData0Length : 0,
+                .request=request};
             [self signal];
             return;
         }
@@ -337,7 +351,9 @@ bool kb_controller_snapshot(void *handle, uint64_t *tokens) {
     __block bool success;
     dispatch_sync(controller.queue, ^{
         for (NSUInteger i = 0; i < KB_ENDPOINTS; ++i) {
-            [controller drain:i];
+            // A snapshot observes published work only. Doorbells and successful
+            // completions advance native rings; polling mapped memory here can
+            // observe a recycled entry before its doorbell refreshes the state.
             tokens[i] = controller->_pending[i].token;
         }
         success = !controller.failed;
@@ -386,7 +402,7 @@ bool kb_controller_complete(void *handle, uint64_t token, int32_t status, const 
                 }
                 if (messageType(pending->message) == IOUSBHostCIMessageTypeSetupTransfer) nativeLength = 0;
                 else {
-                    NSUInteger lastStage = pending->message->data0 & IOUSBHostCINormalTransferData0Length;
+                    NSUInteger lastStage = pending->stageLength;
                     NSUInteger earlierStages = controller.controlExpected - lastStage;
                     nativeLength = length > earlierStages ? length - earlierStages : 0;
                     // Earlier OUT stages were acknowledged while assembling the
