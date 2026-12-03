@@ -193,9 +193,16 @@ def echo(root):
         while time.monotonic() < deadline:
             readable, _, _ = select.select([fd], [], [], POLL)
             if readable:
-                report = os.read(fd, REPORT_BYTES)
-                if len(report) != REPORT_BYTES:
-                    raise RuntimeError('Unexpected gadget report width')
+                try:
+                    received = os.read(fd, REPORT_BYTES)
+                except BlockingIOError:
+                    # Readiness is a hint: reconfiguration can drain the gadget
+                    # queue before this nonblocking read. Keep the last report.
+                    pass
+                else:
+                    if len(received) != REPORT_BYTES:
+                        raise RuntimeError('Unexpected gadget report width')
+                    report = received
             try:
                 os.write(fd, report)
             except BlockingIOError:
