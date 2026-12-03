@@ -95,7 +95,6 @@ Closing the attachment's own socket requests removal; cleanup checks that its
 port has retired and never detaches another client's port by number. Kernel and
 libusb internal allocations are outside KnightBus's userspace admission budget.
 The adapters do not invoke `usbip`, `usbipd`, or another forwarding application.
-See [platform capabilities and installation](platforms.md).
 
 On macOS, the exporter uses IOUSBHost to access the physical device. On Windows,
 the importer opens the signed usbip-win2 UDE controller. Each attachment owns a
