@@ -76,6 +76,7 @@ publisher Team ID pinned into the SDK/daemon and successful Apple notarization.
 From your normal login terminal, create or reuse a private identity and run:
 
 ```sh
+mkdir -p -m 700 "$HOME/Library/Application Support/KnightBus-headless"
 ./knightbus identity "$HOME/Library/Application Support/KnightBus-headless/identity"
 ./knightbusd --setup-native-service "$HOME/Library/Application Support/KnightBus-headless/identity"
 "/Library/Application Support/KnightBus/knightbus-launcher" &
