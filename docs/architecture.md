@@ -45,6 +45,7 @@ Paths below are relative to the repository root. Crates live under `crates/`.
 | [`importers/knightbus-windows-importer`](../crates/importers/knightbus-windows-importer/src/lib.rs) | Virtual controller ownership, driver channel encoding and Windows notifications |
 | [`exporters/knightbus-windows-exporter`](../crates/exporters/knightbus-windows-exporter/src/lib.rs) | UsbDk discovery, temporary exclusive capture and overlapped USB transfers |
 | [`exporters/knightbus-linux-exporter`](../crates/exporters/knightbus-linux-exporter/src/lib.rs) | sysfs inventory, libusb interface ownership and asynchronous transfers |
+| [`importers/knightbus-macos-importer`](../crates/importers/knightbus-macos-importer/src/lib.rs) | IOUSBHost virtual controller, control-stage assembly and native request lifetimes |
 | [`importers/knightbus-linux-importer`](../crates/importers/knightbus-linux-importer/src/lib.rs) | Kernel vhci_hcd attachment and bounded native USB/IP channel |
 
 The core has no sockets or OS USB bindings. The transport uses the core and wire
@@ -100,6 +101,21 @@ libusb transfers. Cancellation retains each buffer until its terminal callback.
 Release drains transfers, restores the original configuration, and reattaches
 drivers detached by that owner. A crash may require rebinding or replugging the
 device; normal capture never changes persistent driver binding rules.
+
+The macOS importer uses Apple's `IOUSBHostControllerInterface`. A private serial
+queue owns the controller, endpoint state machines and mapped kernel buffers.
+The shared importer worker exchanges copied data and monotonic request tokens
+with this queue. Endpoint pause and destruction invalidate tokens before a late
+remote completion can touch a replacement request. Control setup, data and status
+stages form one remote control request; native stage boundaries are preserved.
+Controller destruction closes the user client and drains callbacks before native
+storage and notification owners are released.
+
+The provider supports one configuration, USB low/full/high speed, and control,
+bulk and interrupt transfers up to 1 MiB. Isochronous, SuperSpeed and remote-wakeup
+devices fail capability admission before publication. Creating a controller requires
+the privileged broker or Apple's host-controller-interface entitlement. Normal
+workspace tests do not create a controller or require administrator access.
 
 The Linux importer uses the system `vhci_hcd` controller through its sysfs
 attachment API. A private loopback socket connects that controller to the shared

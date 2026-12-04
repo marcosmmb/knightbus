@@ -35,7 +35,7 @@ WINDOWS_REQUIRED = frozenset({
 })
 
 
-PAIRS = frozenset({'mac-windows', 'mac-linux', 'linux-windows', 'linux-linux', 'windows-linux', 'windows-windows'})
+PAIRS = frozenset({'mac-windows', 'mac-linux', 'linux-windows', 'linux-linux', 'windows-linux', 'windows-windows', 'mac-mac', 'linux-mac', 'windows-mac'})
 
 
 def pair():
@@ -46,6 +46,9 @@ def pair():
 
 
 def required_checks(selected):
+    if selected in {'mac-mac', 'linux-mac', 'windows-mac'}:
+        from macos_native import REQUIRED
+        return REQUIRED
     if selected in {'mac-linux', 'linux-linux', 'windows-linux'}:
         from linux_native import REQUIRED
         return REQUIRED
@@ -126,8 +129,11 @@ def client(root):
         raise ValueError("Invalid native CI overlay endpoint")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        if pair().endswith('-linux'):
-            from linux_native import importer
+        if pair().endswith(('-linux', '-mac')):
+            if pair().endswith('-mac'):
+                from macos_native import importer
+            else:
+                from linux_native import importer
             request = urllib.request.Request(url + '/config', headers={'Authorization': credential})
             with opener.open(request, timeout=REQUEST_SECONDS) as response:
                 config = json.load(response)

@@ -1,0 +1,15 @@
+[package]
+name = "knightbus-native-macos-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+knightbus-core = { path = "../../crates/knightbus-core" }
+knightbus-transport = { path = "../../crates/knightbus-transport" }
+knightbus-macos-importer = { path = "../../crates/importers/knightbus-macos-importer" }
+
+[lints]
+workspace = true

@@ -21,6 +21,8 @@ static const uint8_t ClassRequest = 0x20;
 static const uint8_t DescriptorTypeShift = 8;
 static const uint8_t EndpointIn = 0x81;
 static const uint8_t EndpointOut = 0x01;
+static const uint8_t FeatureReport = 3;
+static const uint8_t ReportIdMask = 0xff;
 
 typedef NS_ENUM(uint8_t, StandardRequest) {
     GetStatus = 0, GetDescriptor = 6, GetConfiguration = 8,
@@ -190,7 +192,10 @@ static void interest(void *context, io_service_t service, uint32_t message, void
             case GetReport: self.controlResponse = [self.report copy]; return YES;
             case GetIdle: { const uint8_t idle = 0; self.controlResponse = [NSData dataWithBytes:&idle length:sizeof(idle)]; return YES; }
             case GetProtocol: { const uint8_t protocol = 1; self.controlResponse = [NSData dataWithBytes:&protocol length:sizeof(protocol)]; return YES; }
-            case SetReport: case SetIdle: case SetProtocol: return YES;
+            // Output reports must reach interrupt OUT; control fallback must
+            // not satisfy the integration test's interrupt echo assertion.
+            case SetReport: return (value >> DescriptorTypeShift) == FeatureReport && (value & ReportIdMask) == 0;
+            case SetIdle: case SetProtocol: return YES;
         }
         return NO;
     }

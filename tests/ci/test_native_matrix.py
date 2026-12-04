@@ -6,7 +6,7 @@ from linux_fixture import cleanup
 from pathlib import Path
 from linux_native import usb_device_path
 from unittest.mock import patch
-from hosted_native import pair, required_checks, WINDOWS_REQUIRED
+from hosted_native import pair, required_checks, WINDOWS_REQUIRED, PAIRS
 from coordination import authorization
 
 
@@ -16,7 +16,7 @@ class NativeMatrixTests(unittest.TestCase):
                 'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '1', 'NATIVE_PAIR': pair}
 
     def test_pairs_have_distinct_coordination_credentials(self):
-        pairs = ['mac-windows', 'mac-linux', 'linux-windows', 'linux-linux', 'windows-windows', 'windows-linux']
+        pairs = PAIRS
         self.assertEqual(len({authorization(self.environment(p)) for p in pairs}), len(pairs))
 
     def test_mac_windows_keeps_all_existing_assertions(self):
@@ -36,6 +36,15 @@ class NativeMatrixTests(unittest.TestCase):
             self.assertIn('linux_control_output_echo_exact', checks)
             self.assertIn('native_linux_importer_budget_zero_after_detach', checks)
             self.assertIn('linux_hid_device_removed_after_detach', checks)
+
+    def test_every_exporter_requires_mac_control_interrupt_and_retirement(self):
+        for selected in ['mac-mac', 'linux-mac', 'windows-mac']:
+            checks = required_checks(selected)
+            self.assertIn('macos_control_input_payload_exact', checks)
+            self.assertIn('macos_control_output_echo_exact', checks)
+            self.assertIn('macos_interrupt_round_trip_payload_exact', checks)
+            self.assertIn('macos_hid_device_removed_after_detach', checks)
+            self.assertIn('native_macos_importer_budget_zero_after_detach', checks)
 
     def test_source_exclusion_does_not_exclude_an_entire_root_hub(self):
         with tempfile.TemporaryDirectory() as temporary:

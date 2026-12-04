@@ -158,3 +158,16 @@ one configuration, and ambiguous Windows device identities. Unconfiguring or
 switching configurations is unsupported. Native virtual-device tests cover HID
 feature/control and interrupt transfers; they do not establish compatibility with
 every physical device or isochronous workload.
+
+## macOS USB import
+
+The macOS provider uses the system IOUSBHost virtual controller. Use the installed
+KnightBus privileged broker to attach devices; ordinary applications should not
+run their network services as root. An independently signed application may use
+Apple's `com.apple.developer.usb.host-controller-interface` entitlement instead.
+No third-party kernel extension is required.
+
+Import currently supports one configuration, USB low/full/high speed, and control,
+bulk and interrupt transfers. Devices requiring isochronous transfers, SuperSpeed
+or remote wakeup are rejected before attachment. Disconnecting destroys the virtual
+controller and removes its USB device from the local operating system.

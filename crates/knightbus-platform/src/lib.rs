@@ -6,9 +6,10 @@ mod selected {
     use super::*;
     pub static EXPORTER: Option<&dyn ExporterProvider> =
         Some(&knightbus_macos_exporter::native::Provider);
-    pub static IMPORTER: Option<&dyn ImporterProvider> = None;
+    pub static IMPORTER: Option<&dyn ImporterProvider> =
+        Some(&knightbus_macos_importer::native::Provider);
     pub const BROKER_EXPORTER: bool = true;
-    pub const BROKER_IMPORTER: bool = false;
+    pub const BROKER_IMPORTER: bool = true;
 }
 #[cfg(target_os = "linux")]
 mod selected {

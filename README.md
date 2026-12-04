@@ -31,12 +31,17 @@ KnightBus is in early development. Current platform support:
 
 | OS | Share local devices (export) | Use remote devices (import) |
 | --- | :---: | :---: |
-| macOS | ✅ | ❌ |
+| macOS | ✅ | Experimental |
 | Windows 11 x64 | Experimental | ✅ |
 | Linux | Experimental | Experimental |
 | Android | ❌ | ❌ |
 
 ✅ Supported · ❌ Not implemented yet
+
+macOS import uses Apple’s IOUSBHost virtual controller through the privileged
+KnightBus broker. USB 1/2 control, bulk and interrupt transfers are supported;
+isochronous, SuperSpeed and remote-wakeup devices are rejected. No additional
+kernel extension is installed.
 
 Linux uses libusb for export and the kernel `vhci_hcd` controller for import.
 Physical-device validation of the Linux adapters is pending; native virtual-device
