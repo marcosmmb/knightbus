@@ -20,7 +20,7 @@ PLAYWRIGHT_INSTALL_ARGS ?= chromium
 
 .PHONY: help build release cli fmt fmt-check lint test test-release docs check \
 	desktop desktop-build desktop-fmt desktop-fmt-check desktop-lint desktop-test \
-	desktop-check ui-setup ui-test package-test windows-install-test package
+	desktop-check ui-setup ui-test package-test windows-install-test package package-sdk package-service package-desktop
 
 help:
 	@printf '%s\n' \
@@ -124,9 +124,14 @@ ui-test:
 
 package-test:
 	$(PYTHON) -m unittest discover -s $(UI_TEST_DIR) -p 'test_*.py'
+	$(PYTHON) -m unittest discover -s tools/tests -p 'test_*.py'
 
 windows-install-test:
 	$(POWERSHELL) -NoProfile -File $(UI_TEST_DIR)/windows-installation.tests.ps1
 
 package:
 	$(PYTHON) tools/package.py --output "$(PACKAGE_OUTPUT)" --target-dir "$(PACKAGE_TARGET_DIR)" $(PACKAGE_ARGS)
+
+# Independent distributions; SDK/service builds do not compile the desktop.
+package-sdk package-service package-desktop:
+	$(PYTHON) tools/release.py --component $(@:package-%=%) --output "$(PACKAGE_OUTPUT)-$(@:package-%=%)" --target-dir "$(PACKAGE_TARGET_DIR)" $(PACKAGE_ARGS)

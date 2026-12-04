@@ -23,13 +23,13 @@ CLIENT_TIMEOUT_SECONDS = 15
 STOP_TIMEOUT_SECONDS = 5
 
 
-def compiler_command(root, directory, binaries, language):
+def compiler_command(root, directory, binaries, language, include=None):
     """Keep MSVC options separate from GCC/Clang; all outputs stay in the fixture."""
     windows = sys.platform == "win32"
     cpp = language == "c++"
     compiler = shlex.split(os.environ.get("CXX" if cpp else "CC", "cl" if windows else "c++" if cpp else "cc"))
     msvc = Path(compiler[0]).stem.lower() in ("cl", "clang-cl")
-    include = root / "crates/knightbus-ffi/include"
+    include = (include or root / "crates/knightbus-ffi/include").resolve()
     source = Path(__file__).with_name("client.cpp") if cpp else root / "crates/knightbus-ffi/examples/control.c"
     executable = directory / (("client" if cpp else "control") + (".exe" if windows else ""))
     if msvc:
@@ -58,6 +58,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=Path, default=root / "target/debug")
     parser.add_argument("--prepare", type=Path, help="Compile Windows clients and stage built binaries for an isolated-account test")
+    parser.add_argument("--include", type=Path, help="Compile against packaged public headers")
     args = parser.parse_args()
     binaries = args.binaries.resolve()
     suffix = ".exe" if sys.platform == "win32" else ""
@@ -68,7 +69,7 @@ def main():
         directory = args.prepare.resolve()
         directory.mkdir(parents=True, exist_ok=True)
         for language in ("c", "c++"):
-            command, _ = compiler_command(root, directory, binaries, language)
+            command, _ = compiler_command(root, directory, binaries, language, args.include)
             subprocess.run(command, check=True, cwd=directory)
         for name in ("knightbus.exe", "knightbusd.exe", "knightbus.dll"):
             shutil.copy2(binaries / name, directory / name)
@@ -80,7 +81,7 @@ def main():
         endpoint = str(directory / "control.sock") if not suffix else rf"\\.\pipe\kb-sdk-{os.getpid()}"
         executables = []
         for language in ("c", "c++"):
-            command, executable = compiler_command(root, directory, binaries, language)
+            command, executable = compiler_command(root, directory, binaries, language, args.include)
             subprocess.run(command, check=True, cwd=directory)
             executables.append(executable)
         environment = os.environ.copy()

@@ -14,6 +14,12 @@ fn run() -> Result<(), Error> {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
+    if let [mode, source] = args.as_slice()
+        && mode == "--setup-native-service"
+    {
+        return install::setup_from_terminal(Path::new(source));
+    }
+    #[cfg(target_os = "macos")]
     if let [mode, uid, source, fingerprint] = args.as_slice()
         && mode == "--install-desktop-service"
     {

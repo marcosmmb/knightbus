@@ -1,0 +1,83 @@
+name: Release packages
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '41 5 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: release-packages-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  packages:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Packaging regressions
+        run: python -m unittest discover -s tools/tests -v
+      - name: Build independent native artifacts
+        run: python tests/release/build.py --expected-target "${{ matrix.target }}" --output "${{ runner.temp }}/knightbus-packages"
+      - name: Packaged SDK/service lifecycle and short soak
+        if: runner.os != 'Windows'
+        run: python tests/release/smoke.py --sdk "${{ runner.temp }}/knightbus-packages/sdk" --service "${{ runner.temp }}/knightbus-packages/service" --seconds 30 --report "${{ runner.temp }}/knightbus-packages/smoke.json"
+      - name: Verify Windows artifacts and stage their runtime
+        if: runner.os == 'Windows'
+        run: python tests/release/smoke.py --sdk "${{ runner.temp }}/knightbus-packages/sdk" --service "${{ runner.temp }}/knightbus-packages/service" --desktop "${{ runner.temp }}/knightbus-packages/desktop" --verify-only --binaries "${{ runner.temp }}/knightbus-runtime" --report "${{ runner.temp }}/knightbus-packages/smoke.json"
+      - name: Packaged Windows SDK C/C++ clients under an ordinary account
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/sdk-client/windows.ps1 -Binaries "${{ runner.temp }}/knightbus-runtime" -Include "${{ runner.temp }}/knightbus-packages/sdk/include" -DesktopInstaller "${{ runner.temp }}/knightbus-packages/desktop/KnightBus-Desktop-Setup-x64.exe"
+      - name: Upload review artifacts (development builds, not public releases)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: knightbus-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/knightbus-packages/*.zip
+            ${{ runner.temp }}/knightbus-packages/*.zip.sha256
+            ${{ runner.temp }}/knightbus-packages/smoke.json
+          if-no-files-found: error
+          retention-days: 14
+  soak:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build SDK and headless service
+        run: python3 tests/release/build.py --output "${{ runner.temp }}/knightbus-packages"
+      - name: Sustained authenticated control lifecycle soak
+        run: python3 tests/release/smoke.py --sdk "${{ runner.temp }}/knightbus-packages/sdk" --service "${{ runner.temp }}/knightbus-packages/service" --seconds 1800 --report "${{ runner.temp }}/soak.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: control-soak
+          path: ${{ runner.temp }}/soak.json
+          if-no-files-found: error

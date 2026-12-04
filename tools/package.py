@@ -40,7 +40,7 @@ def run(*args, **kwargs):
 def product_version(binary):
     """Use the built product's stamp, including when packaging with --skip-build."""
     text = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True).stdout.strip()
-    match = re.fullmatch(r"KnightBus (v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-f]{7}|-unknown)?)", text)
+    match = re.fullmatch(r"KnightBus (?:daemon |Desktop )?(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-f]{7}|-unknown)?)", text)
     if not match:
         raise ValueError("The built CLI did not report a valid KnightBus version")
     return match[1]

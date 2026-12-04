@@ -118,3 +118,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+mod installation;
+#[cfg(target_os = "macos")]
+pub use installation::installation_command;

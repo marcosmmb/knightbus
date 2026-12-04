@@ -87,3 +87,6 @@ handle native USB access. The desktop app, CLI and C API use the same core.
 
 KnightBus is licensed under [MIT](LICENSE). The bundled Windows driver and other
 third-party components retain their own licenses and notices.
+
+See [distributions and compatibility](docs/releases.md) for independent SDK,
+headless service and optional desktop packages, signing requirements, and updates.
