@@ -115,3 +115,10 @@ try {
  if (Compare-Object $retained $expected) {throw 'Uninstall did not preserve unrelated files and ownership records'}
  'PASS uninstall deletes only installed application files.'
 } finally {Remove-Item -LiteralPath $root -Recurse -Force}
+
+# Independently distributed headless service must not own the optional UI.
+$headlessFiles=@(Get-KnightBusApplicationFiles -Headless)
+if ($headlessFiles -contains 'knightbus-desktop.exe') {throw 'Headless installer owns the GUI'}
+foreach ($required in @('knightbus.exe','knightbusd.exe','uninstall-windows.ps1')) {
+ if ($headlessFiles -notcontains $required) {throw "Missing headless component: $required"}
+}

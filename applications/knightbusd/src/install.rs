@@ -28,6 +28,46 @@ const NON_OWNER_ACCESS: u32 = 0o077;
 const IDENTITY_RECORDS: usize = 2;
 const MAX_STATE_FILE: usize = size_of::<u32>() + security::MAX_CREDENTIAL_BYTES * 2;
 
+/// Headless entry point: resolve account-protected credentials before sudo,
+/// then use the same signed, private staging and installer as the desktop.
+pub(super) fn setup_from_terminal(source: &Path) -> Result<()> {
+    knightbus_sdk::ipc::process::require_unprivileged()?;
+    // Installation never implicitly stops an existing service or its devices.
+    match knightbus_sdk::connect_local(Path::new(knightbus_sdk::SYSTEM_ENDPOINT)) {
+        Ok(_) => return Err(Error::State),
+        Err(Error::Unavailable) => {}
+        Err(error) => return Err(error),
+    }
+    let daemon = std::env::current_exe().map_err(|_| Error::Unavailable)?;
+    knightbus_sdk::macos::verify_helper(&daemon, Helper::Daemon)?;
+    knightbus_sdk::macos::verify_helper(
+        &daemon.with_file_name("knightbus-launcher"),
+        Helper::Launcher,
+    )?;
+    let fingerprint = security::display_fingerprint(Store::open(source)?.identity()?.peer());
+    let transfer = knightbus_sdk::macos::IdentityTransfer::prepare(source, &fingerprint)?;
+    let command = knightbus_sdk::macos::installation_command(
+        &daemon,
+        &[
+            "--install-desktop-service".into(),
+            rustix::process::getuid().as_raw().to_string(),
+            transfer.path().to_str().ok_or(Error::Invalid)?.into(),
+            fingerprint,
+        ],
+    )?;
+    let status = Command::new("/usr/bin/sudo")
+        .args(["/bin/sh", "-c", &command])
+        .status()
+        .map_err(|_| Error::Unavailable)?;
+    if !status.success() {
+        return Err(Error::Denied);
+    }
+    println!(
+        "Native service installed. Start the signed launcher from your login session: {LAUNCHER_FILE}"
+    );
+    Ok(())
+}
+
 fn protected_directory(path: &Path, mode: u32) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(mode))

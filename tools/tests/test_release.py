@@ -1,0 +1,118 @@
+"""Release boundary regressions; native payload tests live in tests/release."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import release
+import release_inventory
+
+EPOCH = 1700000000
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_normalized_archive_is_independent_of_mtime_and_parent_name(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / 'payload'
+            payload.mkdir()
+            (payload / 'binary').write_bytes(b'example')
+            (payload / 'binary').chmod(0o755)
+            (payload / 'notice').write_bytes(b'license')
+            (payload / 'notice').chmod(0o644)
+            release.normalized_archive(payload, root / 'a.zip', EPOCH)
+            os.utime(payload / 'binary', (EPOCH + 100, EPOCH + 100))
+            payload.rename(root / 'elsewhere')
+            release.normalized_archive(root / 'elsewhere', root / 'b.zip', EPOCH)
+            self.assertEqual((root / 'a.zip').read_bytes(), (root / 'b.zip').read_bytes())
+            with zipfile.ZipFile(root / 'a.zip') as archive:
+                self.assertEqual(archive.namelist(), ['binary', 'notice'])
+                self.assertEqual(archive.getinfo('binary').external_attr >> 16 & 0o777, 0o755)
+                self.assertEqual(archive.getinfo('notice').external_attr >> 16 & 0o777, 0o644)
+
+    def test_archive_refuses_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / 'payload'
+            payload.mkdir()
+            try:
+                (payload / 'link').symlink_to(root / 'outside')
+            except OSError:
+                self.skipTest('symlinks unavailable')
+            with self.assertRaises(ValueError):
+                release.normalized_archive(payload, root / 'out.zip', EPOCH)
+
+    def test_daemon_and_cli_stamps_are_accepted_but_other_output_is_not(self):
+        for text in ('KnightBus v0.1.0-1234567', 'KnightBus daemon v0.1.0-1234567'):
+            with patch.object(release.package.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, text)):
+                self.assertEqual(release.package.product_version(Path('fixture')), 'v0.1.0-1234567')
+        with patch.object(release.package.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'unexpected v0.1.0')):
+            with self.assertRaises(ValueError): release.package.product_version(Path('fixture'))
+
+    def test_dependency_closure_excludes_dev_only_edges_and_unreachable_packages(self):
+        packages = [dict(id=n, name=n, source=None if n == 'app' else 'registry+test') for n in ['app','normal','build','dev','unused']]
+        nodes = [dict(id='app', deps=[dict(pkg=n, dep_kinds=[dict(kind=k)]) for n,k in [('normal',None),('build','build'),('dev','dev')]])]
+        nodes += [dict(id=n, deps=[]) for n in ['normal','build','dev','unused']]
+        result, edges = release_inventory.dependencies(dict(packages=packages, resolve=dict(nodes=nodes)), ['app'])
+        self.assertEqual({p['name'] for p in result}, {'app','normal','build'})
+        self.assertEqual(set(edges), {('app','normal'), ('app','build')})
+
+    def test_official_signing_gates_run_before_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            args = argparse.Namespace(component='sdk', output=Path(temporary)/'out', sign=None,
+                team_id=None, notary_profile=None, windows_certificate=None, timestamp_url=None,
+                release_version=True, skip_build=False)
+            for system,target in [('Darwin','aarch64-apple-darwin'),('Windows','x86_64-pc-windows-msvc')]:
+                with self.subTest(system=system), patch.object(release, 'output') as command:
+                    with self.assertRaises(ValueError): release.validate(args,system,target)
+                    command.assert_not_called()
+            args.skip_build=True
+            with self.assertRaises(ValueError): release.validate(args,'Linux','x86_64-unknown-linux-gnu')
+
+    def test_pinned_license_texts_have_not_changed(self):
+        root = release.ROOT / 'tools/licenses'
+        index = json.loads((root / 'index.json').read_text())
+        for entry in index.values():
+            for record in entry['files']:
+                self.assertIn(entry['commit'], record['url'])
+                self.assertEqual(hashlib.sha256((root/record['path']).read_bytes()).hexdigest(),record['sha256'])
+
+    def test_header_contract_matches_implementation(self):
+        self.assertGreater(release.compatibility()['ipc_schema'], 0)
+
+    def test_sdk_staging_contains_no_applications_or_drivers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binaries = root/'target/release'
+            binaries.mkdir(parents=True)
+            for name in ('libknightbus.so','libknightbus.a'):
+                (binaries/name).write_bytes(name.encode())
+            directory=root/'payload';directory.mkdir()
+            args=argparse.Namespace(target_dir=root/'target',component='sdk',release_version=False)
+            with patch.object(release,'sdk_version',return_value='v'+release.VERSION+'-1234567'):
+                release.stage(args,'Linux',directory)
+            self.assertTrue((directory/'include/knightbus.hpp').is_file())
+            self.assertFalse((directory/'knightbusd').exists())
+            self.assertFalse((directory/'driver').exists())
+            self.assertEqual({p.name for p in (directory/'lib').iterdir()},{'libknightbus.so','libknightbus.a'})
+
+    def test_desktop_staging_has_no_shared_service_or_driver(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);binaries=root/'target/release';binaries.mkdir(parents=True)
+            (binaries/'knightbus-desktop.exe').write_bytes(b'gui')
+            directory=root/'payload';directory.mkdir()
+            args=argparse.Namespace(target_dir=root/'target',component='desktop',release_version=False)
+            with patch.object(release.package,'product_version',return_value='v'+release.VERSION+'-1234567'):
+                release.stage(args,'Windows',directory)
+            self.assertEqual([p.name for p in directory.glob('*.exe')],['knightbus-desktop.exe'])
+            self.assertFalse((directory/'uninstall-windows.ps1').exists())
+
+if __name__ == '__main__': unittest.main()

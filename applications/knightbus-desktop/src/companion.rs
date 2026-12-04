@@ -74,7 +74,7 @@ fn start(directory: &Path, daemon: &Path, child: &mut Option<Child>) -> Result<V
     }
     if !daemon.is_file() {
         return Err(format!(
-            "The companion is missing: {}. Reinstall the complete KnightBus package, then choose Start local service.",
+            "No bundled service was found at {}. Install the KnightBus service separately, then select its endpoint in Settings. For a combined package, reinstall it before choosing Start local service.",
             daemon.display()
         ));
     }
