@@ -40,7 +40,7 @@ jobs:
       - name: Packaging regressions
         run: python -m unittest discover -s tools/tests -v
       - name: Build independent native artifacts
-        run: python tests/release/build.py --output "${{ runner.temp }}/knightbus-packages"
+        run: python tests/release/build.py --expected-target "${{ matrix.target }}" --output "${{ runner.temp }}/knightbus-packages"
       - name: Packaged SDK/service lifecycle and short soak
         if: runner.os != 'Windows'
         run: python tests/release/smoke.py --sdk "${{ runner.temp }}/knightbus-packages/sdk" --service "${{ runner.temp }}/knightbus-packages/service" --seconds 30 --report "${{ runner.temp }}/knightbus-packages/smoke.json"

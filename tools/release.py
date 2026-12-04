@@ -37,6 +37,7 @@ ZIP_MIN_EPOCH = 315532800  # ZIP timestamps begin in 1980.
 FILE_MODE = 0o644
 EXECUTABLE_MODE = 0o755
 WINDOWS_LIBRARIES = ("knightbus.dll", "knightbus.dll.lib", "knightbus.lib")
+BUILD_COMMIT_LENGTH = 7  # Matches knightbus-core's product build stamp.
 
 
 def run(*command, **kwargs):
@@ -80,7 +81,7 @@ def sdk_version(library):
 
 def verify_build_version(version, commit, official):
     """Do not attribute a stale --skip-build artifact to the current checkout."""
-    expected = "v" + VERSION if official else "v" + VERSION + "-" + commit[:7]
+    expected = "v" + VERSION if official else "v" + VERSION + "-" + commit[:BUILD_COMMIT_LENGTH]
     if version != expected:
         raise ValueError("Built product does not match this source commit; rebuild before packaging")
 
