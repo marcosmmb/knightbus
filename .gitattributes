@@ -1,0 +1,2 @@
+# Preserve the exact upstream bytes checked by the release license inventory.
+tools/licenses/** -text

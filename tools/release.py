@@ -83,7 +83,10 @@ def normalized_archive(directory, archive, epoch):
             if path.is_file():
                 info = zipfile.ZipInfo(path.relative_to(directory).as_posix(), stamp)
                 info.create_system = 3
-                mode = EXECUTABLE_MODE if path.stat().st_mode & stat.S_IXUSR else FILE_MODE
+                # Windows does not expose POSIX executable bits. Preserve PE
+                # executables' intended mode when the archive is unpacked on Unix.
+                executable = path.stat().st_mode & stat.S_IXUSR or path.suffix.lower() == ".exe"
+                mode = EXECUTABLE_MODE if executable else FILE_MODE
                 info.external_attr = (stat.S_IFREG | mode) << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
                 result.writestr(info, path.read_bytes())

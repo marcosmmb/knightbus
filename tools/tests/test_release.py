@@ -24,18 +24,18 @@ class ReleaseTests(unittest.TestCase):
             root = Path(temporary)
             payload = root / 'payload'
             payload.mkdir()
-            (payload / 'binary').write_bytes(b'example')
-            (payload / 'binary').chmod(0o755)
+            (payload / 'binary.exe').write_bytes(b'example')
+            (payload / 'binary.exe').chmod(0o755)
             (payload / 'notice').write_bytes(b'license')
             (payload / 'notice').chmod(0o644)
             release.normalized_archive(payload, root / 'a.zip', EPOCH)
-            os.utime(payload / 'binary', (EPOCH + 100, EPOCH + 100))
+            os.utime(payload / 'binary.exe', (EPOCH + 100, EPOCH + 100))
             payload.rename(root / 'elsewhere')
             release.normalized_archive(root / 'elsewhere', root / 'b.zip', EPOCH)
             self.assertEqual((root / 'a.zip').read_bytes(), (root / 'b.zip').read_bytes())
             with zipfile.ZipFile(root / 'a.zip') as archive:
-                self.assertEqual(archive.namelist(), ['binary', 'notice'])
-                self.assertEqual(archive.getinfo('binary').external_attr >> 16 & 0o777, 0o755)
+                self.assertEqual(archive.namelist(), ['binary.exe', 'notice'])
+                self.assertEqual(archive.getinfo('binary.exe').external_attr >> 16 & 0o777, 0o755)
                 self.assertEqual(archive.getinfo('notice').external_attr >> 16 & 0o777, 0o644)
 
     def test_archive_refuses_links(self):
