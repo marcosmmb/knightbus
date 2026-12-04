@@ -122,6 +122,7 @@ def exercise(sdk,service,duration):
                     time.sleep(POLL_SECONDS)
                 else: raise TimeoutError('Packaged service did not start')
                 baseline=rss(daemon.pid)
+                peak=baseline
                 started=time.monotonic()
                 encoded=endpoint.encode()
                 while cycles<MINIMUM_CYCLES or time.monotonic()-started<duration:

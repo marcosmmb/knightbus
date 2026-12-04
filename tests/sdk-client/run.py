@@ -29,7 +29,7 @@ def compiler_command(root, directory, binaries, language, include=None):
     cpp = language == "c++"
     compiler = shlex.split(os.environ.get("CXX" if cpp else "CC", "cl" if windows else "c++" if cpp else "cc"))
     msvc = Path(compiler[0]).stem.lower() in ("cl", "clang-cl")
-    include = include or root / "crates/knightbus-ffi/include"
+    include = (include or root / "crates/knightbus-ffi/include").resolve()
     source = Path(__file__).with_name("client.cpp") if cpp else root / "crates/knightbus-ffi/examples/control.c"
     executable = directory / (("client" if cpp else "control") + (".exe" if windows else ""))
     if msvc:

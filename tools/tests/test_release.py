@@ -88,6 +88,13 @@ class ReleaseTests(unittest.TestCase):
     def test_header_contract_matches_implementation(self):
         self.assertGreater(release.compatibility()['ipc_schema'], 0)
 
+    def test_stale_or_unknown_binary_cannot_claim_current_source_commit(self):
+        commit = '1234567' + 'a' * 33
+        release.verify_build_version('v' + release.VERSION + '-1234567', commit, False)
+        for stale in ('-7654321', '-unknown', ''):
+            with self.assertRaises(ValueError):
+                release.verify_build_version('v' + release.VERSION + stale, commit, False)
+
     def test_sdk_staging_contains_no_applications_or_drivers(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

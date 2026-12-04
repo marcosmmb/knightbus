@@ -68,10 +68,21 @@ def sdk_version(library):
     dll.kb_version.restype = ctypes.c_char_p
     dll.kb_abi_version.restype = ctypes.c_uint32
     dll.kb_control_version.restype = ctypes.c_uint16
+    dll.kb_json_version.restype = ctypes.c_uint32
+    dll.kb_activity_version.restype = ctypes.c_uint32
     versions = compatibility()
-    if dll.kb_abi_version() != versions["c_abi"] or dll.kb_control_version() != versions["ipc_schema"]:
+    actual = (dll.kb_abi_version(), dll.kb_control_version(), dll.kb_json_version(), dll.kb_activity_version())
+    expected = (versions["c_abi"], versions["ipc_schema"], versions["json_api"], versions["activity_api"])
+    if actual != expected:
         raise ValueError("Built SDK has incompatible headers")
     return dll.kb_version().decode("utf-8")
+
+
+def verify_build_version(version, commit, official):
+    """Do not attribute a stale --skip-build artifact to the current checkout."""
+    expected = "v" + VERSION if official else "v" + VERSION + "-" + commit[:7]
+    if version != expected:
+        raise ValueError("Built product does not match this source commit; rebuild before packaging")
 
 
 def normalized_archive(directory, archive, epoch):
@@ -284,6 +295,7 @@ def main():
         directory = Path(temporary) / "payload"
         directory.mkdir()
         version, paths = stage(args, system, directory)
+        verify_build_version(version, commit, args.release_version)
         desktop = args.component == "desktop"
         manifest = "applications/knightbus-desktop/Cargo.toml" if desktop else "Cargo.toml"
         roots = ["knightbus-desktop"] if desktop else ["knightbus-ffi"] if args.component == "sdk" else ["knightbus", "knightbusd"]
