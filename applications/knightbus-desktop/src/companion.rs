@@ -290,7 +290,8 @@ mod tests {
     fn missing_companion_never_initializes_identity() {
         let directory = directory();
         let failure = start(&directory, &directory.join("missing"), &mut None).unwrap_err();
-        assert!(failure.contains("companion is missing"));
+        assert!(failure.contains("No bundled service"));
+        assert!(failure.contains("Install the KnightBus service separately"));
         assert!(!directory.join("identity").exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
