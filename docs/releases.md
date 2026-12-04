@@ -45,6 +45,14 @@ Verify the archive's SHA-256 against a trusted published release, then its inter
 Extract each component into a separate versioned directory. A consumer must pin an
 immutable release and checksum, never a moving `latest` download.
 
+On each exporter, permit the configured USB and control TLS listener ports
+(defaults TCP 3337 and 3338) through the firewall only on the intended trusted
+network. The Windows installer configures LAN discovery and PIN pairing rules;
+forwarding requires a separate rule for the installed daemon and those listener
+ports. An importer normally needs only outbound access to the exporter. Keep these
+rules explicit when using custom ports, and remove rules you created when removing
+the shared service. Pairing alone does not configure network access or grant devices.
+
 **SDK:** copy `include/` and `lib/` into the consuming application's dependency
 layout. Use the dynamic library for the simplest native linkage. The static library
 requires the platform's Rust/native system libraries. macOS dylibs have install name
