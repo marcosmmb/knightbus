@@ -89,7 +89,7 @@ class PackageTests(unittest.TestCase):
                 marker.unlink(missing_ok=True)
                 output = root / f"setup-{result}.exe"
                 command = [compiler, "/V2", "/DSIGNED", "/DOFFICIAL_RELEASE",
-                           f"/DVERSION={package.VERSION}", f"/DPAYLOAD={payload}", f"/DOUTPUT={output}",
+                           f"/DVERSION={package.NUMERIC_VERSION}", f"/DPAYLOAD={payload}", f"/DOUTPUT={output}",
                            f"/DICON={ROOT / 'applications/knightbus-desktop/icons/icon.ico'}",
                            str(ROOT / "tools/install/setup.nsi")]
                 completed = subprocess.run(command, env=dict(env, SIGN_RESULT=str(result)), capture_output=True, text=True)

@@ -21,6 +21,48 @@ binary. Rust runtime copyright/license texts are included separately under
 and UsbDk; they are third-party drivers, not original KnightBus implementations.
 Their signing and licensing are independent of KnightBus publisher signing.
 
+## Choose a download
+
+Each [GitHub release](https://github.com/marcosmmb/knightbus/releases) provides
+the following files. Replace `<platform>` with `macos-arm64`, `macos-x64`,
+`windows-x64` or `linux-x64`.
+
+- `knightbus-service-<platform>.zip` supplies the background service and CLI.
+  Reuse a compatible installed service when possible.
+- `knightbus-desktop-macos-arm64.dmg`, `knightbus-desktop-macos-x64.dmg` and
+  `knightbus-desktop-windows-x64.exe` install only the optional UI.
+- `knightbus-sdk-<platform>.zip` supplies the development files.
+- The top-level `release.json` lists all eleven downloads with their exact URLs,
+  SHA-256 digests, target triples, runtime requirements and publisher signing
+  status. It also records product, source and API versions. `SHA256SUMS` covers
+  the downloads and this index.
+
+**Check publisher status before installing.** An `adhoc` Mac build has no verified
+publisher or notarization. macOS may block it and it cannot install the privileged
+USB service. Windows may warn about or block an `unsigned` installer. Publisher
+signed builds are marked `developer-id-notarized` or `authenticode`. Linux
+downloads have no publisher signature. Never disable OS protections for setup.
+
+### Pin an SDK in a build
+
+Select a tag and record the approved digest for the matching asset in your
+project's dependency configuration. For example, after choosing a version
+and setting `SDK_SHA256` to that pinned digest, a Linux build can run
+
+```sh
+tag=v0.2.0
+asset=knightbus-sdk-linux-x64.zip
+base=https://github.com/marcosmmb/knightbus/releases/download
+curl -fL "$base/$tag/$asset" -o "$asset" &&
+  printf '%s  %s\n' "$SDK_SHA256" "$asset" | sha256sum -c - &&
+  unzip "$asset" -d "sdk-$tag"
+```
+
+Use the extracted `include/` and `lib/` together. Dependency update tools can
+read `$base/$tag/release.json` and select an entry in `assets` by `component`,
+`os` and `architecture`. Review its `sha256` before updating the pin.
+Release candidates use tags such as `v0.2.0-rc.1`.
+
 ## Native deployment matrix
 
 | Target | Artifacts | Service mode | Embedded mode |
@@ -79,7 +121,7 @@ service directory to stop/drain and remove it. Keep the extracted distribution a
 notices while installed. The legacy combined installer remains available, but is
 not the independently owned desktop distribution described here.
 
-**macOS service:** production packages require Developer ID signing with the same
+**macOS service:** privileged setup requires Developer ID signing with the same
 publisher Team ID pinned into the SDK/daemon and successful Apple notarization.
 From your normal login terminal, create or reuse a private identity and run:
 
@@ -96,7 +138,7 @@ the same verified root-private installer as the desktop. It cannot replace a hel
 owned by another identity. Keep the original identity for upgrades/rollback. The
 launcher retains the login audit session; do not launch the network daemon as root.
 Storage capture may require privacy permission for the initiating application.
-Ad-hoc development signatures are insufficient for this privileged setup.
+Ad-hoc signatures are insufficient for this privileged setup.
 
 Stop with `knightbus manage /var/run/knightbus/control shutdown` and wait for the
 process to exit before upgrading. Shared native helpers live outside the app bundle;
@@ -118,9 +160,8 @@ only this user unit, run `systemctl --user daemon-reload`, and remove its execut
 directory. Retain the private identity directory. Do not force-kill a host that has
 not completed native cleanup.
 
-**Desktop only:** on macOS copy `KnightBus.app` to Applications; on Windows run
-`KnightBus-Desktop-Setup-x64.exe` as your normal account, or place the executable
-in a dedicated user-owned directory and create a shortcut.
+**Desktop only:** on macOS open the DMG and copy `KnightBus.app` to Applications.
+On Windows run `knightbus-desktop-windows-x64.exe` as your normal account.
 Windows desktop requires WebView2. Configure the installed service endpoint in
 Settings. These distributions contain no daemon; **Start local service** requires
 an already installed service. Closing the window leaves the tray running. Choose
@@ -179,20 +220,12 @@ python3 tools/release.py --component service --target-dir target --output lab/re
 python3 tools/release.py --component desktop --target-dir target --output lab/releases/desktop
 ```
 
-Official builds add `--release-version`, require a clean `v<workspace version>` tag,
-and rebuild. On Mac also pass `--sign`, `--team-id` and `--notary-profile`; on Windows
-pass `--windows-certificate` and an HTTPS `--timestamp-url`. Certificate/private-key
-provisioning stays outside the repository. Apple bundles and every independently
-shipped native binary are signed; notarization submission includes the whole payload.
-No command automatically publishes a release or relaxes SIP, Secure Boot or signing.
-
-The Release packages workflow produces development artifacts for review across the
-native matrix. It is not a public signed release workflow. Before publication, run
-all workspace/SDK/native integration/UI/package tests, dependency audits, fuzzing
-and a sustained soak, then validate install/upgrade/rollback/uninstall on clean
-supported machines. Record physical-device and account/privilege limitations. Missing
-publisher credentials, clean-machine evidence, or driver distribution approval block
-public-release readiness; an unsigned CI package is not a substitute.
+Use the [release PR workflow](../CONTRIBUTING.md#publish-a-release) to publish.
+For a local versioned build, add `--release-version` on a clean checkout at the
+matching version tag. On Mac pass `--sign`, `--team-id` and `--notary-profile`.
+On Windows pass `--windows-certificate` and an HTTPS `--timestamp-url`. Pass
+`--allow-unsigned` explicitly to build without a publisher certificate on these
+platforms. Signing and notarization failures stop the build.
 
 Cargo lockfiles and toolchains are pinned. Archive ordering, modes and timestamps
 are normalized using `SOURCE_DATE_EPOCH` (default: source commit time), and archive

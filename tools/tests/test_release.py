@@ -71,7 +71,7 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             args = argparse.Namespace(component='sdk', output=Path(temporary)/'out', sign=None,
                 team_id=None, notary_profile=None, windows_certificate=None, timestamp_url=None,
-                release_version=True, skip_build=False)
+                release_version=True, allow_unsigned=False, skip_build=False)
             for system,target in [('Darwin','aarch64-apple-darwin'),('Windows','x86_64-pc-windows-msvc')]:
                 with self.subTest(system=system), patch.object(release, 'output') as command:
                     with self.assertRaises(ValueError): release.validate(args,system,target)

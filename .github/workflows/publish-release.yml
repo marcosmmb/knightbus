@@ -1,0 +1,64 @@
+name: Publish release
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'release/v') &&
+      (github.event.action != 'closed' || github.event.pull_request.merged)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify version-only change against the first parent
+        env:
+          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: python3 tools/release_pr.py verify
+
+  build:
+    needs: validate
+    if: github.event.action == 'closed' && github.event.pull_request.merged
+    uses: ./.github/workflows/release-packages.yml
+    with:
+      commit: ${{ github.event.pull_request.merge_commit_sha }}
+    secrets:
+      MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
+      MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+      MAC_APPLE_ID: ${{ secrets.MAC_APPLE_ID }}
+      MAC_APP_PASSWORD: ${{ secrets.MAC_APP_PASSWORD }}
+      WINDOWS_PFX: ${{ secrets.WINDOWS_PFX }}
+      WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency: publish-knightbus
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: knightbus-*
+          path: ${{ runner.temp }}/inputs
+      - name: Verify downloads, stage a draft, and publish
+        env:
+          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          GH_TOKEN: ${{ github.token }}
+          MACOS_SIGNING: ${{ vars.MACOS_SIGNING }}
+          WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING }}
+        run: python3 tools/publish_release.py --inputs "$RUNNER_TEMP/inputs" --output "$RUNNER_TEMP/dist" --publish

@@ -18,7 +18,7 @@ PACKAGE_ARGS ?=
 ARGS ?=
 PLAYWRIGHT_INSTALL_ARGS ?= chromium
 
-.PHONY: help build release cli fmt fmt-check lint test test-release docs check \
+.PHONY: help build release release-pr release-preview cli fmt fmt-check lint test test-release docs check \
 	desktop desktop-build desktop-fmt desktop-fmt-check desktop-lint desktop-test \
 	desktop-check ui-setup ui-test package-test windows-install-test package package-sdk package-service package-desktop
 
@@ -28,6 +28,8 @@ help:
 	  '' \
 	  '  make build               Build the Rust workspace' \
 	  '  make release             Build the workspace in release mode' \
+	  '  make release-preview VERSION=X.Y.Z  Preview version changes from HEAD' \
+	  '  make release-pr VERSION=X.Y.Z       Open a release PR (also accepts X.Y.Z-rc.N)' \
 	  '  make cli ARGS="local-list" Run the CLI with arguments' \
 	  '  make fmt                 Format workspace Rust code' \
 	  '  make fmt-check           Check workspace formatting' \
@@ -58,6 +60,13 @@ build:
 
 release:
 	$(CARGO) build $(WORKSPACE_FLAGS) --release
+
+release-pr release-preview: export VERSION := $(value VERSION)
+release-pr:
+	$(PYTHON) tools/release_pr.py create
+
+release-preview:
+	$(PYTHON) tools/release_pr.py preview
 
 cli:
 	$(CARGO) run --locked -p knightbus --features knightbus-sdk/mdns -- $(ARGS)

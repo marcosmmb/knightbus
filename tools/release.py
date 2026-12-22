@@ -2,7 +2,7 @@
 """Build independent SDK, headless service, and optional desktop distributions.
 
 No drivers are downloaded or installed. Official artifacts require a clean tagged
-checkout and platform publisher signatures. Nothing is uploaded by this command.
+checkout. Unsigned versioned builds require explicit opt-in. Nothing is uploaded by this command.
 """
 import argparse
 import ctypes
@@ -133,16 +133,20 @@ def validate(args, system, target):
             raise ValueError("Windows signing requires an HTTPS timestamp URL")
     elif args.timestamp_url:
         raise ValueError("Timestamp URL requires a Windows signing certificate")
+    if args.allow_unsigned and not args.release_version:
+        raise ValueError("--allow-unsigned applies only to versioned builds")
     if args.release_version:
         if args.skip_build:
             raise ValueError("Official packages must rebuild from their tagged source")
-        if system == "Darwin" and not (args.sign and args.notary_profile):
+        if args.allow_unsigned and (args.sign or args.windows_certificate):
+            raise ValueError("Choose publisher signing or --allow-unsigned")
+        if system == "Darwin" and not args.allow_unsigned and not (args.sign and args.notary_profile):
             raise ValueError("Official Mac packages require Developer ID and notarization")
-        if system == "Windows" and not args.windows_certificate:
+        if system == "Windows" and not args.allow_unsigned and not args.windows_certificate:
             raise ValueError("Official Windows packages require publisher signing")
         if output("git", "status", "--porcelain", "--untracked-files=normal"):
             raise ValueError("Official builds require a clean checkout")
-        if output("git", "describe", "--exact-match", "--tags", "HEAD") != "v" + VERSION:
+        if output("git", "rev-parse", f"refs/tags/v{VERSION}^{{commit}}") != output("git", "rev-parse", "HEAD"):
             raise ValueError("Official builds require the matching immutable version tag")
     compiler = output("rustc", "-vV")
     if f"host: {target}" not in compiler:
@@ -209,7 +213,7 @@ def stage(args, system, directory, target):
             shutil.copyfile(ROOT / "applications/knightbus-desktop/icons/icon.icns", contents / "Resources/KnightBus.icns")
             info = dict(CFBundleName="KnightBus", CFBundleDisplayName="KnightBus", CFBundleIdentifier="io.knightbus.desktop",
                         CFBundleExecutable="knightbus-desktop", CFBundlePackageType="APPL", CFBundleIconFile="KnightBus.icns",
-                        CFBundleVersion=VERSION, CFBundleShortVersionString=VERSION,
+                        CFBundleVersion=package.NUMERIC_VERSION, CFBundleShortVersionString=package.NUMERIC_VERSION,
                         LSMinimumSystemVersion=package.MACOS_MINIMUM, NSHighResolutionCapable=True)
             info.update(plistlib.loads((ROOT / "applications/knightbus-desktop/Info.plist").read_bytes()))
             info["KnightBusBuildVersion"] = version
@@ -226,7 +230,10 @@ def stage(args, system, directory, target):
             check_architecture(binary, target)
     for name in ("LICENSE", "docs/releases.md", "docs/standalone.md", "docs/architecture.md", "docs/control-api.md"):
         shutil.copyfile(ROOT / name, directory / Path(name).name)
-    shutil.copyfile(ROOT / "tools/install/INSTALL.md", directory / "INSTALL.md")
+    (directory / "INSTALL.md").write_text(
+        f"# KnightBus {args.component}\n\nSee releases.md for setup and removal. "
+        "Install native drivers separately. The desktop requires a compatible service.\n"
+    )
     if not re.fullmatch(r"v" + re.escape(VERSION) + r"(?:-[0-9a-f]{7}|-unknown)?", version):
         raise ValueError("Built product and workspace version differ")
     if (version == "v" + VERSION) != args.release_version:
@@ -244,6 +251,16 @@ def sign(args, system, paths):
             run("codesign", "--verify", "--strict", "--all-architectures", str(path))
         elif system == "Windows" and args.windows_certificate:
             package.windows_sign.sign(path, args.windows_certificate, args.timestamp_url, command=run)
+
+
+def notarize(path, profile, staple=None):
+    report = output("xcrun", "notarytool", "submit", str(path), "--keychain-profile", profile,
+                    "--wait", "--output-format", "json")
+    if json.loads(report)["status"] != "Accepted":
+        raise ValueError(f"Apple did not accept {path.name}")
+    if staple:
+        run("xcrun", "stapler", "staple", str(staple))
+        run("xcrun", "stapler", "validate", str(staple))
 
 
 def desktop_installer(args, directory, version, environment):
@@ -273,6 +290,7 @@ def main():
     parser.add_argument("--target-dir", required=True, type=Path)
     parser.add_argument("--skip-build", action="store_true", help="Development only; verify built binary versions")
     parser.add_argument("--release-version", action="store_true")
+    parser.add_argument("--allow-unsigned", action="store_true")
     parser.add_argument("--sign")
     parser.add_argument("--team-id")
     parser.add_argument("--notary-profile")
@@ -325,9 +343,7 @@ def main():
         if args.notary_profile:
             notary_archive = Path(temporary) / "notary.zip"
             run("ditto", "-c", "-k", "--keepParent", str(directory), str(notary_archive))
-            run("xcrun", "notarytool", "submit", str(notary_archive), "--keychain-profile", args.notary_profile, "--wait")
-            if desktop:
-                run("xcrun", "stapler", "staple", str(directory / "KnightBus.app"))
+            notarize(notary_archive, args.notary_profile, directory / "KnightBus.app" if desktop else None)
         checksums(directory)
         archive = Path(temporary) / "package.zip"
         normalized_archive(directory, archive, epoch)

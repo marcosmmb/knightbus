@@ -44,6 +44,8 @@ def run(packages, seconds=SHORT_SOAK_SECONDS, report=None):
     command = [sys.executable, str(ROOT / 'tests/release/smoke.py'),
                '--sdk', str(packages / 'sdk'), '--service', str(packages / 'service'),
                '--report', str(report or packages / 'smoke.json')]
+    if sys.platform == 'darwin':
+        command.extend(['--desktop', str(packages / 'desktop')])
     if sys.platform != 'win32':
         subprocess.run([*command, '--seconds', str(seconds)], check=True, cwd=ROOT)
         return

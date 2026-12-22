@@ -4,10 +4,22 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+    secrets:
+      MAC_CERTIFICATE: {}
+      MAC_CERTIFICATE_PASSWORD: {}
+      MAC_APPLE_ID: {}
+      MAC_APP_PASSWORD: {}
+      WINDOWS_PFX: {}
+      WINDOWS_PFX_PASSWORD: {}
 permissions:
   contents: read
 concurrency:
-  group: release-packages-${{ github.ref }}
+  group: release-packages-${{ inputs.commit || github.ref }}
   cancel-in-progress: true
 jobs:
   packages:
@@ -24,32 +36,76 @@ jobs:
           - os: windows-2022
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.commit && 90 || 35 }}
     env:
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.13'
       - name: Packaging regressions
         run: python -m unittest discover -s tools/tests -v
+      - name: Configure Developer ID and notarization
+        if: inputs.commit && runner.os == 'macOS' && vars.MACOS_SIGNING == 'enabled'
+        env:
+          MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          MAC_TEAM_ID: ${{ vars.MAC_TEAM_ID }}
+          MAC_APPLE_ID: ${{ secrets.MAC_APPLE_ID }}
+          MAC_APP_PASSWORD: ${{ secrets.MAC_APP_PASSWORD }}
+        run: bash tools/release-macos-signing.sh
+      - name: Configure Authenticode
+        if: inputs.commit && runner.os == 'Windows' && vars.WINDOWS_SIGNING == 'enabled'
+        env:
+          WINDOWS_PFX: ${{ secrets.WINDOWS_PFX }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: ./tools/release-windows-signing.ps1
       - name: Build independent native artifacts
-        run: python tests/release/build.py --expected-target "${{ matrix.target }}" --output "${{ runner.temp }}/knightbus-packages"
+        env:
+          MACOS_SIGNING: ${{ vars.MACOS_SIGNING }}
+          WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: python tests/release/build.py --expected-target "${{ matrix.target }}" --output "${{ runner.temp }}/knightbus-packages" ${{ inputs.commit && '--release-version' || '' }}
       - name: Test native release packages
         run: python tests/release/run.py --packages "${{ runner.temp }}/knightbus-packages"
-      - name: Upload review artifacts (development builds, not public releases)
+      - name: Upload tested downloads
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: knightbus-${{ matrix.target }}
+          path: ${{ runner.temp }}/knightbus-packages/downloads
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Upload review evidence
+        if: '!inputs.commit'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ matrix.target }}
           path: |
             ${{ runner.temp }}/knightbus-packages/*.zip
             ${{ runner.temp }}/knightbus-packages/*.zip.sha256
             ${{ runner.temp }}/knightbus-packages/smoke.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
+  review:
+    if: '!inputs.commit'
+    needs: packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: knightbus-*
+          path: ${{ runner.temp }}/inputs
+      - name: Test complete download set without publishing
+        run: python3 tools/publish_release.py --inputs "$RUNNER_TEMP/inputs" --output "$RUNNER_TEMP/dist"
   soak:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

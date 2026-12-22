@@ -17,6 +17,9 @@ import windows_sign
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+# NSIS numeric resources and Apple's bundle version fields cannot contain RC suffixes.
+NUMERIC_VERSION = VERSION.partition("-")[0]
+
 MACOS_MINIMUM = "13.0"
 DRIVER_FILES = tuple(windows_driver.DRIVER_HASHES)
 
@@ -40,7 +43,7 @@ def run(*args, **kwargs):
 def product_version(binary):
     """Use the built product's stamp, including when packaging with --skip-build."""
     text = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True).stdout.strip()
-    match = re.fullmatch(r"KnightBus (?:daemon |Desktop )?(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-f]{7}|-unknown)?)", text)
+    match = re.fullmatch(r"KnightBus (?:daemon |Desktop )?(v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?(?:-[0-9a-f]{7}|-unknown)?)", text)
     if not match:
         raise ValueError("The built CLI did not report a valid KnightBus version")
     return match[1]
@@ -129,7 +132,7 @@ def main():
         sign(executable / "knightbus-launcher")
         sign(executable / "knightbus")
         sign(executable / "knightbusd")
-        info = dict(CFBundleName="KnightBus", CFBundleDisplayName="KnightBus", CFBundleIdentifier="io.knightbus.desktop", CFBundleExecutable="knightbus-desktop", CFBundlePackageType="APPL", CFBundleIconFile="KnightBus.icns", CFBundleVersion=VERSION, CFBundleShortVersionString=VERSION, LSMinimumSystemVersion=MACOS_MINIMUM, NSHighResolutionCapable=True)
+        info = dict(CFBundleName="KnightBus", CFBundleDisplayName="KnightBus", CFBundleIdentifier="io.knightbus.desktop", CFBundleExecutable="knightbus-desktop", CFBundlePackageType="APPL", CFBundleIconFile="KnightBus.icns", CFBundleVersion=NUMERIC_VERSION, CFBundleShortVersionString=NUMERIC_VERSION, LSMinimumSystemVersion=MACOS_MINIMUM, NSHighResolutionCapable=True)
         info.update(plistlib.loads((ROOT / "applications/knightbus-desktop/Info.plist").read_bytes()))
         info["CFBundleGetInfoString"] = f"KnightBus {build_version}"
         info["KnightBusBuildVersion"] = build_version
@@ -182,7 +185,7 @@ def main():
             signing.append("/DSIGNED")
         if args.release_version:
             signing.append("/DOFFICIAL_RELEASE")
-        run("makensis", f"/DVERSION={VERSION}", f"/DBUILD_VERSION={build_version}", f"/DPAYLOAD={output}", f"/DOUTPUT={output / 'KnightBus-Setup-x64.exe'}",
+        run("makensis", f"/DVERSION={NUMERIC_VERSION}", f"/DBUILD_VERSION={build_version}", f"/DPAYLOAD={output}", f"/DOUTPUT={output / 'KnightBus-Setup-x64.exe'}",
             f"/DICON={ROOT / 'applications/knightbus-desktop/icons/icon.ico'}", *signing, str(ROOT / "tools/install/setup.nsi"), env=env)
         sign_windows(output / "KnightBus-Setup-x64.exe")
         verify_driver(output / "driver")
