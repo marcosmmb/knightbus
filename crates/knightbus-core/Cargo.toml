@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 log = "=0.4.35"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 knightbus-usb = { path = "../knightbus-usb" }
 knightbus-usbip = { path = "../knightbus-usbip" }
 
