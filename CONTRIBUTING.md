@@ -231,9 +231,9 @@ renewal, and the C ABI; the C++ test covers dynamic loading and response ownersh
 native artifacts. See [release policy](docs/releases.md) for signing and platform
 requirements. `make package-test` includes the release inventory/archive regressions.
 `python3 tests/release/build.py --output lab/releases/check` builds supported native
-components, and `tests/release/smoke.py` tests the resulting SDK/service through the
+components, and `python3 tests/release/run.py --packages lab/releases/check` tests them through the
 real C ABI and IPC. It selects no USB device. CI additionally tests Windows desktop
 installation/removal under a disposable ordinary account while the independent
-service stays available. The scheduled control soak complements fuzzing, dependency
+service stays available. The manually triggered control soak complements fuzzing, dependency
 audit and the native nine-pair USB matrix; it does not replace hardware endurance
 validation. Generated local reports belong under `lab/`.
