@@ -5,15 +5,70 @@ edges are excluded. SPDX licenseConcluded remains NOASSERTION: declared licenses
 and the accompanying texts are evidence, not an automated legal conclusion.
 """
 import datetime
+from functools import cache
 import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 import tomllib
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+NOTICE_PINS = ROOT / "tools/release-notices.json"
+NOTICE_TIMEOUT_SECONDS = 15
+NOTICE_ATTEMPTS = 3
+MAX_NOTICE_BYTES = 256 * 1024  # Bound downloads well above the largest pinned text.
+
+
+@cache
+def download_notice(source, digest):
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+/[0-9a-f]{40}/[\w./-]+", source) or ".." in source:
+        raise ValueError(f"Expected an immutable GitHub source: {source}")
+    url = "https://raw.githubusercontent.com/" + source
+    for attempt in range(NOTICE_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=NOTICE_TIMEOUT_SECONDS) as response:
+                data = response.read(MAX_NOTICE_BYTES + 1)
+            break
+        except (urllib.error.URLError, TimeoutError) as error:
+            if attempt + 1 == NOTICE_ATTEMPTS:
+                raise RuntimeError(f"Cannot retrieve required notice: {source}") from error
+            time.sleep(attempt + 1)
+    if not data or len(data) > MAX_NOTICE_BYTES or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"Invalid release notice: {source}")
+    return data
+
+
+def pinned_notices(package, pins):
+    key = f"{package['name']}@{package['version']}"
+    files = {}
+    for group in pins:
+        if key in group["packages"]:
+            for source, digest in group["files"].items():
+                name = Path(source).name
+                if name in files:
+                    raise ValueError(f"Duplicate notice for {key}: {name}")
+                files[name] = download_notice(source, digest)
+    if not files:
+        raise ValueError(f"Dependency has no bundled license text: {key}")
+    # A pinned licensing overview can link to the terms without containing them.
+    # Check the reviewed fallback set, including separate copyright files.
+    text = " ".join(b" ".join(files.values()).decode("utf-8").lower().split())
+    required = {
+        "MIT": ("permission is hereby granted", "the software is provided", "copyright"),
+        "Apache-2.0": ("apache license", "end of terms and conditions"),
+        "Zlib": ("the origin of this software", "this notice may not be removed"),
+        "MPL-2.0": ("mozilla public license", "exhibit b"),
+        "BSD-3-Clause": ("redistribution and use", "neither the name", "copyright"),
+    }
+    for license_id in package["license"].replace("/", " OR ").split(" OR "):
+        if license_id not in required or not all(part in text for part in required[license_id]):
+            raise ValueError(f"Incomplete {license_id} terms for {key}")
+    return files
 
 
 def json_write(path, value):
@@ -46,7 +101,7 @@ def license_files(package):
         found.add(root / package["license_file"])
     # Include notices for bundled native code, not only each Rust crate's license.
     for path in root.rglob("*"):
-        if re.match(r"^(licen[sc]e|copying|notice|copyright)([._-]|$)", path.name, re.I) and path.is_file():
+        if re.match(r"^(licen[sc]e|copying|notice|copyright)([._-]|$)", path.name, re.I) and path.is_file() and path.suffix.lower() != ".rs":
             found.add(path)
     for path in sorted(found):
         if path.is_symlink() or not path.resolve().is_relative_to(root):
@@ -69,7 +124,7 @@ def inventory(output, manifest, target, roots, commit, epoch, features=()):
     entries, report = [], []
     license_root = output / "licenses"
     license_root.mkdir()
-    overrides = json.loads((ROOT / "tools/licenses/index.json").read_text())
+    pins = json.loads(NOTICE_PINS.read_text())
     for p in packages:
         external = p["source"] is not None
         checksum = checksums.get((p["name"], p["version"], p["source"]))
@@ -87,16 +142,9 @@ def inventory(output, manifest, target, roots, commit, epoch, features=()):
         if external:
             item["externalRefs"] = [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
                                      "referenceLocator": f"pkg:cargo/{p['name']}@{p['version']}"}]
-            texts = list(license_files(p))
+            texts = {relative: path.read_bytes() for path, relative in license_files(p)}
             if not texts:
-                override = overrides.get(f"{p['name']}@{p['version']}")
-                if not override:
-                    raise ValueError(f"Dependency has no bundled license text: {p['name']} {p['version']}")
-                for record in override["files"]:
-                    path = ROOT / "tools/licenses" / record["path"]
-                    if hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
-                        raise ValueError("Pinned license text changed")
-                    texts.append((path, Path(path.name)))
+                texts = pinned_notices(p, pins)
             # Supply exact published source for dependencies with file-level
             # copyleft, including their existing source copyright notices.
             if "MPL" in (p.get("license") or ""):
@@ -107,12 +155,12 @@ def inventory(output, manifest, target, roots, commit, epoch, features=()):
                 (output / "sources").mkdir(exist_ok=True)
                 shutil.copyfile(archive, output / "sources" / archive.name)
         else:
-            texts = [(ROOT / "LICENSE", Path("LICENSE"))]
+            texts = {"LICENSE": (ROOT / "LICENSE").read_bytes()}
         copied = []
-        for source, relative in texts:
+        for relative, data in texts.items():
             destination = license_root / identifier / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+            destination.write_bytes(data)
             copied.append(destination.relative_to(output).as_posix())
         report.append({"name": p["name"], "version": p["version"], "source": p["source"] or "KnightBus",
                        "declared_license": p.get("license"), "texts": copied})

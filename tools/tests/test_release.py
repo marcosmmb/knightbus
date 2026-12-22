@@ -1,6 +1,7 @@
 """Release boundary regressions; native payload tests live in tests/release."""
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -78,13 +79,33 @@ class ReleaseTests(unittest.TestCase):
             args.skip_build=True
             with self.assertRaises(ValueError): release.validate(args,'Linux','x86_64-unknown-linux-gnu')
 
-    def test_pinned_license_texts_have_not_changed(self):
-        root = release.ROOT / 'tools/licenses'
-        index = json.loads((root / 'index.json').read_text())
-        for entry in index.values():
-            for record in entry['files']:
-                self.assertIn(entry['commit'], record['url'])
-                self.assertEqual(hashlib.sha256((root/record['path']).read_bytes()).hexdigest(),record['sha256'])
+    def test_license_download_rejects_modified_content_and_moving_references(self):
+        digest = hashlib.sha256(b"reviewed").hexdigest()
+        with patch.object(release_inventory.urllib.request, "urlopen", return_value=io.BytesIO(b"changed")) as get:
+            with self.assertRaises(ValueError):
+                release_inventory.download_notice("org/repo/main/LICENSE", digest)
+            get.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "Invalid release notice"):
+                release_inventory.download_notice("org/repo/" + "a" * 40 + "/LICENSE", digest)
+
+    def test_objc_licenses_require_full_terms_and_keep_both_notices(self):
+        pins = json.loads(release_inventory.NOTICE_PINS.read_text())
+        package = dict(name="block2", version="0.6.2", license="MIT")
+        with patch.object(release_inventory, "download_notice", return_value=b"See https://opensource.org/license/MIT"):
+            with self.assertRaisesRegex(ValueError, "Incomplete MIT"):
+                release_inventory.pinned_notices(package, pins)
+        with patch.object(release_inventory, "download_notice", return_value=(release.ROOT / "LICENSE").read_bytes()):
+            texts = release_inventory.pinned_notices(package, pins)
+            self.assertTrue({"LICENSE-MIT.txt", "LICENSE.txt"} <= texts.keys())
+            with self.assertRaisesRegex(ValueError, "no bundled license"):
+                release_inventory.pinned_notices(dict(package, version="unknown"), pins)
+
+    def test_copying_source_file_is_not_a_license(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "copying.rs").write_text("fn copy() {}")
+            package = dict(name="objc2-foundation", manifest_path=str(root / "Cargo.toml"))
+            self.assertEqual(list(release_inventory.license_files(package)), [])
 
     def test_architecture_rejects_wrong_mixed_and_unreadable_headers(self):
         for target, valid, wrong in (

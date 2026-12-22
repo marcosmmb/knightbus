@@ -162,7 +162,15 @@ separate explicit administrator operations.
 ## Build and release
 
 Python 3.11+, the pinned Rust toolchain, and native platform build tools are required
-only by builders. NSIS 3.08+ is required for Windows desktop installers; SDK and headless service
+only by builders. Packaging uses lipo on Mac, objdump on Linux and Visual Studio
+dumpbin on Windows to check the architecture of executables and libraries.
+When a published crate omits license files, the packager retrieves the missing
+texts from GitHub using the exact dependency versions, upstream commits and
+SHA-256 hashes in `tools/release-notices.json`. Packaging requires network access
+for these files and stops if verification fails. The ZIP contains the texts
+so users can read them offline.
+
+NSIS 3.08+ is required for Windows desktop installers; SDK and headless service
 builds do not require NSIS. For example:
 
 ```sh
