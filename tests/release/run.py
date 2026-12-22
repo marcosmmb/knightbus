@@ -32,8 +32,11 @@ def windows_compiler_environment():
         'cmd.exe /d /u /s /c "call "%KNIGHTBUS_TEST_VCVARS%" >nul && set"',
         env=environment,
     ).decode('utf-16le')
-    return dict(line.split('=', 1) for line in output.splitlines()
-                if '=' in line and not line.startswith('='))
+    # GitHub runs Python under PowerShell 7. Let Windows PowerShell 5.1
+    # initialize its own module paths so it loads matching security cmdlets.
+    variables = (line.split('=', 1) for line in output.splitlines()
+                 if '=' in line and not line.startswith('='))
+    return {key: value for key, value in variables if key.casefold() != 'psmodulepath'}
 
 
 def run(packages, seconds=SHORT_SOAK_SECONDS, report=None):

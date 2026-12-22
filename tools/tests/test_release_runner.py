@@ -14,6 +14,14 @@ spec.loader.exec_module(runner)
 
 
 class RunnerTests(unittest.TestCase):
+    def test_windows_powershell_rebuilds_its_own_module_path(self):
+        dump = 'Path=compiler;system\r\nPSModulePath=PowerShell 7\\Modules\r\nINCLUDE=SDK\r\n'
+        with patch.dict(runner.os.environ, {'ProgramFiles(x86)': 'programs'}), \
+                patch.object(Path, 'is_file', return_value=True), \
+                patch.object(runner.subprocess, 'check_output', side_effect=['VS', dump.encode('utf-16le')]):
+            self.assertEqual(runner.windows_compiler_environment(),
+                             {'Path': 'compiler;system', 'INCLUDE': 'SDK'})
+
     @unittest.skipUnless(os.name == 'nt', 'Requires the Windows command interpreter')
     def test_compiler_environment_handles_spaces_and_unicode(self):
         with tempfile.TemporaryDirectory(suffix=' compiler ü space') as temporary:
