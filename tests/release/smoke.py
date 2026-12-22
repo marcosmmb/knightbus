@@ -96,6 +96,26 @@ def rss(pid):
     return int(subprocess.check_output(['ps','-o','rss=','-p',str(pid)],text=True).strip())
 
 
+def stop_fixture(daemon, cli):
+    """Reap only our isolated test daemon before its temporary directory goes away."""
+    if daemon.poll() is not None:
+        return
+    try:
+        subprocess.run([*cli, 'shutdown'], capture_output=True, timeout=SHUTDOWN_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        # Preserve the original test failure even when control IPC is broken.
+        pass
+    try:
+        daemon.wait(timeout=SHUTDOWN_SECONDS)
+    except subprocess.TimeoutExpired:
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=SHUTDOWN_SECONDS)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            daemon.wait()
+
+
 def exercise(sdk,service,duration):
     suffix='.exe' if os.name == 'nt' else ''
     library=sdk/'lib'/('knightbus.dll' if suffix else 'libknightbus.dylib' if sys.platform=='darwin' else 'libknightbus.so')
@@ -148,11 +168,7 @@ def exercise(sdk,service,duration):
                 return dict(cycles=cycles,requests=cycles*CALLS_PER_CONNECTION,seconds=time.monotonic()-started,
                             baseline_rss_kib=baseline,peak_rss_kib=peak,clean_shutdown=True)
             finally:
-                if daemon.poll() is None:
-                    subprocess.run([*cli,'shutdown'],capture_output=True,timeout=SHUTDOWN_SECONDS)
-                    try:daemon.wait(timeout=SHUTDOWN_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        daemon.terminate();daemon.wait(timeout=SHUTDOWN_SECONDS)
+                stop_fixture(daemon, cli)
 
 
 def main():

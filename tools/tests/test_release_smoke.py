@@ -2,13 +2,34 @@
 import hashlib
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[2]
 spec=importlib.util.spec_from_file_location('release_smoke',ROOT/'tests/release/smoke.py')
 smoke=importlib.util.module_from_spec(spec);spec.loader.exec_module(smoke)
+
+class CleanupTests(unittest.TestCase):
+    def test_hung_shutdown_does_not_mask_failure_or_leave_child_running(self):
+        # Both the daemon and its shutdown command are unresponsive.
+        sleeper = [sys.executable, '-c', 'import time; time.sleep(60)']
+        with subprocess.Popen(sleeper) as daemon:
+            try:
+                with patch.object(smoke, 'SHUTDOWN_SECONDS', 0.2), self.assertRaisesRegex(
+                        RuntimeError, 'original failure'):
+                    try:
+                        raise RuntimeError('original failure')
+                    finally:
+                        smoke.stop_fixture(daemon, sleeper)
+                self.assertIsNotNone(daemon.returncode)
+            finally:
+                if daemon.poll() is None:
+                    daemon.kill()
+
 
 class ArtifactTests(unittest.TestCase):
     def package(self,root):
