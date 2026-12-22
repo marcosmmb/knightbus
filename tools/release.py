@@ -21,6 +21,7 @@ import tempfile
 import zipfile
 
 import package
+from release_arch import check_architecture
 from release_inventory import inventory, json_write
 
 ROOT = package.ROOT
@@ -165,7 +166,7 @@ def build(args, system, environment):
             str(args.target_dir / "release/knightbus-launcher"))
 
 
-def stage(args, system, directory):
+def stage(args, system, directory, target):
     release = args.target_dir / "release"
     suffix = ".exe" if system == "Windows" else ""
     executables = []
@@ -175,6 +176,7 @@ def stage(args, system, directory):
         (directory / "lib").mkdir()
         for name in names:
             shutil.copyfile(release / name, directory / "lib" / name)
+            check_architecture(directory / "lib" / name, target)
         shutil.copytree(ROOT / "crates/knightbus-ffi/include", directory / "include")
         shutil.copytree(ROOT / "crates/knightbus-ffi/examples", directory / "examples")
         version = sdk_version(release / names[0])
@@ -216,6 +218,12 @@ def stage(args, system, directory):
         else:
             shutil.copy2(release / "knightbus-desktop.exe", directory)
             executables.append(directory / "knightbus-desktop.exe")
+    # Inspect each native application before signing or embedding it in NSIS.
+    # The installer bootstrap itself runs under WOW64 on x64 Windows.
+    if args.component != "sdk":
+        for path in executables:
+            binary = path / "Contents/MacOS/knightbus-desktop" if path.is_dir() else path
+            check_architecture(binary, target)
     for name in ("LICENSE", "docs/releases.md", "docs/standalone.md", "docs/architecture.md", "docs/control-api.md"):
         shutil.copyfile(ROOT / name, directory / Path(name).name)
     shutil.copyfile(ROOT / "tools/install/INSTALL.md", directory / "INSTALL.md")
@@ -295,7 +303,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".knightbus-release-", dir=args.output.parent) as temporary:
         directory = Path(temporary) / "payload"
         directory.mkdir()
-        version, paths = stage(args, system, directory)
+        version, paths = stage(args, system, directory, target)
         verify_build_version(version, commit, args.release_version)
         desktop = args.component == "desktop"
         manifest = "applications/knightbus-desktop/Cargo.toml" if desktop else "Cargo.toml"

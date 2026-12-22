@@ -14,6 +14,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release
 import release_inventory
+import release_arch
 
 EPOCH = 1700000000
 
@@ -85,6 +86,21 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn(entry['commit'], record['url'])
                 self.assertEqual(hashlib.sha256((root/record['path']).read_bytes()).hexdigest(),record['sha256'])
 
+    def test_architecture_rejects_wrong_mixed_and_unreadable_headers(self):
+        for target, valid, wrong in (
+            ('aarch64-apple-darwin', 'arm64', 'x86_64'),
+            ('x86_64-apple-darwin', 'x86_64', 'arm64'),
+            ('x86_64-unknown-linux-gnu', 'a.o: file format elf64-x86-64', 'b.o: file format elf64-aarch64'),
+            ('x86_64-pc-windows-msvc', ' 8664 machine (x64)\n Machine : 8664 (x64)', ' Machine : AA64 (ARM64)'),
+        ):
+            with self.subTest(target=target), patch.object(release_arch, 'dumpbin', return_value='dumpbin'), \
+                    patch.object(subprocess, 'check_output', return_value=valid) as inspect:
+                release_arch.check_architecture(Path('library'), target)
+                for headers in ('', wrong, valid + '\n' + wrong):
+                    inspect.return_value = headers
+                    with self.assertRaises(ValueError):
+                        release_arch.check_architecture(Path('library'), target)
+
     def test_header_contract_matches_implementation(self):
         self.assertGreater(release.compatibility()['ipc_schema'], 0)
 
@@ -100,12 +116,15 @@ class ReleaseTests(unittest.TestCase):
             root = Path(temporary)
             binaries = root/'target/release'
             binaries.mkdir(parents=True)
-            for name in ('libknightbus.so','libknightbus.a'):
+            names = ('libknightbus.so','libknightbus.a')
+            for name in names:
                 (binaries/name).write_bytes(name.encode())
             directory=root/'payload';directory.mkdir()
             args=argparse.Namespace(target_dir=root/'target',component='sdk',release_version=False)
             with patch.object(release,'sdk_version',return_value='v'+release.VERSION+'-1234567'):
-                release.stage(args,'Linux',directory)
+                with patch.object(release, 'check_architecture') as inspect:
+                    release.stage(args,'Linux',directory,'x86_64-unknown-linux-gnu')
+                self.assertEqual({c.args[0].name for c in inspect.call_args_list}, set(names))
             self.assertTrue((directory/'include/knightbus.hpp').is_file())
             self.assertFalse((directory/'knightbusd').exists())
             self.assertFalse((directory/'driver').exists())
@@ -118,7 +137,9 @@ class ReleaseTests(unittest.TestCase):
             directory=root/'payload';directory.mkdir()
             args=argparse.Namespace(target_dir=root/'target',component='desktop',release_version=False)
             with patch.object(release.package,'product_version',return_value='v'+release.VERSION+'-1234567'):
-                release.stage(args,'Windows',directory)
+                with patch.object(release, 'check_architecture') as inspect:
+                    release.stage(args,'Windows',directory,'x86_64-pc-windows-msvc')
+                inspect.assert_called_once_with(directory/'knightbus-desktop.exe', 'x86_64-pc-windows-msvc')
             self.assertEqual([p.name for p in directory.glob('*.exe')],['knightbus-desktop.exe'])
             self.assertFalse((directory/'uninstall-windows.ps1').exists())
 
