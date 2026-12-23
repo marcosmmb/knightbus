@@ -2,6 +2,9 @@
 # runners use the built-in Administrator, which cannot be a network worker.
 param(
     [string]$Binaries,
+    [string]$Include,
+    [string]$DesktopInstaller,
+    [switch]$TestDesktopInstall,
     [string]$Python = 'python',
     [string]$Fixture,
     [string]$ExpectedSid,
@@ -47,6 +50,23 @@ if ($Worker) {
         if ($LASTEXITCODE -ne 0) { throw 'C SDK client failed' }
         & (Join-Path $Fixture 'client.exe') (Join-Path $Fixture 'knightbus.dll') $endpoint
         if ($LASTEXITCODE -ne 0) { throw 'C++ SDK client failed' }
+        if ($TestDesktopInstall) {
+            $desktopPath=Join-Path $env:LOCALAPPDATA 'KnightBus Desktop'
+            if (Test-Path $desktopPath) {throw 'Disposable account already has a desktop installation'}
+            $setup=Start-Process -FilePath (Join-Path $Fixture 'desktop-setup.exe') -ArgumentList '/S' -Wait -PassThru
+            if ($setup.ExitCode -ne 0 -or !(Test-Path "$desktopPath/knightbus-desktop.exe")) {throw 'Desktop-only install failed'}
+            & $cli manage $endpoint info
+            if ($LASTEXITCODE -ne 0) {throw 'Desktop install interrupted the separate service'}
+            $uninstall=Start-Process -FilePath "$desktopPath/Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+            if ($uninstall.ExitCode -ne 0) {throw 'Desktop-only uninstall failed'}
+            $deadline=[DateTime]::UtcNow.AddSeconds($startupSeconds)
+            while (Test-Path "$desktopPath/knightbus-desktop.exe") {
+                if ([DateTime]::UtcNow -ge $deadline) {throw 'Desktop executable was not removed'}
+                Start-Sleep -Milliseconds $pollMilliseconds
+            }
+            & $cli manage $endpoint info
+            if ($LASTEXITCODE -ne 0 -or $daemon.HasExited) {throw 'GUI-only uninstall interrupted the separate service'}
+        }
         & $cli manage $endpoint shutdown
         if ($LASTEXITCODE -ne 0) { throw 'Authenticated shutdown failed' }
         if (!$daemon.WaitForExit($shutdownMilliseconds) -or $daemon.ExitCode -ne 0) {
@@ -81,9 +101,12 @@ $task = $null
 $batchGranted = $false
 try {
     New-Item -ItemType Directory -Path $Fixture | Out-Null
-    & $Python (Join-Path $PSScriptRoot 'run.py') --binaries $Binaries --prepare $Fixture
+    $includeArguments=@()
+    if ($Include) {$includeArguments=@("--include",$Include)}
+    & $Python (Join-Path $PSScriptRoot 'run.py') --binaries $Binaries --prepare $Fixture @includeArguments
     if ($LASTEXITCODE -ne 0) { throw 'SDK fixture compilation failed' }
     Copy-Item $PSCommandPath (Join-Path $Fixture 'worker.ps1')
+    if ($DesktopInstaller) {Copy-Item $DesktopInstaller (Join-Path $Fixture 'desktop-setup.exe')}
     $passwordText = 'Kb!' + [Guid]::NewGuid().ToString('N') + '9a'
     $password = ConvertTo-SecureString $passwordText -AsPlainText -Force
     $user = New-LocalUser -Name $account -Password $password -Description 'Temporary KnightBus SDK regression fixture'
@@ -103,7 +126,8 @@ try {
     # fixture account, including when the runner itself is in service session 0.
     $workerPath = (Join-Path $Fixture 'worker.ps1').Replace("'", "''")
     $fixturePath = $Fixture.Replace("'", "''")
-    $command = "& '$workerPath' -Worker -Fixture '$fixturePath' -ExpectedSid '$sid' *> '$fixturePath/worker.log'; if (!`$?) { exit 1 }"
+    $desktopArgument=if ($DesktopInstaller) {' -TestDesktopInstall'} else {''}
+    $command = "& '$workerPath' -Worker -Fixture '$fixturePath' -ExpectedSid '$sid'$desktopArgument *> '$fixturePath/worker.log'; if (!`$?) { exit 1 }"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $taskCommand = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded > `"$Fixture\task.log`" 2>&1"
     $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument "/d /c $taskCommand" -WorkingDirectory $Fixture

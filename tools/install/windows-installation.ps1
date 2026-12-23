@@ -45,7 +45,9 @@ function Test-RetainedDriverDirectory([string]$Install, [string]$PackageDriver) 
 
 # Shared allowlist: setup owns these files, never arbitrary user-added files.
 function Get-KnightBusApplicationFiles {
- @('knightbus-desktop.exe','knightbus.exe','knightbusd.exe','LICENSE','INSTALL.md','standalone.md','architecture.md','windows-installation.ps1','uninstall-windows.ps1')
+ param([switch]$Headless)
+ if (!$Headless) {'knightbus-desktop.exe'}
+ @('knightbus.exe','knightbusd.exe','LICENSE','INSTALL.md','standalone.md','architecture.md','windows-installation.ps1','uninstall-windows.ps1')
 }
 function Remove-KnightBusApplicationFiles([string]$Install) {
  foreach ($name in Get-KnightBusApplicationFiles) {

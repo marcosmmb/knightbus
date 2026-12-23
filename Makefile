@@ -18,9 +18,9 @@ PACKAGE_ARGS ?=
 ARGS ?=
 PLAYWRIGHT_INSTALL_ARGS ?= chromium
 
-.PHONY: help build release cli fmt fmt-check lint test test-release docs check \
+.PHONY: help build release release-pr release-preview cli fmt fmt-check lint test test-release docs check \
 	desktop desktop-build desktop-fmt desktop-fmt-check desktop-lint desktop-test \
-	desktop-check ui-setup ui-test package-test windows-install-test package
+	desktop-check ui-setup ui-test package-test windows-install-test package package-sdk package-service package-desktop
 
 help:
 	@printf '%s\n' \
@@ -28,6 +28,8 @@ help:
 	  '' \
 	  '  make build               Build the Rust workspace' \
 	  '  make release             Build the workspace in release mode' \
+	  '  make release-preview VERSION=X.Y.Z  Preview version changes from HEAD' \
+	  '  make release-pr VERSION=X.Y.Z       Open a release PR (also accepts X.Y.Z-rc.N)' \
 	  '  make cli ARGS="local-list" Run the CLI with arguments' \
 	  '  make fmt                 Format workspace Rust code' \
 	  '  make fmt-check           Check workspace formatting' \
@@ -58,6 +60,13 @@ build:
 
 release:
 	$(CARGO) build $(WORKSPACE_FLAGS) --release
+
+release-pr release-preview: export VERSION := $(value VERSION)
+release-pr:
+	$(PYTHON) tools/release_pr.py create
+
+release-preview:
+	$(PYTHON) tools/release_pr.py preview
 
 cli:
 	$(CARGO) run --locked -p knightbus --features knightbus-sdk/mdns -- $(ARGS)
@@ -124,9 +133,14 @@ ui-test:
 
 package-test:
 	$(PYTHON) -m unittest discover -s $(UI_TEST_DIR) -p 'test_*.py'
+	$(PYTHON) -m unittest discover -s tools/tests -p 'test_*.py'
 
 windows-install-test:
 	$(POWERSHELL) -NoProfile -File $(UI_TEST_DIR)/windows-installation.tests.ps1
 
 package:
 	$(PYTHON) tools/package.py --output "$(PACKAGE_OUTPUT)" --target-dir "$(PACKAGE_TARGET_DIR)" $(PACKAGE_ARGS)
+
+# Independent distributions; SDK/service builds do not compile the desktop.
+package-sdk package-service package-desktop:
+	$(PYTHON) tools/release.py --component $(@:package-%=%) --output "$(PACKAGE_OUTPUT)-$(@:package-%=%)" --target-dir "$(PACKAGE_TARGET_DIR)" $(PACKAGE_ARGS)

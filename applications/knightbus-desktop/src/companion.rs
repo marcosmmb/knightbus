@@ -74,7 +74,7 @@ fn start(directory: &Path, daemon: &Path, child: &mut Option<Child>) -> Result<V
     }
     if !daemon.is_file() {
         return Err(format!(
-            "The companion is missing: {}. Reinstall the complete KnightBus package, then choose Start local service.",
+            "No bundled service was found at {}. Install the KnightBus service separately, then select its endpoint in Settings. For a combined package, reinstall it before choosing Start local service.",
             daemon.display()
         ));
     }
@@ -290,7 +290,8 @@ mod tests {
     fn missing_companion_never_initializes_identity() {
         let directory = directory();
         let failure = start(&directory, &directory.join("missing"), &mut None).unwrap_err();
-        assert!(failure.contains("companion is missing"));
+        assert!(failure.contains("No bundled service"));
+        assert!(failure.contains("Install the KnightBus service separately"));
         assert!(!directory.join("identity").exists());
         std::fs::remove_dir_all(directory).unwrap();
     }

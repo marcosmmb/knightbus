@@ -224,3 +224,74 @@ python3 tests/sdk-client/run.py
 Set `CXX` to select a C++17 compiler or pass `--binaries PATH` for another build
 directory. Rust tests cover activity cancellation, ambiguous mutations, ownership,
 renewal, and the C ABI; the C++ test covers dynamic loading and response ownership.
+
+## Publish a release
+
+Use a clean clone with Git, GitHub CLI authenticated for write access, Python
+3.11+ and GNU Make. The example versions below illustrate two separate PRs.
+
+```sh
+make release-preview VERSION=0.2.0-rc.1
+make release-pr VERSION=0.2.0-rc.1
+# After testing the candidate, prepare the stable release.
+make release-pr VERSION=0.2.0
+```
+
+Preview checks the current HEAD without changing files or contacting GitHub.
+The PR command fetches `origin/main`, creates and checks out
+`release/v<version>`, commits the workspace and desktop versions and three
+lockfiles, pushes the branch and opens a PR with generated notes. Use a version
+newer than the one on main. Candidate numbers start at one. `make release`
+continues to build optimized local binaries.
+
+Review the PR and the native, packaging, API, UI and dependency checks before
+merging. Keep code changes in separate PRs. CI verifies the exact version diff
+against the first parent. Use a merge commit, squash merge or single-commit
+rebase. Closing without merging, pushing a tag, or merging an ordinary feature
+branch cannot publish a release.
+
+After a same-repository release PR merges into main, **Publish release** checks
+the merged commit again, rebuilds and tests all four native targets, and checks
+the [download set](docs/releases.md#choose-a-download). Only the final job has
+write access. It creates a tag at the merged commit, uploads to a draft, checks
+GitHub's asset digests and publishes. Candidates stay prereleases. A stable
+release becomes Latest unless a newer stable version already exists.
+
+If a job fails, fix configuration or infrastructure and rerun the failed jobs
+on the original workflow run. Keep any matching draft and tag intact. Retries
+can resume an incomplete upload. A conflicting tag, an unrelated draft or an
+already published version stops publication. Ship source corrections with a
+higher version. The normal PR workflow exercises the complete download assembly
+without using signing credentials or publishing. The longer Linux soak runs on
+manual dispatch.
+
+### Optional publisher signing
+
+With signing variables unset, builds use ad-hoc signatures on macOS and ship
+unsigned Windows and Linux downloads. The release notes and index disclose
+the actual status. An ad-hoc Mac package cannot install the privileged USB
+service. Configure signing in the repository's Actions settings as needed.
+
+| Platform | Variables | Secrets |
+| --- | --- | --- |
+| macOS | `MACOS_SIGNING=enabled`, `MAC_TEAM_ID` | `MAC_CERTIFICATE` (base64 Developer ID Application P12), `MAC_CERTIFICATE_PASSWORD`, `MAC_APPLE_ID`, `MAC_APP_PASSWORD` (app-specific) |
+| Windows | `WINDOWS_SIGNING=enabled`, `WINDOWS_TIMESTAMP_URL` (HTTPS) | `WINDOWS_PFX` (base64 code signing PFX), `WINDOWS_PFX_PASSWORD` |
+
+Use this setup only for certificates permitted to be imported on ephemeral
+runners. Keep private keys out of the repository. Enabling either platform
+requires working credentials for it. Missing credentials, an invalid setting,
+a failed signature check or rejected notarization aborts publication.
+Native driver installation and signing remain separate.
+
+## Independent distribution checks
+
+`make package-sdk`, `make package-service`, and `make package-desktop` build separate
+native artifacts. See [release policy](docs/releases.md) for signing and platform
+requirements. `make package-test` includes the release inventory/archive regressions.
+`python3 tests/release/build.py --output lab/releases/check` builds supported native
+components, and `python3 tests/release/run.py --packages lab/releases/check` tests them through the
+real C ABI and IPC. It selects no USB device. CI additionally tests Windows desktop
+installation/removal under a disposable ordinary account while the independent
+service stays available. The manually triggered control soak complements fuzzing, dependency
+audit and the native nine-pair USB matrix; it does not replace hardware endurance
+validation. Generated local reports belong under `lab/`.

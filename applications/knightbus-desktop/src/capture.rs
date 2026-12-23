@@ -20,62 +20,6 @@ static START_LOCK: Mutex<()> = Mutex::new(());
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(target_os = "macos")]
 const START_POLL: Duration = Duration::from_millis(200);
-#[cfg(target_os = "macos")]
-fn shell_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-#[cfg(target_os = "macos")]
-fn privileged_command(daemon: &Path, arguments: &[String]) -> Result<String, String> {
-    let daemon_requirement =
-        knightbus_sdk::macos::helper_requirement(Helper::Daemon).map_err(super::failure)?;
-    let launcher_requirement =
-        knightbus_sdk::macos::helper_requirement(Helper::Launcher).map_err(super::failure)?;
-    Ok(staged_command(
-        daemon,
-        arguments,
-        &daemon_requirement,
-        &launcher_requirement,
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn staged_command(
-    daemon: &Path,
-    arguments: &[String],
-    daemon_requirement: &str,
-    launcher_requirement: &str,
-) -> String {
-    // The app bundle is user-writable, including while the authorization prompt
-    // is open. Root copies first, then verifies and executes inside a private
-    // directory that the installing account cannot replace or modify.
-    let launcher = shell_literal(
-        &daemon
-            .with_file_name("knightbus-launcher")
-            .to_string_lossy(),
-    );
-    let daemon = shell_literal(&daemon.to_string_lossy());
-    let daemon_requirement = shell_literal(daemon_requirement);
-    let launcher_requirement = shell_literal(launcher_requirement);
-    let arguments = arguments
-        .iter()
-        .map(|arg| shell_literal(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        "set -eu\n\
-         stage=$(/usr/bin/mktemp -d /private/tmp/knightbus-install.XXXXXXXX)\n\
-         trap '/bin/rm -rf \"$stage\"' EXIT\n\
-         /bin/chmod 700 \"$stage\"\n\
-         /bin/cp {daemon} \"$stage/knightbusd\"\n\
-         /bin/cp {launcher} \"$stage/knightbus-launcher\"\n\
-         /bin/chmod 500 \"$stage/knightbusd\" \"$stage/knightbus-launcher\"\n\
-         /usr/bin/codesign --verify --strict --all-architectures -R {daemon_requirement} \"$stage/knightbusd\"\n\
-         /usr/bin/codesign --verify --strict --all-architectures -R {launcher_requirement} \"$stage/knightbus-launcher\"\n\
-         \"$stage/knightbusd\" {arguments}"
-    )
-}
-
 #[tauri::command]
 pub async fn enable_capture(app: tauri::AppHandle, endpoint: String) -> Result<String, String> {
     #[cfg(target_os = "macos")]
@@ -162,7 +106,7 @@ pub(crate) fn prepare(directory: std::path::PathBuf, endpoint: String) -> Result
                 None // An installed helper retains its existing root-owned identity.
             };
             let uid = rustix::process::getuid().as_raw();
-            let command = privileged_command(
+            let command = knightbus_sdk::macos::installation_command(
                 &daemon,
                 &[
                     "--install-desktop-service".into(),
@@ -177,7 +121,8 @@ pub(crate) fn prepare(directory: std::path::PathBuf, endpoint: String) -> Result
                         .into_owned(),
                     status.fingerprint.clone(),
                 ],
-            )?;
+            )
+            .map_err(super::failure)?;
             // argv keeps shell text out of the AppleScript source. macOS owns the password prompt.
             let script = "on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run";
             let result = Process::new("/usr/bin/osascript")
@@ -384,55 +329,6 @@ mod tests {
         assert!(error.contains("install failed"));
         assert!(error.contains("recovery also failed: restart failed"));
     }
-    #[test]
-    fn administrator_command_quotes_apostrophes_and_shell_syntax() {
-        assert_eq!(shell_literal("a'b$(touch nope)"), "'a'\\''b$(touch nope)'");
-    }
-
-    #[test]
-    fn staged_helper_is_not_executed_when_its_signature_is_rejected() {
-        let root = std::env::temp_dir().join(format!(
-            "kb-install-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        // Exercise quoting as well as verification and cleanup, using no root
-        // privileges and no real installer or USB operations.
-        let bundle = root.join("bundle ' $(not-a-command)");
-        std::fs::create_dir_all(&bundle).unwrap();
-        let daemon = bundle.join("knightbusd");
-        let marker = root.join("executed");
-        let script = format!(
-            "#!/bin/sh\n/bin/touch {}\n",
-            shell_literal(&marker.to_string_lossy())
-        );
-        std::fs::write(&daemon, &script).unwrap();
-        std::fs::write(daemon.with_file_name("knightbus-launcher"), &script).unwrap();
-        let command = staged_command(
-            &daemon,
-            &["--install-desktop-service".into(), "501".into()],
-            "=anchor apple generic and certificate leaf[subject.OU] = \"AAAAAAAAAA\"",
-            "=anchor apple generic and certificate leaf[subject.OU] = \"AAAAAAAAAA\"",
-        )
-        .replace(
-            "/private/tmp/knightbus-install.XXXXXXXX",
-            &shell_literal(&root.join("stage.XXXXXXXX").to_string_lossy()),
-        );
-        let output = Process::new("/bin/sh")
-            .args(["-c", &command])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("not signed"), "{stderr}");
-        assert!(!marker.exists());
-        // Only the source bundle remains; the failure trap removed staging.
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -501,10 +397,11 @@ pub(crate) fn start_installed() -> Result<serde_json::Value, String> {
                 Helper::Launcher,
             )
             .map_err(super::failure)?;
-            privileged_command(
+            knightbus_sdk::macos::installation_command(
                 &daemon,
                 &["--start-desktop-service".into(), uid.to_string()],
-            )?
+            )
+            .map_err(super::failure)?
         };
         let script =
             "on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run";

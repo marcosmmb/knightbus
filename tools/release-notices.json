@@ -1,0 +1,106 @@
+[
+  {
+    "packages": [
+      "alloc-stdlib@0.2.4"
+    ],
+    "files": {
+      "dropbox/rust-alloc-no-stdlib/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+    }
+  },
+  {
+    "packages": [
+      "asn1-rs-impl@0.2.0"
+    ],
+    "files": {
+      "rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+    }
+  },
+  {
+    "packages": [
+      "selectors@0.36.1"
+    ],
+    "files": {
+      "spdx/license-list-data/cc4fe1ac462bd3ad3c81a07234baf7d9541ee871/text/MPL-2.0.txt": "66a3107d5ad6a058aab753eaac2047ccb2ed0e39465dd0fe5844da3e300d5172"
+    }
+  },
+  {
+    "packages": [
+      "unic-char-property@0.9.0",
+      "unic-char-range@0.9.0",
+      "unic-common@0.9.0",
+      "unic-ucd-version@0.9.0"
+    ],
+    "files": {
+      "open-i18n/rust-unic/5878605364af97a3358368a6eaef02104af2e016/COPYRIGHT.md": "f5c342c49f3ac804f3e8e7bb62a8040a44c50d47bb36902b1abd13f66a1adf8b",
+      "open-i18n/rust-unic/5878605364af97a3358368a6eaef02104af2e016/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "open-i18n/rust-unic/5878605364af97a3358368a6eaef02104af2e016/LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    }
+  },
+  {
+    "packages": [
+      "unic-ucd-ident@0.9.0"
+    ],
+    "files": {
+      "open-i18n/rust-unic/8a6ce83063d90b91ae2ce59eddb803edd393fca9/COPYRIGHT.md": "f5c342c49f3ac804f3e8e7bb62a8040a44c50d47bb36902b1abd13f66a1adf8b",
+      "open-i18n/rust-unic/8a6ce83063d90b91ae2ce59eddb803edd393fca9/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "open-i18n/rust-unic/8a6ce83063d90b91ae2ce59eddb803edd393fca9/LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    }
+  },
+  {
+    "packages": [
+      "webview2-com-macros@0.8.1"
+    ],
+    "files": {
+      "wravery/webview2-rs/dffa41a8a46d3f5565eefbff2de57d38d399f158/LICENSE": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+    }
+  },
+  {
+    "packages": [
+      "webview2-com-sys@0.38.2",
+      "webview2-com@0.38.2"
+    ],
+    "files": {
+      "wravery/webview2-rs/b74dc5e2b394044bea5191052868ce7a106c202c/LICENSE": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+    }
+  },
+  {
+    "packages": [
+      "block2@0.6.2",
+      "dispatch2@0.3.1",
+      "objc2-app-kit@0.3.2",
+      "objc2-core-foundation@0.3.2",
+      "objc2-core-graphics@0.3.2",
+      "objc2-encode@4.1.0",
+      "objc2-exception-helper@0.1.1",
+      "objc2-foundation@0.3.2",
+      "objc2-io-kit@0.3.2",
+      "objc2-io-surface@0.3.2",
+      "objc2-io-usb-host@0.3.2",
+      "objc2-web-kit@0.3.2",
+      "objc2@0.6.4"
+    ],
+    "files": {
+      "madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-MIT.txt": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+      "madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE.md": "e489d07e5496be274efcbeaa31ce7267779e3fe3fbf2d6195d74750d7e9ac288",
+      "madsmtm/objc2/9961247c1a82027d6edbe6c516011b1363b9354c/LICENSE.txt": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+    }
+  },
+  {
+    "packages": [
+      "dispatch2@0.3.1",
+      "objc2-app-kit@0.3.2",
+      "objc2-core-foundation@0.3.2",
+      "objc2-core-graphics@0.3.2",
+      "objc2-exception-helper@0.1.1",
+      "objc2-io-kit@0.3.2",
+      "objc2-io-surface@0.3.2",
+      "objc2-io-usb-host@0.3.2",
+      "objc2-web-kit@0.3.2"
+    ],
+    "files": {
+      "madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-APACHE.txt": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
+      "madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-ZLIB.txt": "fced3e7fedc235fa83ed0108b0df74d86b435d06436356f46917a903cbadd80a"
+    }
+  }
+]

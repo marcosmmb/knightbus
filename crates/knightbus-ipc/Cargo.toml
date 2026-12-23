@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 knightbus-core = { path = "../knightbus-core" }
 
 interprocess = { version = "=2.4.8", features = ["tokio"] }

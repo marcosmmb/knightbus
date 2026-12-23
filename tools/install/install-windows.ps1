@@ -1,5 +1,5 @@
 # Install or upgrade KnightBus and its bundled signed USB/IP driver.
-param([switch]$StartUiOnLogin)
+param([switch]$StartUiOnLogin, [switch]$Headless, [switch]$SkipDriverInstall)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 . (Join-Path $PSScriptRoot 'windows-installation.ps1')
@@ -17,7 +17,8 @@ $ownerFile=Join-Path $install 'owner-sid.txt'
 $cli=Join-Path $install 'knightbus.exe'
 $daemonPath=Join-Path $install 'knightbusd.exe'
 $daemonArguments="--desktop `"$state\identity`" $endpoint"
-$files=@(Get-KnightBusApplicationFiles)
+$files=@(Get-KnightBusApplicationFiles -Headless:$Headless)
+if ($Headless -and $StartUiOnLogin) {throw 'Headless installation cannot start the UI.'}
 
 function Invoke-Control([string[]]$Arguments) {
  $result=& $cli manage $endpoint @Arguments
@@ -41,7 +42,7 @@ foreach ($line in Get-Content (Join-Path $PSScriptRoot 'SHA256SUMS')) {
  if ((Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $relative) -Algorithm SHA256).Hash -ine $hash) {throw "Package integrity failed: $relative"}
 }
 $webview=Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*','HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\*' -ErrorAction SilentlyContinue | Where-Object {$_.name -eq 'Microsoft Edge WebView2 Runtime'}
-if (!$webview) {throw 'Install Microsoft Edge WebView2 Runtime, then rerun setup. See INSTALL.md.'}
+if (!$Headless -and !$webview) {throw 'Install Microsoft Edge WebView2 Runtime, then rerun setup. See INSTALL.md.'}
 
 $task=Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 $upgrading=(Test-Path $install) -or ($null -ne $task)
@@ -92,7 +93,7 @@ try {
  # Record validated ownership before setup can leave a partial installation.
  $identity.User.Value | Set-Content $ownerFile
  # The original signed package is required; setup never changes signing policy.
- & (Join-Path $PSScriptRoot 'install-driver.ps1')
+ if (!$SkipDriverInstall) {& (Join-Path $PSScriptRoot 'install-driver.ps1')}
  # Backups inherit Program Files permissions; pairing state stays outside this folder.
  $backup=Join-Path $install ('.upgrade-backup-'+[Guid]::NewGuid().ToString('N'))
  New-Item -ItemType Directory $backup | Out-Null
@@ -111,9 +112,11 @@ try {
   throw
  }
  # Keep notices and corresponding source with the installed driver dependency.
- $installedDriver=Join-Path $install 'driver'
- New-Item -ItemType Directory -Force $installedDriver | Out-Null
- Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'driver') -File | Copy-Item -Destination $installedDriver -Force
+ if (!$SkipDriverInstall) {
+  $installedDriver=Join-Path $install 'driver'
+  New-Item -ItemType Directory -Force $installedDriver | Out-Null
+  Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'driver') -File | Copy-Item -Destination $installedDriver -Force
+ }
  New-Item -ItemType Directory -Force $state | Out-Null
  $action=New-ScheduledTaskAction -Execute $daemonPath -Argument $daemonArguments
  $trigger=New-ScheduledTaskTrigger -AtLogOn -User $identity.User.Value
@@ -121,6 +124,7 @@ try {
  $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -Description 'KnightBus native service; independent of the optional desktop UI.' | Out-Null
  $taskDisabled=$false
+ if (!$Headless) {
  $shell=New-Object -ComObject WScript.Shell
  $shortcutPath=Join-Path ([Environment]::GetFolderPath('Programs')) 'KnightBus.lnk'
  $shortcut=$shell.CreateShortcut($shortcutPath)
@@ -128,6 +132,7 @@ try {
  $shortcut.WorkingDirectory=$install
  $shortcut.Save()
  if ($StartUiOnLogin) {Copy-Item $shortcutPath ([Environment]::GetFolderPath('Startup')) -Force}
+ }
  Get-NetFirewallRule -Name $firewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
  New-NetFirewallRule -Name $firewallRule -DisplayName 'KnightBus LAN discovery' -Direction Inbound -Action Allow -Program $daemonPath -Protocol UDP -LocalPort $mdnsPort -RemoteAddress LocalSubnet -Profile Private | Out-Null
  Get-NetFirewallRule -Name $pairingFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
@@ -150,4 +155,5 @@ try {
 }
 if ($upgrading) {'KnightBus updated. Identity and paired computers were retained.'}
 else {'KnightBus installed.'}
-'Open KnightBus from Start. The signed USB/IP driver is installed.'
+if ($Headless) {'Headless service installed. Drivers and the optional desktop are managed separately.'}
+else {'Open KnightBus from Start.'}

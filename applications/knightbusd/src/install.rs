@@ -28,6 +28,48 @@ const NON_OWNER_ACCESS: u32 = 0o077;
 const IDENTITY_RECORDS: usize = 2;
 const MAX_STATE_FILE: usize = size_of::<u32>() + security::MAX_CREDENTIAL_BYTES * 2;
 
+/// Headless entry point: resolve account-protected credentials before sudo,
+/// then use the same signed, private staging and installer as the desktop.
+pub(super) fn setup_from_terminal(source: &Path) -> Result<()> {
+    knightbus_sdk::ipc::process::require_unprivileged()?;
+    // An interrupted sudo prompt can leave an unlocked credential snapshot.
+    knightbus_sdk::macos::IdentityTransfer::cleanup_stale()?;
+    // Installation never implicitly stops an existing service or its devices.
+    match knightbus_sdk::connect_local(Path::new(knightbus_sdk::SYSTEM_ENDPOINT)) {
+        Ok(_) => return Err(Error::State),
+        Err(Error::Unavailable) => {}
+        Err(error) => return Err(error),
+    }
+    let daemon = std::env::current_exe().map_err(|_| Error::Unavailable)?;
+    knightbus_sdk::macos::verify_helper(&daemon, Helper::Daemon)?;
+    knightbus_sdk::macos::verify_helper(
+        &daemon.with_file_name("knightbus-launcher"),
+        Helper::Launcher,
+    )?;
+    let fingerprint = security::display_fingerprint(Store::open(source)?.identity()?.peer());
+    let transfer = knightbus_sdk::macos::IdentityTransfer::prepare(source, &fingerprint)?;
+    let command = knightbus_sdk::macos::installation_command(
+        &daemon,
+        &[
+            "--install-desktop-service".into(),
+            rustix::process::getuid().as_raw().to_string(),
+            transfer.path().to_str().ok_or(Error::Invalid)?.into(),
+            fingerprint,
+        ],
+    )?;
+    let status = Command::new("/usr/bin/sudo")
+        .args(["/bin/sh", "-c", &command])
+        .status()
+        .map_err(|_| Error::Unavailable)?;
+    if !status.success() {
+        return Err(Error::Denied);
+    }
+    println!(
+        "Native service installed. Start the signed launcher from your login session: {LAUNCHER_FILE}"
+    );
+    Ok(())
+}
+
 fn protected_directory(path: &Path, mode: u32) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(mode))
@@ -294,6 +336,45 @@ fn installed_fingerprint(state: &Path, uid: u32) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_retry_removes_interrupted_transfer_before_setup_fails() {
+        const CHILD: &str = "KNIGHTBUS_TEST_TERMINAL_RETRY";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let marker = root.join("snapshot-path");
+            if !marker.exists() {
+                let source = root.join("source");
+                let fingerprint =
+                    security::display_fingerprint(Store::initialize(&source).unwrap());
+                let transfer =
+                    knightbus_sdk::macos::IdentityTransfer::prepare(&source, &fingerprint).unwrap();
+                fs::write(marker, transfer.path().to_str().unwrap()).unwrap();
+                std::process::exit(0); // Skip Drop to simulate interrupted authorization.
+            }
+            assert!(setup_from_terminal(&root.join("missing")).is_err());
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("kb-retry-{:x}", security::epoch().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let retry = || {
+            assert!(Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "install::tests::terminal_retry_removes_interrupted_transfer_before_setup_fails"])
+                .env(CHILD, &root)
+                .env("TMPDIR", &root)
+                .status()
+                .unwrap()
+                .success());
+        };
+        retry();
+        let path =
+            std::path::PathBuf::from(fs::read_to_string(root.join("snapshot-path")).unwrap());
+        assert!(path.join("identity.bin").exists());
+        retry();
+        assert!(!path.exists());
+        assert!(root.join("source/identity.bin").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn migration_preserves_identity_and_peers_and_rejects_symlinks() {
         use std::os::unix::fs::symlink;

@@ -47,7 +47,8 @@ Linux uses libusb for export and the kernel `vhci_hcd` controller for import.
 Physical-device validation of the Linux adapters is pending; native virtual-device
 tests do not establish compatibility with your hardware.
 
-Windows packages include the Microsoft-signed **usbip-win2** importer driver.
+Windows import requires the Microsoft-signed **usbip-win2** driver. Only the
+legacy combined installer includes it.
 Windows export additionally requires [UsbDk](https://github.com/daynix/UsbDk/releases/tag/v1.00-22)
 and the KnightBus broker. Capture temporarily replaces the local device driver,
 which returns on detach. Storage and multiple-configuration devices are currently
@@ -57,9 +58,12 @@ and OS permissions; see the [adapter limits](docs/architecture.md#native-adapter
 
 ## Getting started
 
-See the [Windows installation and pairing guide](tools/install/INSTALL.md) for
-setup and connecting to a Mac. For the daemon and CLI, see
-[standalone operation](docs/standalone.md).
+Choose a version from [GitHub Releases](https://github.com/marcosmmb/knightbus/releases).
+Download the service for your platform and add the desktop manager if desired.
+Developers can download the SDK separately. Check the signing status and
+[installation guide](docs/releases.md) first. Ad-hoc macOS builds cannot install
+the privileged USB service. See [standalone operation](docs/standalone.md) for
+the daemon and CLI.
 
 To build from source, install [Rust](https://rustup.rs/) and your platform's C/C++
 build tools. The repository pins its Rust toolchain. With GNU Make available:
@@ -87,3 +91,6 @@ handle native USB access. The desktop app, CLI and C API use the same core.
 
 KnightBus is licensed under [MIT](LICENSE). The bundled Windows driver and other
 third-party components retain their own licenses and notices.
+
+See [distributions and compatibility](docs/releases.md) for independent SDK,
+headless service and optional desktop packages, signing requirements, and updates.

@@ -1,0 +1,19 @@
+# Install as a user unit after extracting the service package at the path below.
+# Changing the executable path requires stopping the service first.
+[Unit]
+Description=KnightBus USB forwarding service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/knightbus/service/knightbusd --desktop %h/.local/share/knightbus/identity %t/knightbus/control
+RuntimeDirectory=knightbus
+RuntimeDirectoryMode=0700
+UMask=0077
+# A failed native retirement requires operator inspection, never automatic replay.
+Restart=no
+TimeoutStopSec=60
+SendSIGKILL=no
+
+[Install]
+WantedBy=default.target
