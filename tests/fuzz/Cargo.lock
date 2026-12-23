@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-core"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "knightbus-usb",
  "knightbus-usbip",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-ipc"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "interprocess",
  "knightbus-core",
@@ -144,11 +144,11 @@ dependencies = [
 
 [[package]]
 name = "knightbus-usb"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 
 [[package]]
 name = "knightbus-usbip"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 
 [[package]]
 name = "libc"
