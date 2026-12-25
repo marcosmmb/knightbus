@@ -25,6 +25,26 @@ pub struct KbHandle {
 enum Mode {
     Embedded { control: Embedded, runtime: Runtime },
     Service(Client),
+    Host(knightbus_sdk::service::EmbeddedHost),
+}
+impl Mode {
+    fn activity_request(&mut self, command: Command, timeout: u64) -> Result<Reply> {
+        match self {
+            Mode::Host(host) => host.request(command, timeout),
+            Mode::Embedded { control, .. } => control.request(command, timeout),
+            Mode::Service(control) => {
+                if matches!(
+                    command,
+                    Command::ReleaseGrant { .. }
+                        | Command::Host(host::Request::ReleaseImport { .. })
+                ) {
+                    control.release_activity(command, timeout)
+                } else {
+                    control.request(command, timeout)
+                }
+            }
+        }
+    }
 }
 /// Opaque immutable response allocation; valid until kb_buffer_free.
 pub struct KbBuffer(Vec<u8>);
@@ -105,6 +125,41 @@ pub unsafe extern "C" fn kb_service_open(
     len: usize,
     out: *mut *mut KbHandle,
 ) -> u16 {
+    // SAFETY: Forward the caller's input and output guarantees.
+    unsafe {
+        open_path(version, path, len, out, |path| {
+            Ok(Mode::Service(knightbus_sdk::connect_local(path)?))
+        })
+    }
+}
+
+/// Start an idle in-process host for control and activity requests.
+/// # Safety
+/// `path` must be readable for `len` UTF-8 bytes and `out` writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_embedded_host_open(
+    version: u32,
+    path: *const u8,
+    len: usize,
+    out: *mut *mut KbHandle,
+) -> u16 {
+    // SAFETY: Forward the caller's input and output guarantees.
+    unsafe {
+        open_path(version, path, len, out, |path| {
+            Ok(Mode::Host(knightbus_sdk::service::EmbeddedHost::open(
+                path,
+            )?))
+        })
+    }
+}
+
+unsafe fn open_path(
+    version: u32,
+    path: *const u8,
+    len: usize,
+    out: *mut *mut KbHandle,
+    open: impl FnOnce(&Path) -> Result<Mode>,
+) -> u16 {
     guard(|| {
         if out.is_null() {
             return Err(Error::Invalid);
@@ -120,7 +175,7 @@ pub unsafe extern "C" fn kb_service_open(
         let path = std::str::from_utf8(unsafe { bytes(path, len, MAX_ENDPOINT_PATH_BYTES)? })
             .map_err(|_| Error::Invalid)?;
         let handle = KbHandle {
-            mode: Mode::Service(knightbus_sdk::connect_local(Path::new(path))?),
+            mode: open(Path::new(path))?,
             next: 0,
             poisoned: false,
             activity: Default::default(),
@@ -174,6 +229,7 @@ pub unsafe extern "C" fn kb_call(
         let result = match &mut handle.mode {
             Mode::Embedded { control, .. } => control.request(request.command, timeout_ms),
             Mode::Service(control) => control.request(request.command, timeout_ms),
+            Mode::Host(host) => host.request(request.command, timeout_ms),
         };
         let response = Response {
             id: request.id,
@@ -245,6 +301,7 @@ pub unsafe extern "C" fn kb_call_json(
         let reply = match &mut handle.mode {
             Mode::Embedded { control, .. } => control.request(command, timeout_ms),
             Mode::Service(control) => control.request(command, timeout_ms),
+            Mode::Host(host) => host.request(command, timeout_ms),
         }?;
         let bytes = knightbus_sdk::json::reply(reply)?;
         // SAFETY: The caller supplies writable aligned output storage.
@@ -326,20 +383,7 @@ pub unsafe extern "C" fn kb_activity_json(
         let bytes = handle.activity.execute(
             request,
             timeout_ms,
-            &mut |command, timeout| match mode {
-                Mode::Embedded { control, .. } => control.request(command, timeout),
-                Mode::Service(control) => {
-                    if matches!(
-                        command,
-                        Command::ReleaseGrant { .. }
-                            | Command::Host(host::Request::ReleaseImport { .. })
-                    ) {
-                        control.release_activity(command, timeout)
-                    } else {
-                        control.request(command, timeout)
-                    }
-                }
-            },
+            &mut |command, timeout| mode.activity_request(command, timeout),
             &|| {
                 cancelled.is_some_and(|probe| {
                     // SAFETY: Caller guarantees the callback/context lifetime and no unwind.
@@ -412,25 +456,15 @@ pub unsafe extern "C" fn kb_close(handle: *mut KbHandle) -> u16 {
         let cleanup = handle.activity.execute(
             knightbus_sdk::activity::Request::Stop {},
             knightbus_sdk::activity::MAX_TIMEOUT_MS,
-            &mut |command, timeout| match mode {
-                Mode::Embedded { control, .. } => control.request(command, timeout),
-                Mode::Service(control) => {
-                    if matches!(
-                        command,
-                        Command::ReleaseGrant { .. }
-                            | Command::Host(host::Request::ReleaseImport { .. })
-                    ) {
-                        control.release_activity(command, timeout)
-                    } else {
-                        control.request(command, timeout)
-                    }
-                }
-            },
+            &mut |command, timeout| mode.activity_request(command, timeout),
             &|| false,
         );
         if let Mode::Embedded { runtime, .. } = &handle.mode {
             runtime.shutdown();
             runtime.join()?;
+        }
+        if let Mode::Host(host) = &mut handle.mode {
+            host.close()?;
         }
         drop(handle);
         cleanup.map(|_| ())
@@ -538,6 +572,78 @@ mod tests {
         assert_eq!(unsafe { kb_buffer_len(std::ptr::null()) }, 0);
     }
     #[cfg(windows)]
+    #[test]
+    fn embedded_host_rejects_relative_paths_before_creating_state() {
+        let path = b"relative";
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: The path is live and handle is aligned writable output.
+        let code =
+            unsafe { kb_embedded_host_open(ABI_VERSION, path.as_ptr(), path.len(), &mut handle) };
+        assert_eq!(code, Error::Invalid as u16);
+        assert!(handle.is_null());
+    }
+
+    // A temporary application identity must not leave entries in the user's Keychain.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn embedded_host_closes_live_import_and_reopens_idle() {
+        use knightbus_transport::security::{self, Identity};
+        let root = std::env::temp_dir().join(format!("kb-host-{}", security::epoch().unwrap()));
+        let path = root.to_str().unwrap();
+        let peer = Identity::generate().unwrap();
+        let request = format!(
+            r#"{{"operation":"begin_import","peer":{{"certificate":"{}","fingerprint":"{}"}},"usb":"127.0.0.1:3337","control":"127.0.0.1:3338"}}"#,
+            knightbus_sdk::service::hex(peer.certificate()),
+            security::display_fingerprint(peer.peer())
+        );
+        let mut fingerprint = None;
+        for first in [true, false] {
+            let mut handle = std::ptr::null_mut();
+            let mut output = std::ptr::null_mut();
+            // SAFETY: All inputs remain live, output pointers are writable, and
+            // each successful allocation is consumed once by its ABI destructor.
+            unsafe {
+                assert_eq!(
+                    kb_embedded_host_open(ABI_VERSION, path.as_ptr(), path.len(), &mut handle),
+                    0
+                );
+                let Reply::Host(host::Reply::Status(status)) = (*handle)
+                    .mode
+                    .activity_request(Command::Host(host::Request::Status), 3000)
+                    .unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(status.role, host::Role::Idle);
+                assert!(!status.storage_consent_ready);
+                assert_eq!(status.capture_ready, status.exporter);
+                if first {
+                    fingerprint = Some(status.fingerprint);
+                    if status.importer {
+                        assert_eq!(
+                            kb_activity_json(
+                                handle,
+                                kb_activity_version(),
+                                request.as_ptr(),
+                                request.len(),
+                                3000,
+                                None,
+                                std::ptr::null_mut(),
+                                &mut output
+                            ),
+                            0
+                        );
+                        kb_buffer_free(output);
+                    }
+                } else {
+                    assert_eq!(Some(status.fingerprint), fingerprint);
+                }
+                assert_eq!(kb_close(handle), 0);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn embedded_importer_opens_without_attaching_and_close_drains_it() {
         use knightbus_transport::security::{self, Identity, Store};

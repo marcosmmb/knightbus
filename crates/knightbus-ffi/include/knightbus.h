@@ -45,6 +45,9 @@ KB_API uint32_t kb_abi_version(void);
 KB_API const char *kb_version(void);
 KB_API uint16_t kb_control_version(void);
 KB_API uint16_t kb_embedded_open(uint32_t abi, const uint8_t *config, size_t len, KbHandle **out);
+/* Idle in-process host. Supply an absolute UTF-8 path to a private state
+ * directory owned by this application. Close drains all selected roles. */
+KB_API uint16_t kb_embedded_host_open(uint32_t abi, const uint8_t *path, size_t len, KbHandle **out);
 KB_API uint16_t kb_service_open(uint32_t abi, const uint8_t *path, size_t len, KbHandle **out);
 /* Frames use the versioned management schema described in docs/control-api.md.
  * IDs must increase. timeout_ms is relative; the request's deadline field is

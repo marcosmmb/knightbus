@@ -51,6 +51,15 @@ public:
         if (endpoint.empty()) { throw error(KB_INVALID); }
         check(open_(KB_ABI_VERSION, bytes(endpoint), endpoint.size(), &handle_));
     }
+    /** @brief Start an in-process activity host with private application state. */
+    void open_embedded(const std::filesystem::path& path, const std::filesystem::path& state) {
+        close();
+        load(path);
+        if (!embedded_) { throw error(KB_VERSION); }
+        if (!state.is_absolute()) { throw error(KB_INVALID); }
+        const auto utf8 = state.u8string();
+        check(embedded_(KB_ABI_VERSION, reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size(), &handle_));
+    }
     /**
      * @brief Load the SDK without opening a service, for public identity validation.
      * @param path Absolute library path.
@@ -71,6 +80,7 @@ public:
         auto abi = reinterpret_cast<decltype(&kb_abi_version)>(symbol("kb_abi_version"));
         auto json = reinterpret_cast<decltype(&kb_json_version)>(symbol("kb_json_version"));
         auto activity = reinterpret_cast<decltype(&kb_activity_version)>(symbol("kb_activity_version"));
+        embedded_ = reinterpret_cast<decltype(embedded_)>(symbol("kb_embedded_host_open"));
         open_ = reinterpret_cast<decltype(open_)>(symbol("kb_service_open"));
         call_ = reinterpret_cast<decltype(call_)>(symbol("kb_call_json"));
         activity_ = reinterpret_cast<decltype(activity_)>(symbol("kb_activity_json"));
@@ -138,6 +148,7 @@ private:
     std::filesystem::path path_; ///< Last successfully loaded SDK path.
     bool ready_ = false; ///< All required symbols and versions were checked.
     KbHandle* handle_ = nullptr; ///< Uniquely owned C handle.
+    decltype(&kb_embedded_host_open) embedded_ = nullptr; ///< Optional embedded activity host.
     decltype(&kb_service_open) open_ = nullptr; ///< Service constructor.
     decltype(&kb_call_json) call_ = nullptr; ///< Raw JSON facade.
     decltype(&kb_activity_json) activity_ = nullptr; ///< Activity facade.

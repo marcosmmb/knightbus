@@ -317,8 +317,9 @@ The CLI exposes `lease-grant ID GENERATION PEER TOKEN TTL_MS`,
 `kb_json_version()` reports `KB_JSON_VERSION` (currently 1). The optional
 `kb_call_json(handle, json_version, bytes, length, timeout_ms, &out)` entry point
 parses and presents the same control commands, avoiding a binary management codec
-in every C/C++ consumer. It works on handles from either `kb_service_open` or
-`kb_embedded_open`; host setup remains supported only by an idle-capable service.
+in every C/C++ consumer. All three constructors support JSON commands. Host setup requires
+`kb_service_open` or `kb_embedded_host_open`. The fixed-role `kb_embedded_open`
+constructor accepts only runtime commands.
 It uses the same thread, timeout, authentication and panic-containment rules as
 `kb_call`. It never forwards USB data or starts an extra process.
 
@@ -408,8 +409,18 @@ the owning handle; these operations address the independently-lived Service host
 The optional activity facade (`kb_activity_version() == KB_ACTIVITY_VERSION`,
 currently 1) composes the existing management contract in `knightbus-sdk`.
 It does not introduce a second USB transport or change the daemon wire version.
-Use one dedicated serialized `kb_service_open` handle per activity against an
-idle-capable service. The underlying host must support administration requests. Call
+Use one dedicated serialized handle per activity. An application can connect to
+an existing service with `kb_service_open` or own the host in its own process
+with `kb_embedded_host_open` (C++ `client.open_embedded(library, state)`).
+The latter takes an absolute UTF-8 path to a private application state directory.
+Create its parent first and let the SDK create the leaf. Use a separate directory
+per application profile. The identity and peer enrollment persist across launches.
+The host starts idle, exposes no local control socket, and drains on close.
+The caller has administrative control of this host and must authenticate peers
+before submitting requests. The OS still enforces device permissions and driver
+requirements. Direct capture availability describes a provider, not a permission grant.
+
+Call
 `kb_activity_json(handle, version, json, length, timeout_ms, cancelled, context, &reply)`;
 `timeout_ms` bounds **each** underlying operation, including client-side pacing,
 and must be between 1 and 3000 ms. The IPC budget covers pacing, writing and
