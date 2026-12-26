@@ -21,6 +21,18 @@ int main(int argc, char** argv) {
     assert(argc == 3);
     static_assert(!std::is_copy_constructible_v<knightbus::sdk::client>);
     assert(std::max(1, 2) == 2); // windows.h must not leak min/max macros.
+    static_assert(!std::is_copy_constructible_v<knightbus::sdk::session>);
+    knightbus::sdk::session session;
+    const auto library = std::filesystem::u8path(argv[1]);
+    fails(KB_STATE, [&] { session.devices(); });
+    fails(KB_INVALID, [&] { session.open(library, KB_INVENTORY, "../relative"); });
+    session.open(library, KB_EXPORT, "SdkClient", KB_SERVICE, argv[2]);
+    fails(KB_STATE, [&] { session.devices(); });
+    fails(KB_INVALID, [&] { session.prepare_export({}); });
+    fails(KB_CANCELLED, [&] { session.prepare_export({{1, 2, 3}}, [] { return true; }); });
+    fails(KB_INVALID, [&] { session.start_export("{}", 3337, 3338, {}, {}); });
+    assert(session.close() == KB_OK);
+    assert(session.close() == KB_OK);
     knightbus::sdk::client client;
     fails(KB_UNAVAILABLE, [&] { client.call("{}", 2000); });
     fails(KB_UNAVAILABLE, [&] { client.activity("{}", 2000); });

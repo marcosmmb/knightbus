@@ -2,6 +2,7 @@
 //! explicit release function. See include/knightbus.h for ownership and threading.
 use knightbus_sdk::{
     Client, Embedded, Runtime,
+    activity::application::{self, Application, Mode as Preference, Role},
     config::{Configuration, MAX_CONFIG_BYTES},
     core::*,
     ipc,
@@ -21,6 +22,7 @@ pub struct KbHandle {
     next: u64,
     poisoned: bool,
     activity: knightbus_sdk::activity::Activity,
+    application: Option<Application>,
 }
 enum Mode {
     Embedded { control: Embedded, runtime: Runtime },
@@ -107,6 +109,7 @@ pub unsafe extern "C" fn kb_embedded_open(
             next: 0,
             poisoned: false,
             activity: Default::default(),
+            application: None,
         };
         // SAFETY: The caller supplies aligned writable output storage; null was rejected above.
         unsafe {
@@ -128,7 +131,7 @@ pub unsafe extern "C" fn kb_service_open(
     // SAFETY: Forward the caller's input and output guarantees.
     unsafe {
         open_path(version, path, len, out, |path| {
-            Ok(Mode::Service(knightbus_sdk::connect_local(path)?))
+            Ok((Mode::Service(knightbus_sdk::connect_local(path)?), None))
         })
     }
 }
@@ -146,9 +149,10 @@ pub unsafe extern "C" fn kb_embedded_host_open(
     // SAFETY: Forward the caller's input and output guarantees.
     unsafe {
         open_path(version, path, len, out, |path| {
-            Ok(Mode::Host(knightbus_sdk::service::EmbeddedHost::open(
-                path,
-            )?))
+            Ok((
+                Mode::Host(knightbus_sdk::service::EmbeddedHost::open(path)?),
+                None,
+            ))
         })
     }
 }
@@ -158,7 +162,7 @@ unsafe fn open_path(
     path: *const u8,
     len: usize,
     out: *mut *mut KbHandle,
-    open: impl FnOnce(&Path) -> Result<Mode>,
+    open: impl FnOnce(&Path) -> Result<(Mode, Option<Application>)>,
 ) -> u16 {
     guard(|| {
         if out.is_null() {
@@ -174,8 +178,10 @@ unsafe fn open_path(
         // SAFETY: The caller guarantees the input range; bytes also checks null and length bounds.
         let path = std::str::from_utf8(unsafe { bytes(path, len, MAX_ENDPOINT_PATH_BYTES)? })
             .map_err(|_| Error::Invalid)?;
+        let (mode, application) = open(Path::new(path))?;
         let handle = KbHandle {
-            mode: open(Path::new(path))?,
+            mode,
+            application,
             next: 0,
             poisoned: false,
             activity: Default::default(),
@@ -186,6 +192,59 @@ unsafe fn open_path(
         }
         Ok(())
     })
+}
+/// Open a managed application session. An empty endpoint selects the native default.
+/// # Safety
+/// Both input ranges must be readable for the specified lengths and out writable.
+/// Close the returned handle once after serializing all calls on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_application_open(
+    version: u32,
+    role: u32,
+    preference: u32,
+    profile: *const u8,
+    len: usize,
+    endpoint: *const u8,
+    endpoint_len: usize,
+    out: *mut *mut KbHandle,
+) -> u16 {
+    // SAFETY: open_path validates and borrows the caller-provided profile and output.
+    unsafe {
+        open_path(version, profile, len, out, |profile| {
+            let role = match role {
+                v if v == Role::Inventory as u32 => Role::Inventory,
+                v if v == Role::Export as u32 => Role::Export,
+                v if v == Role::Import as u32 => Role::Import,
+                _ => return Err(Error::Invalid),
+            };
+            let preference = match preference {
+                v if v == Preference::Automatic as u32 => Preference::Automatic,
+                v if v == Preference::Embedded as u32 => Preference::Embedded,
+                v if v == Preference::Service as u32 => Preference::Service,
+                _ => return Err(Error::Invalid),
+            };
+            let endpoint = if endpoint_len == 0 {
+                None
+            } else {
+                let input = bytes(endpoint, endpoint_len, MAX_ENDPOINT_PATH_BYTES)?;
+                Some(Path::new(
+                    std::str::from_utf8(input).map_err(|_| Error::Invalid)?,
+                ))
+            };
+            let (preference, path) = application::resolve(role, preference, profile, endpoint)?;
+            let mode = match preference {
+                Preference::Service => Mode::Service(knightbus_sdk::connect_local(&path)?),
+                Preference::Embedded => {
+                    Mode::Host(knightbus_sdk::service::EmbeddedHost::open(&path)?)
+                }
+                Preference::Automatic => return Err(Error::Internal),
+            };
+            Ok((
+                mode,
+                Some(Application::new(role, preference == Preference::Embedded)),
+            ))
+        })
+    }
 }
 /// Execute one bounded management frame. IDs strictly increase on each handle.
 /// `timeout_ms` replaces the frame's deadline with a negotiated host-clock deadline.
@@ -214,7 +273,7 @@ pub unsafe extern "C" fn kb_call(
     // SAFETY: The ABI caller guarantees a live, aligned object and exclusive access where required.
     let handle = unsafe { &mut *handle };
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        if handle.poisoned {
+        if handle.poisoned || handle.application.is_some() {
             return Err(Error::State);
         }
         // SAFETY: The caller guarantees the input range; bytes also checks null and length bounds.
@@ -288,7 +347,7 @@ pub unsafe extern "C" fn kb_call_json(
     // SAFETY: The caller guarantees a live exclusively borrowed handle.
     let handle = unsafe { &mut *handle };
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        if handle.poisoned {
+        if handle.poisoned || handle.application.is_some() {
             return Err(Error::State);
         }
         if version != knightbus_sdk::json::VERSION {
@@ -356,6 +415,49 @@ pub unsafe extern "C" fn kb_activity_json(
     context: *mut std::ffi::c_void,
     out: *mut *mut KbBuffer,
 ) -> u16 {
+    // SAFETY: Forward the caller's buffer and exclusive handle guarantees.
+    unsafe {
+        run_activity(
+            handle,
+            version,
+            data,
+            len,
+            Some(timeout_ms),
+            cancelled,
+            context,
+            out,
+        )
+    }
+}
+
+/// Execute a managed request using the role's lease and deadline policy.
+/// # Safety
+/// Same exclusive handle, callback and allocation contract as kb_activity_json.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_application_json(
+    handle: *mut KbHandle,
+    version: u32,
+    data: *const u8,
+    len: usize,
+    cancelled: KbCancelled,
+    context: *mut std::ffi::c_void,
+    out: *mut *mut KbBuffer,
+) -> u16 {
+    // SAFETY: Forward the caller's buffer and exclusive handle guarantees.
+    unsafe { run_activity(handle, version, data, len, None, cancelled, context, out) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_activity(
+    handle: *mut KbHandle,
+    version: u32,
+    data: *const u8,
+    len: usize,
+    timeout: Option<u64>,
+    cancelled: KbCancelled,
+    context: *mut std::ffi::c_void,
+    out: *mut *mut KbBuffer,
+) -> u16 {
     if out.is_null() {
         return Error::Invalid as u16;
     }
@@ -372,25 +474,34 @@ pub unsafe extern "C" fn kb_activity_json(
         if handle.poisoned {
             return Err(Error::State);
         }
-        if version != knightbus_sdk::activity::VERSION {
+        let expected = if timeout.is_some() {
+            knightbus_sdk::activity::VERSION
+        } else {
+            application::VERSION
+        };
+        if version != expected {
             return Err(Error::Version);
         }
         // SAFETY: Caller guarantees the input allocation.
-        let request = knightbus_sdk::activity::request(unsafe {
-            bytes(data, len, knightbus_sdk::json::MAX_BYTES)?
-        })?;
+        let input = unsafe { bytes(data, len, knightbus_sdk::json::MAX_BYTES)? };
+        let probe = || {
+            cancelled.is_some_and(|probe| {
+                // SAFETY: Caller guarantees the callback/context lifetime and no unwind.
+                unsafe { probe(context) != 0 }
+            })
+        };
         let mode = &mut handle.mode;
-        let bytes = handle.activity.execute(
-            request,
-            timeout_ms,
-            &mut |command, timeout| mode.activity_request(command, timeout),
-            &|| {
-                cancelled.is_some_and(|probe| {
-                    // SAFETY: Caller guarantees the callback/context lifetime and no unwind.
-                    unsafe { probe(context) != 0 }
-                })
-            },
-        )?;
+        let mut call = |command, timeout| mode.activity_request(command, timeout);
+        let bytes = match (timeout, &mut handle.application) {
+            (Some(timeout), None) => handle.activity.execute(
+                knightbus_sdk::activity::request(input)?,
+                timeout,
+                &mut call,
+                &probe,
+            )?,
+            (None, Some(app)) => app.execute(&mut handle.activity, input, &mut call, &probe)?,
+            _ => return Err(Error::State),
+        };
         // SAFETY: Caller provides aligned writable output storage.
         unsafe {
             *out = Box::into_raw(Box::new(KbBuffer(bytes)));
@@ -487,6 +598,7 @@ mod tests {
         let header = include_str!("../include/knightbus.h");
         for (name, value) in [
             ("KB_ABI_VERSION", ABI_VERSION as usize),
+            ("KB_APPLICATION_VERSION", application::VERSION as usize),
             ("KB_JSON_VERSION", knightbus_sdk::json::VERSION as usize),
             (
                 "KB_ACTIVITY_VERSION",
@@ -584,6 +696,63 @@ mod tests {
     }
 
     // A temporary application identity must not leave entries in the user's Keychain.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn managed_inventory_rejects_activity_and_never_uses_a_service() {
+        let root = std::env::temp_dir().join(format!(
+            "kb-application-{}",
+            knightbus_transport::security::epoch().unwrap()
+        ));
+        let path = root.to_str().unwrap();
+        let mut handle = std::ptr::null_mut();
+        let mut output = std::ptr::null_mut();
+        let poll = br#"{"operation":"poll"}"#;
+        // SAFETY: Live byte ranges and aligned outputs. Each open is closed once.
+        unsafe {
+            assert_eq!(
+                kb_application_open(
+                    ABI_VERSION,
+                    Role::Inventory as u32,
+                    Preference::Automatic as u32,
+                    path.as_ptr(),
+                    path.len(),
+                    std::ptr::null(),
+                    0,
+                    &mut handle
+                ),
+                0
+            );
+            assert!(matches!((*handle).mode, Mode::Host(_)));
+            assert_eq!(
+                kb_application_json(
+                    handle,
+                    application::VERSION,
+                    poll.as_ptr(),
+                    poll.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut output
+                ),
+                Error::State as u16
+            );
+            assert!(output.is_null());
+            assert_eq!(
+                kb_call_json(
+                    handle,
+                    kb_json_version(),
+                    poll.as_ptr(),
+                    poll.len(),
+                    3000,
+                    &mut output
+                ),
+                Error::State as u16
+            );
+            assert_eq!(kb_close(handle), 0);
+        }
+        assert!(root.join("KnightBus").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn embedded_host_closes_live_import_and_reopens_idle() {

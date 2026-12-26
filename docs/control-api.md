@@ -404,6 +404,50 @@ expiry and retain the same token after an ambiguous response. Pairing remains
 persistent and grants no device permission. Embedded hosts are already scoped to
 the owning handle; these operations address the independently-lived Service host.
 
+## Managed application sessions
+
+Use `knightbus::sdk::session` from `knightbus.hpp` to share devices for the
+lifetime of an authenticated application connection. Pass an absolute library
+path and either an absolute application profile directory or a simple app
+name to `open`. The SDK creates a private `KnightBus` directory beneath the
+profile for in-process state. A service uses its own existing identity.
+
+With `KB_AUTOMATIC`, inventory runs in process. A standard Windows process
+uses the local service for forwarding. A non-root macOS process uses it for
+import and for export without the device-access entitlement. Direct macOS
+capture requests permission for the selected USB instances. Linux uses
+local USB permissions and prefers an existing per-user service for import
+when the process cannot open the vhci attach attribute for writing.
+`KB_EMBEDDED` and `KB_SERVICE` explicitly choose a host. An optional endpoint
+overrides only the service address. No mode installs drivers, elevates the
+app or retries denied operations with different privileges.
+
+1. Open `KB_INVENTORY` and use `devices()` and `can_forward(registry)` to
+   populate a picker. Close the session after discovery.
+2. Open `KB_EXPORT`. Pass user selections to `prepare_export` and send the
+   returned public identity through the application's authenticated channel.
+   The SDK rejects storage, checks each selected model and verifies its
+   generation again after the exchange.
+3. On the other machine, open `KB_IMPORT` and call `begin_import` with the
+   authenticated exporter's identity, numeric address and agreed ports.
+   Return the resulting identity over the same authenticated channel. Call
+   `run_import` on a worker with a cancellation predicate that also checks
+   continuing authorization. The optional observer receives changed arrays
+   of state and error fields without certificates or device identifiers.
+4. Pass the authenticated reply and agreed ports to `start_export`. Its
+   cancellation predicate and failure callback run on the SDK worker and
+   must stay valid until `close` returns. Never reenter the session from a
+   callback. Close on disconnect. Destruction also joins and releases.
+
+C callers can open the same sessions with `kb_application_open` and issue
+`kb_application_json` requests with `KB_APPLICATION_VERSION`. The operation
+field selects `devices`, `inspect` (decimal registry string), `prepare`
+(devices as in begin_export), `begin` (peer, numeric IP address string,
+numeric usb and control ports), or `poll`. Responses are respectively an
+array, a boolean, a public identity, a public identity and a status array.
+C callers drive poll every two seconds and consume the handle with
+`kb_close`. Only the C++ session schedules renewal automatically.
+
 ## Application activities
 
 The optional activity facade (`kb_activity_version() == KB_ACTIVITY_VERSION`,

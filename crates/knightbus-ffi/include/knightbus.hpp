@@ -1,11 +1,15 @@
 /**
  * @file knightbus.hpp
  * @brief Optional C++17 runtime loader and owning client for the KnightBus C ABI.
- * JSON encoding and application authentication remain the caller's responsibility.
+ * The application authenticates peers before passing them to the SDK.
  * Copyright (c) 2026 KnightBus contributors. SPDX-License-Identifier: MIT
  */
 #pragma once
 #include "knightbus.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <vector>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -80,6 +84,8 @@ public:
         auto abi = reinterpret_cast<decltype(&kb_abi_version)>(symbol("kb_abi_version"));
         auto json = reinterpret_cast<decltype(&kb_json_version)>(symbol("kb_json_version"));
         auto activity = reinterpret_cast<decltype(&kb_activity_version)>(symbol("kb_activity_version"));
+        application_ = reinterpret_cast<decltype(application_)>(symbol("kb_application_open"));
+        execute_ = reinterpret_cast<decltype(execute_)>(symbol("kb_application_json"));
         embedded_ = reinterpret_cast<decltype(embedded_)>(symbol("kb_embedded_host_open"));
         open_ = reinterpret_cast<decltype(open_)>(symbol("kb_service_open"));
         call_ = reinterpret_cast<decltype(call_)>(symbol("kb_call_json"));
@@ -123,17 +129,20 @@ public:
     std::string activity(const std::string& json, uint64_t timeout_ms, const std::function<bool()>& cancelled = {}) {
         if (!handle_) { throw error(KB_UNAVAILABLE); }
         KbBuffer* buffer = nullptr;
-        auto probe = [](void* context) noexcept -> uint8_t {
-            try {
-                const auto& callback = *static_cast<const std::function<bool()>*>(context);
-                return callback && callback();
-            } catch (...) { return 1; }
-        };
         auto code = activity_(handle_, KB_ACTIVITY_VERSION, bytes(json), json.size(), timeout_ms,
             probe, const_cast<std::function<bool()>*>(&cancelled), &buffer);
         return response(code, buffer);
     }
 private:
+    friend class session;
+    decltype(&kb_application_open) application_ = nullptr;
+    decltype(&kb_application_json) execute_ = nullptr;
+    static uint8_t probe(void* context) noexcept {
+        try {
+            const auto& callback = *static_cast<const std::function<bool()>*>(context);
+            return callback && callback();
+        } catch (...) { return 1; }
+    }
     /** @brief Expose a borrowed UTF-8 byte range for the duration of a C call. */
     static const uint8_t* bytes(const std::string& text) { return reinterpret_cast<const uint8_t*>(text.data()); }
     /** @brief Translate stable C errors to an owned C++ exception. */
@@ -157,5 +166,173 @@ private:
     decltype(&kb_buffer_data) data_ = nullptr; ///< Borrowed response bytes.
     decltype(&kb_buffer_len) size_ = nullptr; ///< Response bound.
     decltype(&kb_buffer_free) free_ = nullptr; ///< Response destructor.
+};
+
+/** @brief A user choice from devices(). Registry identifiers are never saved as consent. */
+struct selection {
+    uint64_t id;
+    uint16_t vendor;
+    uint16_t product;
+};
+
+/**
+ * @brief One managed application session. Serialize calls on the owning thread.
+ * Export callbacks run on the SDK worker until close returns. They must be
+ * thread-safe and must not reenter the session. Import runs on the caller's
+ * worker so that no attachments start before the authenticated reply is sent.
+ */
+class session {
+public:
+    using cancellation = std::function<bool()>;
+    using failure = std::function<void(uint16_t)>;
+    using observation = std::function<void(const std::string&)>;
+
+    session() = default;
+    session(const session&) = delete;
+    session& operator=(const session&) = delete;
+    ~session() { close(); }
+
+    /** @brief Open using an absolute SDK path and an application directory or name. */
+    void open(const std::filesystem::path& path, KbRole role, const std::filesystem::path& profile,
+              KbMode mode = KB_AUTOMATIC, const std::string& endpoint = {}) {
+        client::check(close());
+        role_ = role;
+        loader_.load(path);
+        if (!loader_.application_ || !loader_.execute_) { throw error(KB_VERSION); }
+        const auto utf8 = profile.u8string();
+        client::check(loader_.application_(KB_ABI_VERSION, role, mode,
+            reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size(),
+            client::bytes(endpoint), endpoint.size(), &loader_.handle_));
+    }
+
+    /** @brief Stop renewal and release the session, including after partial setup. */
+    uint16_t close() noexcept {
+        stopping_ = true;
+        if (worker_.joinable()) { worker_.join(); }
+        stopping_ = false;
+        return loader_.close();
+    }
+
+    /** @brief Validate public identity syntax without granting access. */
+    bool valid_identity(const std::string& value) const { return loader_.valid_identity(value); }
+    /** @brief Return a JSON array of local devices for display. */
+    std::string devices() { require(KB_INVENTORY); return execute(R"({"operation":"devices"})"); }
+    /** @brief Check the current device instance against SDK forwarding policy. */
+    bool can_forward(uint64_t registry) {
+        require(KB_INVENTORY);
+        return execute(R"({"operation":"inspect","registry":")" + std::to_string(registry) + R"("})") == "true";
+    }
+
+    /** @brief Verify all selections and obtain consent before requesting a peer identity. */
+    std::string prepare_export(const std::vector<selection>& devices, const cancellation& cancelled = {}) {
+        require(KB_EXPORT);
+        if (devices.empty() || devices.size() > KB_MAX_ACTIVITY_DEVICES) { throw error(KB_INVALID); }
+        std::string request = R"({"operation":"prepare","devices":[)";
+        for (const auto& d : devices) {
+            if (request.back() != '[') { request += ','; }
+            request += R"({"id":")" + std::to_string(d.id) + R"(","vendor":)" + std::to_string(d.vendor)
+                + R"(,"product":)" + std::to_string(d.product) + "}";
+        }
+        return execute(request + "]}", cancelled);
+    }
+
+    /** @brief Grant the authenticated peer access and renew until close or cancellation. */
+    void start_export(const std::string& peer, uint16_t usb, uint16_t control,
+                      cancellation cancelled, failure failed) {
+        require(KB_EXPORT);
+        begin(peer, "0.0.0.0", usb, control, cancelled);
+        try {
+            worker_ = std::thread([this, cancelled = std::move(cancelled), failed = std::move(failed)] {
+                uint16_t code = KB_OK;
+                try {
+                    maintain(cancelled, {});
+                } catch (const error& e) { code = e.code; }
+                catch (...) { code = KB_INTERNAL; }
+                const auto cleanup = loader_.close();
+                if (code == KB_OK || code == KB_CANCELLED) { code = cleanup; }
+                if (code && failed) {
+                    try { failed(code); } catch (...) { /* No exception may escape the worker. */ }
+                }
+            });
+        } catch (...) {
+            close();
+            throw error(KB_UNAVAILABLE);
+        }
+    }
+
+    /** @brief Reserve an importer for a numeric, authenticated stream peer. Return our identity. */
+    std::string begin_import(const std::string& peer, const std::string& address,
+                             uint16_t usb, uint16_t control, const cancellation& cancelled) {
+        require(KB_IMPORT);
+        return begin(peer, address, usb, control, cancelled);
+    }
+
+    /** @brief Discover, attach and renew until revoked. Report only changed, redacted status. */
+    void run_import(const cancellation& cancelled, const observation& changed = {}) {
+        require(KB_IMPORT);
+        if (!cancelled) { throw error(KB_STATE); }
+        try {
+            maintain(cancelled, changed);
+        } catch (const error& e) {
+            client::check(close());
+            if (e.code != KB_CANCELLED) { throw; }
+            return;
+        } catch (...) {
+            close();
+            throw;
+        }
+        client::check(close());
+    }
+
+private:
+    static constexpr auto poll_interval = std::chrono::seconds(2);
+    static constexpr auto cancellation_interval = std::chrono::milliseconds(100);
+
+    void require(KbRole role) const {
+        if (role != role_ || worker_.joinable() || !loader_.handle_) { throw error(KB_STATE); }
+    }
+
+    void maintain(const cancellation& cancelled, const observation& changed) {
+        const cancellation done = [&] { return stopping_ || (cancelled && cancelled()); };
+        std::string previous = "[]";
+        while (!done()) {
+            auto status = execute(R"({"operation":"poll"})", done);
+            if (changed && status != previous) {
+                changed(status);
+                previous = std::move(status);
+            }
+            const auto next = std::chrono::steady_clock::now() + poll_interval;
+            while (std::chrono::steady_clock::now() < next) {
+                if (done()) { return; }
+                std::this_thread::sleep_for(cancellation_interval);
+            }
+        }
+    }
+
+    std::string begin(const std::string& peer, const std::string& address, uint16_t usb,
+                      uint16_t control, const cancellation& cancelled) {
+        // Only a fully decoded identity and literal IP characters enter the envelope.
+        if (!valid_identity(peer) || address.size() > max_address_length ||
+            address.find_first_not_of("0123456789abcdefABCDEF:.") != std::string::npos) {
+            throw error(KB_INVALID);
+        }
+        return execute(R"({"operation":"begin","peer":)" + peer + R"(,"address":")" + address
+            + R"(","usb":)" + std::to_string(usb) + R"(,"control":)" + std::to_string(control) + "}", cancelled);
+    }
+
+    std::string execute(const std::string& input, const cancellation& cancelled = {}) {
+        if (!loader_.handle_) { throw error(KB_STATE); }
+        KbBuffer* buffer = nullptr;
+        auto code = loader_.execute_(loader_.handle_, KB_APPLICATION_VERSION, client::bytes(input), input.size(),
+            client::probe, const_cast<cancellation*>(&cancelled), &buffer);
+        return loader_.response(code, buffer);
+    }
+
+    // Longest IPv6 literal with an embedded dotted IPv4 address.
+    static constexpr size_t max_address_length = sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255") - 1;
+    KbRole role_ = KB_INVENTORY;
+    client loader_;
+    std::atomic<bool> stopping_{false};
+    std::thread worker_;
 };
 } // namespace knightbus::sdk

@@ -81,6 +81,19 @@ KB_API uint16_t kb_identity_validate(const uint8_t *json, size_t len);
 KB_API uint16_t kb_activity_json(KbHandle *, uint32_t activity_version,
                                  const uint8_t *json, size_t len, uint64_t timeout_ms,
                                  KbCancelled cancelled, void *context, KbBuffer **out);
+/* Managed application sessions. Supply an absolute application data directory
+ * or a single application name. The SDK creates its private KnightBus subdirectory.
+ * An optional endpoint overrides only the service address. An automatic host
+ * choice is final. Use only kb_application_json and kb_close with this handle.
+ * Borrowed inputs and synchronous cancellation follow kb_activity_json. */
+#define KB_APPLICATION_VERSION 1u
+typedef enum KbRole { KB_INVENTORY = 0, KB_EXPORT = 1, KB_IMPORT = 2 } KbRole;
+typedef enum KbMode { KB_AUTOMATIC = 0, KB_EMBEDDED = 1, KB_SERVICE = 2 } KbMode;
+KB_API uint16_t kb_application_open(uint32_t abi, uint32_t role, uint32_t mode,
+                                    const uint8_t *profile, size_t len,
+                                    const uint8_t *endpoint, size_t endpoint_len, KbHandle **out);
+KB_API uint16_t kb_application_json(KbHandle *, uint32_t version, const uint8_t *json,
+                                    size_t len, KbCancelled cancelled, void *context, KbBuffer **out);
 KB_API const uint8_t *kb_buffer_data(const KbBuffer *);
 KB_API size_t kb_buffer_len(const KbBuffer *);
 KB_API void kb_buffer_free(KbBuffer *);

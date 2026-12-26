@@ -1,4 +1,5 @@
 //! Native provider selection. Shared hosting depends on contracts, not OS APIs.
+pub mod application;
 use knightbus_core::platform::{ExporterProvider, ImporterProvider};
 
 #[cfg(target_os = "macos")]
