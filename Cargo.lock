@@ -388,14 +388,14 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "knightbus"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-sdk",
 ]
 
 [[package]]
 name = "knightbus-broker"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-ipc",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-core"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-ipc",
  "knightbus-usb",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-ffi"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-sdk",
  "knightbus-transport",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-host-mode-parity"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-ffi",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-ipc"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "interprocess",
  "knightbus-core",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-linux-exporter"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-usb",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-linux-importer"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "getrandom 0.2.17",
  "knightbus-core",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-macos-exporter"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "block2",
  "knightbus-core",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-macos-importer"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "cc",
  "knightbus-core",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-native-linux-test"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-linux-importer",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-native-macos-test"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-macos-importer",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-native-windows-test"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-platform",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-platform"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-linux-exporter",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-sdk"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-broker",
  "knightbus-core",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-transport"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-ipc",
@@ -566,15 +566,15 @@ dependencies = [
 
 [[package]]
 name = "knightbus-usb"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 
 [[package]]
 name = "knightbus-usbip"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 
 [[package]]
 name = "knightbus-windows-exporter"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-usb",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "knightbus-windows-importer"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "knightbus-core",
  "knightbus-ipc",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "knightbusd"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "ctrlc",
  "knightbus-broker",
