@@ -287,10 +287,10 @@ impl Application {
                 self.selected = None;
                 activity.prepared = None;
                 let checked = preflight(Some(&devices), storage_registry.as_deref(), &mut ctx)?;
-                if let Some(registry) = &storage_registry {
-                    if !native::storage_candidate(crate::config::number(registry)?) {
-                        return Err(Error::Unsupported);
-                    }
+                if let Some(registry) = &storage_registry
+                    && !native::storage_candidate(crate::config::number(registry)?)
+                {
+                    return Err(Error::Unsupported);
                 }
                 if self.direct {
                     for device in &checked.physical {
