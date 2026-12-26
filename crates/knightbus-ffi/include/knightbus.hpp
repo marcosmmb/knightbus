@@ -8,6 +8,8 @@
 #include "knightbus.h"
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <limits>
 #include <thread>
 #include <vector>
 #include <filesystem>
@@ -84,6 +86,8 @@ public:
         auto abi = reinterpret_cast<decltype(&kb_abi_version)>(symbol("kb_abi_version"));
         auto json = reinterpret_cast<decltype(&kb_json_version)>(symbol("kb_json_version"));
         auto activity = reinterpret_cast<decltype(&kb_activity_version)>(symbol("kb_activity_version"));
+        inventory_ = reinterpret_cast<decltype(inventory_)>(symbol("kb_application_inventory"));
+        poll_ = reinterpret_cast<decltype(poll_)>(symbol("kb_application_poll"));
         application_ = reinterpret_cast<decltype(application_)>(symbol("kb_application_open"));
         execute_ = reinterpret_cast<decltype(execute_)>(symbol("kb_application_json"));
         embedded_ = reinterpret_cast<decltype(embedded_)>(symbol("kb_embedded_host_open"));
@@ -135,6 +139,8 @@ public:
     }
 private:
     friend class session;
+    decltype(&kb_application_inventory) inventory_ = nullptr;
+    decltype(&kb_application_poll) poll_ = nullptr;
     decltype(&kb_application_open) application_ = nullptr;
     decltype(&kb_application_json) execute_ = nullptr;
     static uint8_t probe(void* context) noexcept {
@@ -173,6 +179,27 @@ struct selection {
     uint64_t id;
     uint16_t vendor;
     uint16_t product;
+
+    /** @brief Decode a saved decimal ID and reject truncated or invalid model fields. */
+    static selection saved(const std::string& text, int vendor, int product) {
+        constexpr auto limit = (std::numeric_limits<uint16_t>::max)();
+        uint64_t id = 0;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, id);
+        if (result.ec != std::errc{} || result.ptr != end || std::to_string(id) != text ||
+            vendor < 0 || vendor > limit || product < 0 || product > limit) {
+            throw error(KB_INVALID);
+        }
+        return {id, static_cast<uint16_t>(vendor), static_cast<uint16_t>(product)};
+    }
+};
+
+/** @brief Display data for one physical instance. Only the selection is persistent. */
+struct device {
+    selection model;
+    uint64_t registry;
+    std::string name;
+    bool selectable;
 };
 
 /**
@@ -185,6 +212,9 @@ class session {
 public:
     using cancellation = std::function<bool()>;
     using failure = std::function<void(uint16_t)>;
+    using exchange = std::function<std::string(const std::string&)>;
+    using publish = std::function<bool(const std::string&)>;
+    using device_event = std::function<void(KbStatus)>;
     using observation = std::function<void(const std::string&)>;
 
     session() = default;
@@ -215,6 +245,71 @@ public:
 
     /** @brief Validate public identity syntax without granting access. */
     bool valid_identity(const std::string& value) const { return loader_.valid_identity(value); }
+    /** @brief True until the owner joins the export worker by calling close(). */
+    bool exporting() const noexcept { return worker_.joinable(); }
+    /** @brief True when the same inventory can be refreshed without reopening. */
+    bool discovering() const noexcept { return role_ == KB_INVENTORY && loader_.handle_; }
+
+    /** @brief List inspected devices. Results are cached only for the same live instance. */
+    std::vector<device> inventory() {
+        require(KB_INVENTORY);
+        if (!loader_.inventory_) { throw error(KB_VERSION); }
+        std::vector<device> result;
+        const auto collect = [](void* context, uint64_t id, uint64_t registry, uint16_t vendor, uint16_t product,
+                                const uint8_t* name, size_t length, uint8_t selectable) noexcept -> uint8_t {
+            try {
+                static_cast<std::vector<device>*>(context)->push_back({
+                    {id, vendor, product}, registry,
+                    std::string(reinterpret_cast<const char*>(name), length), selectable != 0});
+                return 0;
+            } catch (...) { return 1; }
+        };
+        client::check(loader_.inventory_(loader_.handle_, collect, &result));
+        return result;
+    }
+
+    /**
+     * @brief Prepare, exchange public identities over the caller's trusted channel and share.
+     * Only the cancellation and failure callbacks are retained after setup.
+     */
+    void share(const std::vector<selection>& devices, uint16_t usb, uint16_t control,
+               const exchange& authenticate, const cancellation& cancelled, failure failed) {
+        require(KB_EXPORT);
+        try {
+            if (!authenticate || !cancelled || !usb || !control) { throw error(KB_INVALID); }
+            if (cancelled()) { throw error(KB_CANCELLED); }
+            const auto local = prepare_export(devices, cancelled);
+            if (cancelled()) { throw error(KB_CANCELLED); }
+            const auto peer = authenticate(local);
+            if (cancelled()) { throw error(KB_CANCELLED); }
+            start_export(peer, usb, control, cancelled, std::move(failed));
+        } catch (...) {
+            close();
+            throw;
+        }
+    }
+
+    /**
+     * @brief Serve a paired peer until cancellation. Only start attaching after
+     * the caller successfully publishes the local identity. No callback is retained.
+     * A device event reports KB_OK for attachment or a nonfatal SDK error.
+     */
+    void serve(const std::string& peer, const std::string& address, uint16_t usb, uint16_t control,
+               const publish& ready, const cancellation& cancelled, const device_event& event = {}) {
+        require(KB_IMPORT);
+        try {
+            if (!loader_.poll_) { throw error(KB_VERSION); }
+            if (!ready || !cancelled) { throw error(KB_INVALID); }
+            const auto local = begin_import(peer, address, usb, control, cancelled);
+            if (cancelled()) { throw error(KB_CANCELLED); }
+            if (ready(local)) { maintain(cancelled, {}, event); }
+        } catch (...) {
+            close();
+            throw;
+        }
+        client::check(close());
+    }
+
     /** @brief Return a JSON array of local devices for display. */
     std::string devices() { require(KB_INVENTORY); return execute(R"({"operation":"devices"})"); }
     /** @brief Check the current device instance against SDK forwarding policy. */
@@ -292,14 +387,35 @@ private:
         if (role != role_ || worker_.joinable() || !loader_.handle_) { throw error(KB_STATE); }
     }
 
-    void maintain(const cancellation& cancelled, const observation& changed) {
+    void maintain(const cancellation& cancelled, const observation& changed, const device_event& event = {}) {
         const cancellation done = [&] { return stopping_ || (cancelled && cancelled()); };
         std::string previous = "[]";
         while (!done()) {
-            auto status = execute(R"({"operation":"poll"})", done);
-            if (changed && status != previous) {
-                changed(status);
-                previous = std::move(status);
+            if (event) {
+                struct callbacks {
+                    const cancellation& done;
+                    const device_event& notify;
+                    bool failed;
+                } state{done, event, false};
+                const auto probe = [](void* ptr) noexcept -> uint8_t {
+                    try { return static_cast<callbacks*>(ptr)->done(); }
+                    catch (...) { return 1; }
+                };
+                const auto report = [](void* ptr, uint16_t code) noexcept {
+                    auto& cb = *static_cast<callbacks*>(ptr);
+                    try { cb.notify(static_cast<KbStatus>(code)); }
+                    catch (...) { cb.failed = true; }
+                };
+                const auto code = loader_.poll_(loader_.handle_, probe, report, &state);
+                if (state.failed) { throw error(KB_INTERNAL); }
+                if (code == KB_CANCELLED) { return; }
+                client::check(code);
+            } else {
+                auto status = execute(R"({"operation":"poll"})", done);
+                if (changed && status != previous) {
+                    changed(status);
+                    previous = std::move(status);
+                }
             }
             const auto next = std::chrono::steady_clock::now() + poll_interval;
             while (std::chrono::steady_clock::now() < next) {

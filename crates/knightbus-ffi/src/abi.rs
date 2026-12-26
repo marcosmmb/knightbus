@@ -516,6 +516,108 @@ unsafe fn run_activity(
         }
     }
 }
+/// Borrow one inspected device and its UTF-8 display name during enumeration.
+pub type KbDeviceVisitor =
+    unsafe extern "C" fn(*mut std::ffi::c_void, u64, u64, u16, u16, *const u8, usize, u8) -> u8;
+/// Report one attachment or device diagnostic without exposing identity data.
+pub type KbDeviceEvent = unsafe extern "C" fn(*mut std::ffi::c_void, u16);
+
+fn managed(
+    handle: &mut KbHandle,
+    run: impl FnOnce(&mut Application, &mut Mode, &mut knightbus_sdk::activity::Activity) -> Result<()>,
+) -> u16 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.poisoned {
+            return Err(Error::State);
+        }
+        let app = handle.application.as_mut().ok_or(Error::State)?;
+        run(app, &mut handle.mode, &mut handle.activity)
+    }));
+    match result {
+        Ok(result) => result.map_or_else(|e| e as u16, |()| 0),
+        Err(_) => {
+            handle.poisoned = true;
+            Error::Internal as u16
+        }
+    }
+}
+
+/// Enumerate inspected devices without claiming any of them.
+/// # Safety
+/// Exclusively borrow a live handle. The synchronous visitor must not retain
+/// the name, reenter the handle or unwind. Context must outlive the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_application_inventory(
+    handle: *mut KbHandle,
+    visit: Option<KbDeviceVisitor>,
+    context: *mut std::ffi::c_void,
+) -> u16 {
+    // SAFETY: Caller guarantees exclusive access to a live handle when non-null.
+    let (Some(handle), Some(visit)) = ((unsafe { handle.as_mut() }), visit) else {
+        return Error::Invalid as u16;
+    };
+    managed(handle, |app, mode, _| {
+        for entry in app.inventory(&mut |c, t| mode.activity_request(c, t))? {
+            let d = entry.device;
+            let name = d.name.as_deref().unwrap_or_default();
+            let id = knightbus_sdk::config::number(&d.id)?;
+            let registry = knightbus_sdk::config::number(&d.registry)?;
+            // SAFETY: The borrowed name lives through this synchronous callback.
+            if unsafe {
+                visit(
+                    context,
+                    id,
+                    registry,
+                    d.vendor,
+                    d.product,
+                    name.as_ptr(),
+                    name.len(),
+                    entry.selectable.into(),
+                )
+            } != 0
+            {
+                return Err(Error::Cancelled);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Maintain the session and deliver attachment and error transitions.
+/// # Safety
+/// The handle is exclusively borrowed. Callbacks and context must remain live
+/// throughout the call and must not unwind or reenter the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kb_application_poll(
+    handle: *mut KbHandle,
+    cancelled: KbCancelled,
+    event: Option<KbDeviceEvent>,
+    context: *mut std::ffi::c_void,
+) -> u16 {
+    // SAFETY: Caller guarantees exclusive access to a live handle when non-null.
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return Error::Invalid as u16;
+    };
+    managed(handle, |app, mode, activity| {
+        let updates = app.poll(activity, &mut |c, t| mode.activity_request(c, t), &|| {
+            cancelled.is_some_and(|probe| {
+                // SAFETY: The caller guarantees a synchronous, non-unwinding callback.
+                unsafe { probe(context) != 0 }
+            })
+        })?;
+        if let Some(event) = event {
+            for update in updates {
+                let status = match update {
+                    application::DeviceEvent::Attached => 0,
+                    application::DeviceEvent::Failed(code) => code,
+                };
+                // SAFETY: Neither callback nor context escapes this call.
+                unsafe { event(context, status) };
+            }
+        }
+        Ok(())
+    })
+}
 /// Borrow immutable response bytes; NULL is returned for a NULL buffer.
 /// # Safety
 /// The buffer must be live. Returned bytes expire at kb_buffer_free.
@@ -682,6 +784,21 @@ mod tests {
         assert_eq!(unsafe { kb_close(std::ptr::null_mut()) }, 0);
         // SAFETY: The test owns the input slices and live handles; null cases are explicitly supported by the ABI.
         assert_eq!(unsafe { kb_buffer_len(std::ptr::null()) }, 0);
+    }
+    #[test]
+    fn typed_visitors_reject_null_handles() {
+        // SAFETY: Null inputs are explicitly rejected without invoking any visitor.
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                kb_application_inventory(null, None, std::ptr::null_mut()),
+                Error::Invalid as u16
+            );
+            assert_eq!(
+                kb_application_poll(null, None, None, std::ptr::null_mut()),
+                Error::Invalid as u16
+            );
+        }
     }
     #[cfg(windows)]
     #[test]

@@ -955,6 +955,94 @@ mod tests {
         }
     }
     #[test]
+    fn picker_cache_expires_on_replacement_disappearance_and_explicit_checks() {
+        use application::{Application, Role};
+        let mut fake = Fake::default();
+        let mut app = Application::new(Role::Inventory, true);
+        let refresh = |app: &mut Application, fake: &mut Fake| {
+            app.inventory(&mut |c, t| fake.call(c, t))
+                .map(|rows| rows.into_iter().map(|r| r.selectable).collect::<Vec<_>>())
+        };
+        assert_eq!(refresh(&mut app, &mut fake).unwrap(), [true]);
+        assert_eq!(refresh(&mut app, &mut fake).unwrap(), [true]);
+        assert_eq!(fake.count("inspect"), 1);
+        fake.storage = true;
+        fake.physical[0].registry = "2".into();
+        assert_eq!(refresh(&mut app, &mut fake).unwrap(), [false]);
+        fake.physical.clear();
+        assert!(refresh(&mut app, &mut fake).unwrap().is_empty());
+        fake.physical.push(physical(1));
+        assert_eq!(refresh(&mut app, &mut fake).unwrap(), [false]);
+        assert_eq!(fake.count("inspect"), 3);
+        fake.storage = false;
+        assert_eq!(
+            app.execute(
+                &mut Activity::default(),
+                br#"{"operation":"inspect","registry":"1"}"#,
+                &mut |c, t| fake.call(c, t),
+                &|| false
+            )
+            .unwrap(),
+            b"true"
+        );
+        assert_eq!(refresh(&mut app, &mut fake).unwrap(), [true]);
+        assert_eq!(fake.count("lease_grant"), 0);
+    }
+
+    #[test]
+    fn picker_retries_transient_failures_and_propagates_host_errors() {
+        use application::{Application, Role};
+        for error in [
+            Error::Denied,
+            Error::NotFound,
+            Error::State,
+            Error::Unsupported,
+            Error::Unavailable,
+        ] {
+            let mut app = Application::new(Role::Inventory, true);
+            let mut fake = Fake::default();
+            let result = app.inventory(&mut |c, t| {
+                if operation(&c) == "inspect" {
+                    Err(error)
+                } else {
+                    fake.call(c, t)
+                }
+            });
+            if error == Error::Unavailable {
+                assert!(matches!(result, Err(Error::Unavailable)));
+            } else {
+                assert!(!result.unwrap()[0].selectable);
+            }
+            assert!(app.inventory(&mut |c, t| fake.call(c, t)).unwrap()[0].selectable);
+        }
+    }
+
+    #[test]
+    fn managed_poll_reports_only_new_attachments_and_changed_errors() {
+        use application::{Application, Role};
+        let mut app = Application::new(Role::Import, false);
+        let mut activity = Activity::default();
+        let mut fake = Fake {
+            devices: vec![device(1)],
+            ..Default::default()
+        };
+        fake.run(&mut activity, import()).unwrap();
+        let mut poll = |fake: &mut Fake| {
+            app.poll(&mut activity, &mut |c, t| fake.call(c, t), &|| false)
+                .unwrap()
+        };
+        assert_eq!(poll(&mut fake), [application::DeviceEvent::Attached]);
+        assert!(poll(&mut fake).is_empty());
+        fake.session_error = Some(Error::Denied);
+        assert_eq!(
+            poll(&mut fake),
+            [application::DeviceEvent::Failed(Error::Denied as u16)]
+        );
+        assert!(poll(&mut fake).is_empty());
+        fake.run(&mut activity, Request::Stop {}).unwrap();
+    }
+
+    #[test]
     fn managed_export_checks_consent_and_generation_before_pairing() {
         use application::{Application, Role};
         let prepare =

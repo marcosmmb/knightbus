@@ -422,22 +422,32 @@ when the process cannot open the vhci attach attribute for writing.
 overrides only the service address. No mode installs drivers, elevates the
 app or retries denied operations with different privileges.
 
-1. Open `KB_INVENTORY` and use `devices()` and `can_forward(registry)` to
-   populate a picker. Close the session after discovery.
-2. Open `KB_EXPORT`. Pass user selections to `prepare_export` and send the
-   returned public identity through the application's authenticated channel.
-   The SDK rejects storage, checks each selected model and verifies its
-   generation again after the exchange.
-3. On the other machine, open `KB_IMPORT` and call `begin_import` with the
-   authenticated exporter's identity, numeric address and agreed ports.
-   Return the resulting identity over the same authenticated channel. Call
-   `run_import` on a worker with a cancellation predicate that also checks
-   continuing authorization. The optional observer receives changed arrays
-   of state and error fields without certificates or device identifiers.
-4. Pass the authenticated reply and agreed ports to `start_export`. Its
-   cancellation predicate and failure callback run on the SDK worker and
-   must stay valid until `close` returns. Never reenter the session from a
-   callback. Close on disconnect. Destruction also joins and releases.
+1. Open `KB_INVENTORY` and use `inventory()` to populate the picker. The
+   SDK caches inspection results for up to 30 seconds per connected instance.
+   Use `can_forward(registry)` to recheck an explicit choice. Only save the
+   model and stable selector. Restore them with `selection::saved`.
+2. Open `KB_EXPORT` and call `share` with those selections, the agreed USB
+   and control ports, an identity exchange function, a cancellation predicate
+   and a failure handler. The SDK rejects storage, checks the selected devices
+   before exchange and verifies them again before pairing. The exchange function
+   sends the public identity over your authenticated channel and returns the
+   authenticated peer's public identity. Both identities are JSON objects.
+3. On the other machine, open `KB_IMPORT` and call `serve` on a worker with
+   the authenticated identity, the actual peer IP address and agreed ports.
+   Publish the local identity through the reply callback. Return false if the
+   response cannot be delivered. Attachments start only after success. The
+   cancellation predicate must also check continuing authorization. The optional
+   device event callback receives `KB_OK` for a new attachment or an error code
+   for a changed device diagnostic.
+4. Close on disconnect. Export cancellation and failure callbacks can run
+   on the SDK worker and must stay valid until `close` returns. Other callbacks
+   are synchronous. Never reenter the session from a callback. Destruction joins
+   the worker and releases the session.
+
+For separate setup steps use `prepare_export` and `start_export`, or
+`begin_import` and `run_import`. C callers can read the same inspected inventory
+with `kb_application_inventory` and supply a device event visitor to
+`kb_application_poll`. Visitor arguments are borrowed during the call only.
 
 C callers can open the same sessions with `kb_application_open` and issue
 `kb_application_json` requests with `KB_APPLICATION_VERSION`. The operation
