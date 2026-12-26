@@ -75,8 +75,12 @@ enum Operation {
     Inspect {
         registry: String,
     },
+    InspectStorage {
+        registry: String,
+    },
     Prepare {
         devices: Vec<Selection>,
+        storage_registry: Option<String>,
     },
     Begin {
         peer: Identity,
@@ -269,12 +273,25 @@ impl Application {
                 self.inspections.retain(|(_, id), _| *id != registry);
                 json!(inspect(registry, call)?)
             }
-            Operation::Prepare { devices }
-                if self.role == Role::Export && activity.state.is_none() =>
-            {
+            Operation::InspectStorage { registry } if self.role == Role::Inventory => {
+                let id = crate::config::number(&registry)?;
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                json!(native::storage_candidate(id) && !inspect(registry, call)?)
+            }
+            Operation::Prepare {
+                devices,
+                storage_registry,
+            } if self.role == Role::Export && activity.state.is_none() => {
                 self.selected = None;
                 activity.prepared = None;
-                let checked = preflight(Some(&devices), &mut ctx)?;
+                let checked = preflight(Some(&devices), storage_registry.as_deref(), &mut ctx)?;
+                if let Some(registry) = &storage_registry {
+                    if !native::storage_candidate(crate::config::number(registry)?) {
+                        return Err(Error::Unsupported);
+                    }
+                }
                 if self.direct {
                     for device in &checked.physical {
                         if cancelled() {
@@ -286,7 +303,10 @@ impl Application {
                 if cancelled() {
                     return Err(Error::Cancelled);
                 }
-                activity.prepared = Some(checked.inspected);
+                activity.prepared = Some(Prepared {
+                    inspected: checked.inspected,
+                    storage_registry,
+                });
                 self.selected = Some(devices);
                 json!(checked.identity)
             }

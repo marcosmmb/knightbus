@@ -361,8 +361,9 @@ Mass-storage capture holds a scoped Disk Arbitration claim and mount-approval
 callback from before the final unmounted-state check until the USB device and its
 native operations are released. Claims use the physical USB incarnation and exact
 IOMedia registry identities, so a reused BSD disk name does not authorize a
-replacement drive. Every volume must already be cleanly unmounted; capture never
-force-unmounts it. Mount and competing-claim attempts are rejected while the guard
+replacement drive. Every volume must be cleanly unmounted before capture. The managed SDK
+offers an explicit, one-session [storage approval](control-api.md#one-session-storage-approval-on-macos)
+to request a non-forced unmount before the claim. Mount and competing-claim attempts are rejected while the guard
 is held. Synthesized APFS layouts currently fail closed as Unsupported pending
 validation of their complete physical-store mapping; a consent flag cannot bypass
 that check.

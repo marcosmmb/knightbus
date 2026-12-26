@@ -9,6 +9,119 @@ struct Media {
     content: String,
 }
 
+/// Validate an external USB drive without opening or unmounting any volume.
+pub fn storage_candidate(registry: u64) -> Result<()> {
+    let id = storage_identity(registry)?;
+    let media = media_records(id, false)?;
+    claim::single_disk(&media)?;
+    if media_records(id, true).is_err() {
+        unmount_target(&media)?;
+    }
+    Ok(())
+}
+
+/// Request foreground privacy consent, then ask Disk Arbitration to unmount.
+/// A denial, busy volume or replaced device aborts setup before any grant.
+pub fn unmount_storage(registry: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let id = storage_identity(registry)?;
+    let before = media_records(id, false)?;
+    claim::single_disk(&before)?;
+    request_storage_consent(registry)?;
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if media_records(id, false)? != before {
+        return Err(Error::State);
+    }
+    match media_records(id, true) {
+        Ok(now) if now == before => Ok(()),
+        Ok(_) => Err(Error::State),
+        Err(Error::Denied) => {
+            let uuid = unmount_target(&before)?;
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            // diskutil asks Disk Arbitration as the logged-in user. Never
+            // force, eject or accept a client-supplied path or BSD number.
+            let status = std::process::Command::new("/usr/sbin/diskutil")
+                .args(["unmountDisk", &uuid])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|_| Error::Unavailable)?;
+            if !status.success() || media_records(id, true)? != before {
+                return Err(Error::State);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// A partition UUID selects its parent disk for unmountDisk. Refuse ambiguous
+// clones and layouts without a stable identifier rather than targeting a
+// reusable BSD number. The capture claim independently verifies IOMedia IDs.
+fn unmount_target(media: &[Media]) -> Result<String> {
+    let mut iterator = 0;
+    // SAFETY: IOKit consumes the matching dictionary. Service owns each
+    // successful iterator and entry until it goes out of scope.
+    unsafe {
+        let matching = IOServiceMatching(c"IOMedia".as_ptr());
+        if matching.is_null()
+            || IOServiceGetMatchingServices(0, matching, &mut iterator) != 0
+            || iterator == 0
+        {
+            return Err(Error::Unavailable);
+        }
+    }
+    let iterator = Service(iterator);
+    let mut ids = Vec::new();
+    for _ in 0..MAX_MEDIA_ENTRIES {
+        // SAFETY: The iterator remains retained throughout the loop.
+        let entry = Service(unsafe { IOIteratorNext(iterator.0) });
+        if entry.0 == 0 {
+            // SAFETY: Validity is checked before accepting a completed scan.
+            if unsafe { IOIteratorIsValid(iterator.0) } == 0 {
+                return Err(Error::Unavailable);
+            }
+            return unique_partition(media, &ids);
+        }
+        if let Some(uuid) = string_property(entry.0, c"UUID") {
+            let mut registry = 0;
+            // SAFETY: entry is live and registry is writable output storage.
+            if unsafe { IORegistryEntryGetRegistryEntryID(entry.0, &mut registry) } != 0 {
+                return Err(Error::Unavailable);
+            }
+            ids.push((registry, uuid));
+        }
+    }
+    Err(Error::Exhausted)
+}
+
+fn unique_partition(media: &[Media], ids: &[(u64, String)]) -> Result<String> {
+    const UUID_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    let (_, uuid) = ids
+        .iter()
+        .find(|(registry, _)| {
+            media
+                .iter()
+                .any(|m| m.registry == *registry && !whole_disk_name(&m.name))
+        })
+        .ok_or(Error::Unsupported)?;
+    if !uuid.split('-').map(str::len).eq(UUID_GROUPS)
+        || !uuid.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+        || ids
+            .iter()
+            .filter(|(_, other)| uuid.eq_ignore_ascii_case(other))
+            .count()
+            != 1
+    {
+        return Err(Error::Unsupported);
+    }
+    Ok(uuid.clone())
+}
+
 /// Ask macOS for removable-volume access without reading, writing or claiming a drive.
 /// The helper must inherit the app's user-session identity at startup.
 pub fn request_storage_access(registry: u64) -> Result<()> {
@@ -19,10 +132,7 @@ pub fn request_storage_access(registry: u64) -> Result<()> {
 pub fn request_storage_consent(registry: u64) -> Result<()> {
     storage_access(registry, true)
 }
-fn storage_access(registry: u64, allow_bsd_denial: bool) -> Result<()> {
-    const MAX_REGISTRY_ATTEMPTS: usize = 3;
-    // Darwin sys/errno.h: BSD file permissions, distinct from TCC's EPERM denial.
-    const BSD_ACCESS_DENIED: i32 = 13;
+fn storage_identity(registry: u64) -> Result<Identity> {
     let id = enumerate()?
         .into_iter()
         .find(|id| id.registry_id == registry)
@@ -30,6 +140,13 @@ fn storage_access(registry: u64, allow_bsd_denial: bool) -> Result<()> {
     if !share_candidate(id) {
         return Err(Error::Unsupported);
     }
+    Ok(id)
+}
+fn storage_access(registry: u64, allow_bsd_denial: bool) -> Result<()> {
+    let id = storage_identity(registry)?;
+    const MAX_REGISTRY_ATTEMPTS: usize = 3;
+    // Darwin sys/errno.h: BSD file permissions, distinct from TCC's EPERM denial.
+    const BSD_ACCESS_DENIED: i32 = 13;
     let mut names = Err(Error::Unavailable);
     for _ in 0..MAX_REGISTRY_ATTEMPTS {
         names = storage_media(id);
@@ -152,6 +269,28 @@ fn whole_disk_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unmount_uses_only_a_unique_partition_on_the_selected_disk() {
+        use super::*;
+        let media = [Media {
+            name: "disk4s1".into(),
+            registry: 42,
+            content: String::new(),
+        }];
+        let uuid = "ABCDEF12-1234-5678-90AB-123456789ABC";
+        assert_eq!(
+            unique_partition(&media, &[(42, uuid.into())]).unwrap(),
+            uuid
+        );
+        for ids in [
+            vec![(99, uuid.into())],
+            vec![(42, uuid.into()), (99, uuid.to_lowercase())],
+            vec![(42, "disk4".into())],
+            vec![(42, "-force".into())],
+        ] {
+            assert_eq!(unique_partition(&media, &ids), Err(Error::Unsupported));
+        }
+    }
     #[test]
     fn only_kernel_whole_disk_names_can_form_permission_paths() {
         assert!(super::whole_disk_name("disk4"));

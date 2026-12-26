@@ -258,7 +258,10 @@ fn string_property(entry: u32, name: &std::ffi::CStr) -> Option<String> {
 }
 
 mod storage;
-pub use storage::{StorageClaim, request_storage_access, request_storage_consent};
+pub use storage::{
+    StorageClaim, request_storage_access, request_storage_consent, storage_candidate,
+    unmount_storage,
+};
 
 /// Physical descriptors and validated inventory, without any native handles.
 #[derive(Clone, Debug)]

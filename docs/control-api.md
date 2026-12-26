@@ -428,7 +428,7 @@ app or retries denied operations with different privileges.
    model and stable selector. Restore them with `selection::saved`.
 2. Open `KB_EXPORT` and call `share` with those selections, the agreed USB
    and control ports, an identity exchange function, a cancellation predicate
-   and a failure handler. The SDK rejects storage, checks the selected devices
+   and a failure handler. The SDK excludes storage by default, checks selections
    before exchange and verifies them again before pairing. The exchange function
    sends the public identity over your authenticated channel and returns the
    authenticated peer's public identity. Both identities are JSON objects.
@@ -444,6 +444,36 @@ app or retries denied operations with different privileges.
    are synchronous. Never reenter the session from a callback. Destruction joins
    the worker and releases the session.
 
+### One-session storage approval on macOS
+
+Storage stays ineligible for ordinary forwarding. For an unselectable inventory
+entry, call `session.storage_candidate(registry)` to check for a supported USB
+disk. This read-only check grants no access. Show the current drive and paired
+host to the user and ask before **each** stream. Explain that all volumes on
+that drive will be unmounted and that losing the stream during a write can
+corrupt data. Keep the approval in memory only.
+
+Pass the approved live registry ID as the last argument of `share` alongside
+the matching device selection. The default is zero. Only one physical disk is
+supported. For C callers, use `inspect_storage` with a decimal `registry`
+string, then supply that string as the optional `storage_registry` field of
+`prepare`. The same rules apply to `prepare_export` and `start_export`.
+
+The exchange callback must verify the intended host accepts the drive. Only
+after the authenticated exchange succeeds does the SDK request foreground
+privacy access and run `diskutil unmountDisk` with a unique partition UUID.
+Mounted drives without such an identifier must be cleanly unmounted by the
+user first. The SDK never forces a busy volume offline. Replacements, multiple disks on one bridge and
+synthesized APFS layouts are refused. Native attachment independently checks
+closed media under a mount guard. Failed setup can leave volumes unmounted.
+
+Before ending a stream, eject the disk on the importing computer and wait
+for confirmation. Closing an SDK session revokes access but cannot flush
+another operating system's filesystem. A lost connection is an unexpected
+removal. After release, remount the drive locally if needed.
+
+### Lower-level managed session calls
+
 For separate setup steps use `prepare_export` and `start_export`, or
 `begin_import` and `run_import`. C callers can read the same inspected inventory
 with `kb_application_inventory` and supply a device event visitor to
@@ -451,7 +481,7 @@ with `kb_application_inventory` and supply a device event visitor to
 
 C callers can open the same sessions with `kb_application_open` and issue
 `kb_application_json` requests with `KB_APPLICATION_VERSION`. The operation
-field selects `devices`, `inspect` (decimal registry string), `prepare`
+field selects `devices`, `inspect` or `inspect_storage` (decimal registry string), `prepare`
 (devices as in begin_export), `begin` (peer, numeric IP address string,
 numeric usb and control ports), or `poll`. Responses are respectively an
 array, a boolean, a public identity, a public identity and a status array.

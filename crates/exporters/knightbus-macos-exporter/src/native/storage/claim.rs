@@ -173,6 +173,15 @@ impl StorageClaim {
         Ok(claim)
     }
 }
+pub(super) fn single_disk(media: &[Media]) -> Result<()> {
+    validate_layout(media)?;
+    // A bridge with multiple LUNs must not unmount additional drives.
+    if media.iter().filter(|m| whole_disk_name(&m.name)).count() != 1 {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
 fn validate_layout(media: &[Media]) -> Result<()> {
     let whole: Vec<_> = media.iter().filter(|m| whole_disk_name(&m.name)).collect();
     if whole.is_empty() {
@@ -282,6 +291,33 @@ impl Drop for StorageClaim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_unmount_rejects_containers_other_disks_and_multiple_luns() {
+        let disk = Media {
+            name: "disk4".into(),
+            registry: 42,
+            content: "GUID_partition_scheme".into(),
+        };
+        let mut volume = Media {
+            name: "disk4s1".into(),
+            registry: 43,
+            content: "Microsoft Basic Data".into(),
+        };
+        assert_eq!(single_disk(&[disk.clone(), volume.clone()]), Ok(()));
+        volume.content = APFS_CONTENT[0].to_ascii_lowercase();
+        assert_eq!(
+            single_disk(&[disk.clone(), volume.clone()]),
+            Err(Error::Unsupported)
+        );
+        volume.content.clear();
+        for name in ["disk40s1", "disk5"] {
+            volume.name = name.into();
+            assert_eq!(
+                single_disk(&[disk.clone(), volume.clone()]),
+                Err(Error::Unsupported)
+            );
+        }
+    }
     #[test]
     fn reused_bsd_names_do_not_claim_a_replacement_incarnation() {
         let media = [Media {
