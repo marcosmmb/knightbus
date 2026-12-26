@@ -55,6 +55,9 @@ pub fn resolve(
         let path = match endpoint {
             Some(p) if p.is_absolute() => p.to_owned(),
             Some(_) => return Err(Error::Invalid),
+            #[cfg(target_os = "macos")]
+            None => PathBuf::from(crate::SYSTEM_ENDPOINT),
+            #[cfg(not(target_os = "macos"))]
             None => native::endpoint()?,
         };
         return Ok((Mode::Service, path));

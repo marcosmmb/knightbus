@@ -544,10 +544,12 @@ impl Activity {
             physical,
             inspected,
         } = preflight(selections.as_deref(), ctx)?;
-        if let Some(expected) = self.prepared.take() {
-            if inspected != expected {
-                return Err(Error::NotFound);
-            }
+        if self
+            .prepared
+            .take()
+            .is_some_and(|expected| inspected != expected)
+        {
+            return Err(Error::NotFound);
         }
         ctx.request(Command::Host(host::Request::Pair {
             certificate: peer.certificate,

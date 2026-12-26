@@ -21,7 +21,7 @@ pub const LOG_FILE: &str = "/var/db/knightbus/service.log";
 /// Volatile directory recreated by the helper after a reboot.
 pub const ENDPOINT_DIR: &str = "/var/run/knightbus";
 /// Authenticated local control socket.
-pub const CONTROL_ENDPOINT: &str = knightbus_platform::application::MAC_ENDPOINT;
+pub const CONTROL_ENDPOINT: &str = "/var/run/knightbus/control";
 /// Previous launchd registration, removed during migration to the app launcher.
 pub const LEGACY_LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/io.knightbus.daemon.plist";
 /// System-domain label used to stop the previous launchd service.

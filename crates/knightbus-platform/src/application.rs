@@ -32,20 +32,18 @@ fn directory(name: &str) -> Option<PathBuf> {
 }
 
 /// Default authenticated management endpoint for the current account.
+#[cfg(windows)]
 pub fn endpoint() -> Result<PathBuf> {
-    #[cfg(windows)]
-    return Ok(PathBuf::from(r"\\.\pipe\knightbus-control"));
-    #[cfg(target_os = "macos")]
-    return Ok(PathBuf::from(MAC_ENDPOINT));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    Ok(PathBuf::from(r"\\.\pipe\knightbus-control"))
+}
+
+/// Socket exposed by the local service for this login session.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn endpoint() -> Result<PathBuf> {
     directory("XDG_RUNTIME_DIR")
         .map(|p| p.join("knightbus/control"))
         .ok_or(Error::Unavailable)
 }
-
-/// System helper location shared with the macOS supervisor.
-#[cfg(target_os = "macos")]
-pub const MAC_ENDPOINT: &str = "/var/run/knightbus/control";
 
 /// Decide before any mutation. Never retry a denied operation on another host.
 pub fn needs_service(importing: bool, privileged: bool) -> Result<bool> {
