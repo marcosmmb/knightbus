@@ -317,8 +317,9 @@ The CLI exposes `lease-grant ID GENERATION PEER TOKEN TTL_MS`,
 `kb_json_version()` reports `KB_JSON_VERSION` (currently 1). The optional
 `kb_call_json(handle, json_version, bytes, length, timeout_ms, &out)` entry point
 parses and presents the same control commands, avoiding a binary management codec
-in every C/C++ consumer. It works on handles from either `kb_service_open` or
-`kb_embedded_open`; host setup remains supported only by an idle-capable service.
+in every C/C++ consumer. All three constructors support JSON commands. Host setup requires
+`kb_service_open` or `kb_embedded_host_open`. The fixed-role `kb_embedded_open`
+constructor accepts only runtime commands.
 It uses the same thread, timeout, authentication and panic-containment rules as
 `kb_call`. It never forwards USB data or starts an extra process.
 
@@ -403,13 +404,77 @@ expiry and retain the same token after an ambiguous response. Pairing remains
 persistent and grants no device permission. Embedded hosts are already scoped to
 the owning handle; these operations address the independently-lived Service host.
 
+## Managed application sessions
+
+Use `knightbus::sdk::session` from `knightbus.hpp` to share devices for the
+lifetime of an authenticated application connection. Pass an absolute library
+path and either an absolute application profile directory or a simple app
+name to `open`. The SDK creates a private `KnightBus` directory beneath the
+profile for in-process state. A service uses its own existing identity.
+
+With `KB_AUTOMATIC`, inventory runs in process. A standard Windows process
+uses the local service for forwarding. A non-root macOS process uses it for
+import and for export without the device-access entitlement. Direct macOS
+capture requests permission for the selected USB instances. Linux uses
+local USB permissions and prefers an existing per-user service for import
+when the process cannot open the vhci attach attribute for writing.
+`KB_EMBEDDED` and `KB_SERVICE` explicitly choose a host. An optional endpoint
+overrides only the service address. No mode installs drivers, elevates the
+app or retries denied operations with different privileges.
+
+1. Open `KB_INVENTORY` and use `inventory()` to populate the picker. The
+   SDK caches inspection results for up to 30 seconds per connected instance.
+   Use `can_forward(registry)` to recheck an explicit choice. Only save the
+   model and stable selector. Restore them with `selection::saved`.
+2. Open `KB_EXPORT` and call `share` with those selections, the agreed USB
+   and control ports, an identity exchange function, a cancellation predicate
+   and a failure handler. The SDK rejects storage, checks the selected devices
+   before exchange and verifies them again before pairing. The exchange function
+   sends the public identity over your authenticated channel and returns the
+   authenticated peer's public identity. Both identities are JSON objects.
+3. On the other machine, open `KB_IMPORT` and call `serve` on a worker with
+   the authenticated identity, the actual peer IP address and agreed ports.
+   Publish the local identity through the reply callback. Return false if the
+   response cannot be delivered. Attachments start only after success. The
+   cancellation predicate must also check continuing authorization. The optional
+   device event callback receives `KB_OK` for a new attachment or an error code
+   for a changed device diagnostic.
+4. Close on disconnect. Export cancellation and failure callbacks can run
+   on the SDK worker and must stay valid until `close` returns. Other callbacks
+   are synchronous. Never reenter the session from a callback. Destruction joins
+   the worker and releases the session.
+
+For separate setup steps use `prepare_export` and `start_export`, or
+`begin_import` and `run_import`. C callers can read the same inspected inventory
+with `kb_application_inventory` and supply a device event visitor to
+`kb_application_poll`. Visitor arguments are borrowed during the call only.
+
+C callers can open the same sessions with `kb_application_open` and issue
+`kb_application_json` requests with `KB_APPLICATION_VERSION`. The operation
+field selects `devices`, `inspect` (decimal registry string), `prepare`
+(devices as in begin_export), `begin` (peer, numeric IP address string,
+numeric usb and control ports), or `poll`. Responses are respectively an
+array, a boolean, a public identity, a public identity and a status array.
+C callers drive poll every two seconds and consume the handle with
+`kb_close`. Only the C++ session schedules renewal automatically.
+
 ## Application activities
 
 The optional activity facade (`kb_activity_version() == KB_ACTIVITY_VERSION`,
 currently 1) composes the existing management contract in `knightbus-sdk`.
 It does not introduce a second USB transport or change the daemon wire version.
-Use one dedicated serialized `kb_service_open` handle per activity against an
-idle-capable service. The underlying host must support administration requests. Call
+Use one dedicated serialized handle per activity. An application can connect to
+an existing service with `kb_service_open` or own the host in its own process
+with `kb_embedded_host_open` (C++ `client.open_embedded(library, state)`).
+The latter takes an absolute UTF-8 path to a private application state directory.
+Create its parent first and let the SDK create the leaf. Use a separate directory
+per application profile. The identity and peer enrollment persist across launches.
+The host starts idle, exposes no local control socket, and drains on close.
+The caller has administrative control of this host and must authenticate peers
+before submitting requests. The OS still enforces device permissions and driver
+requirements. Direct capture availability describes a provider, not a permission grant.
+
+Call
 `kb_activity_json(handle, version, json, length, timeout_ms, cancelled, context, &reply)`;
 `timeout_ms` bounds **each** underlying operation, including client-side pacing,
 and must be between 1 and 3000 ms. The IPC budget covers pacing, writing and

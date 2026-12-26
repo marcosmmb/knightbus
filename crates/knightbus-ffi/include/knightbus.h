@@ -45,6 +45,9 @@ KB_API uint32_t kb_abi_version(void);
 KB_API const char *kb_version(void);
 KB_API uint16_t kb_control_version(void);
 KB_API uint16_t kb_embedded_open(uint32_t abi, const uint8_t *config, size_t len, KbHandle **out);
+/* Idle in-process host. Supply an absolute UTF-8 path to a private state
+ * directory owned by this application. Close drains all selected roles. */
+KB_API uint16_t kb_embedded_host_open(uint32_t abi, const uint8_t *path, size_t len, KbHandle **out);
 KB_API uint16_t kb_service_open(uint32_t abi, const uint8_t *path, size_t len, KbHandle **out);
 /* Frames use the versioned management schema described in docs/control-api.md.
  * IDs must increase. timeout_ms is relative; the request's deadline field is
@@ -78,6 +81,31 @@ KB_API uint16_t kb_identity_validate(const uint8_t *json, size_t len);
 KB_API uint16_t kb_activity_json(KbHandle *, uint32_t activity_version,
                                  const uint8_t *json, size_t len, uint64_t timeout_ms,
                                  KbCancelled cancelled, void *context, KbBuffer **out);
+/* Managed application sessions. Supply an absolute application data directory
+ * or a single application name. The SDK creates its private KnightBus subdirectory.
+ * An optional endpoint overrides only the service address. An automatic host
+ * choice is final. Use only kb_application_* and kb_close with this handle.
+ * Borrowed inputs and synchronous cancellation follow kb_activity_json. */
+#define KB_APPLICATION_VERSION 1u
+typedef enum KbRole { KB_INVENTORY = 0, KB_EXPORT = 1, KB_IMPORT = 2 } KbRole;
+typedef enum KbMode { KB_AUTOMATIC = 0, KB_EMBEDDED = 1, KB_SERVICE = 2 } KbMode;
+KB_API uint16_t kb_application_open(uint32_t abi, uint32_t role, uint32_t mode,
+                                    const uint8_t *profile, size_t len,
+                                    const uint8_t *endpoint, size_t endpoint_len, KbHandle **out);
+KB_API uint16_t kb_application_json(KbHandle *, uint32_t version, const uint8_t *json,
+                                    size_t len, KbCancelled cancelled, void *context, KbBuffer **out);
+/* Typed views. Callbacks are synchronous and must not reenter the handle.
+ * Names are borrowed UTF-8 for this callback only. A nonzero visitor result
+ * aborts enumeration. Inventory never authorizes capture. */
+typedef uint8_t (*KbDeviceVisitor)(void *context, uint64_t id, uint64_t registry,
+                                   uint16_t vendor, uint16_t product, const uint8_t *name,
+                                   size_t name_len, uint8_t selectable);
+KB_API uint16_t kb_application_inventory(KbHandle *, KbDeviceVisitor visit, void *context);
+/* Poll on the owning worker. Report only new attachments (KB_OK) and changed
+ * device errors. The function result reports failures of the session itself. */
+typedef void (*KbDeviceEvent)(void *context, uint16_t status);
+KB_API uint16_t kb_application_poll(KbHandle *, KbCancelled cancelled,
+                                    KbDeviceEvent event, void *context);
 KB_API const uint8_t *kb_buffer_data(const KbBuffer *);
 KB_API size_t kb_buffer_len(const KbBuffer *);
 KB_API void kb_buffer_free(KbBuffer *);

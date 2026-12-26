@@ -1244,3 +1244,57 @@ mod tests {
         assert_eq!(super::usb_status(0xe0005001), -5);
     }
 }
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecTaskCreateFromSelf(allocator: *const c_void) -> *const c_void;
+    fn SecTaskCopyValueForEntitlement(
+        task: *const c_void,
+        key: *const c_void,
+        error: *mut *const c_void,
+    ) -> *const c_void;
+}
+
+/// Check the actual caller signature before choosing in-process capture.
+pub fn has_capture_entitlement() -> Result<bool> {
+    // SAFETY: All create/copy references are checked before use and balanced here.
+    // The static key is NUL-terminated and only a CFBoolean is read as a boolean.
+    unsafe {
+        let task = SecTaskCreateFromSelf(ptr::null());
+        if task.is_null() {
+            return Err(Error::Denied);
+        }
+        let key = CFStringCreateWithCString(
+            ptr::null(),
+            c"com.apple.vm.device-access".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        );
+        if key.is_null() {
+            CFRelease(task);
+            return Err(Error::Internal);
+        }
+        let value = SecTaskCopyValueForEntitlement(task, key, ptr::null_mut());
+        CFRelease(key);
+        CFRelease(task);
+        if value.is_null() {
+            return Ok(false);
+        }
+        let entitled = CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value);
+        CFRelease(value);
+        Ok(entitled)
+    }
+}
+
+/// Ask macOS for interactive consent only for the currently selected incarnation.
+pub fn authorize_capture(registry: u64) -> Result<()> {
+    let device = enumerate()?
+        .into_iter()
+        .find(|id| id.registry_id == registry)
+        .ok_or(Error::NotFound)?;
+    let service = find(device)?;
+    if objc2_io_kit::IOServiceAuthorize(service.0, objc2_io_kit::kIOServiceInteractionAllowed) != 0
+    {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}

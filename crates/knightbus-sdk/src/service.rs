@@ -92,6 +92,7 @@ struct Presence {
 pub struct Service {
     state: PathBuf,
     app_context: bool,
+    embedded: bool,
     clock: Instant,
     driver: Option<host::DriverStatus>,
     epoch: u64,
@@ -133,6 +134,7 @@ impl Service {
         Ok(Self {
             state: state.into(),
             app_context: false,
+            embedded: false,
             clock: Instant::now(),
             driver: driver_status(),
             epoch: security::epoch()?,
@@ -384,7 +386,9 @@ impl Service {
                     pin_pairing: true,
                     grant_leases: true,
                     process_id: knightbus_broker::client::owner_pid(),
-                    capture_ready: capture_ready(),
+                    // Direct providers enforce OS access when a device is claimed.
+                    capture_ready: capture_ready()
+                        || (self.embedded && knightbus_platform::exporter().is_some()),
                     storage_consent_ready: capture_ready() && self.app_context,
                     driver: self.driver,
                     role,
@@ -844,24 +848,27 @@ impl Service {
         }
         Ok(())
     }
+    fn maintain(&self) {
+        let _ = self.refresh_presence();
+        let _ = self.retire_import();
+        if let Ok(selected) = self.selected.try_lock()
+            && let Some(selection) = selected.as_ref()
+        {
+            while let Some(audit) = selection.runtime.audit() {
+                knightbus_core::diagnostics::info!(
+                    "event=audit kind={:?} error={:?}",
+                    audit.kind,
+                    audit.error
+                );
+            }
+        }
+    }
     /// Serve bounded authenticated connections; clients never own this host's lifetime.
     pub fn serve(&self, listener: &Listener) -> Result<()> {
         let result = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             while !self.stop.is_cancelled() {
-                let _ = self.refresh_presence();
-                let _ = self.retire_import();
-                if let Ok(selected) = self.selected.try_lock()
-                    && let Some(selection) = selected.as_ref()
-                {
-                    while let Some(audit) = selection.runtime.audit() {
-                        knightbus_core::diagnostics::info!(
-                            "event=audit kind={:?} error={:?}",
-                            audit.kind,
-                            audit.error
-                        );
-                    }
-                }
+                self.maintain();
                 workers.retain(|w: &std::thread::ScopedJoinHandle<'_, ()>| !w.is_finished());
                 if workers.len() >= MAX_CONNECTIONS {
                     std::thread::sleep(CAPACITY_POLL);
@@ -884,12 +891,16 @@ impl Service {
             }
             Ok(())
         });
+        self.drain()?;
+        result
+    }
+    fn drain(&self) -> Result<()> {
         self.pairing.lock().map_err(|_| Error::Internal)?.take();
         if let Some(s) = self.selected.lock().map_err(|_| Error::Internal)?.take() {
             s.runtime.shutdown();
             s.runtime.join()?;
         }
-        result
+        Ok(())
     }
 }
 fn address(value: &str) -> Result<std::net::SocketAddr> {
@@ -929,3 +940,65 @@ fn unhex(value: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests;
+
+/// An application-owned control host. No local endpoint is published. The
+/// caller owns the state directory and controls which remote peers to admit.
+pub struct EmbeddedHost {
+    host: Arc<Service>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EmbeddedHost {
+    /// Open private, persistent application state. Start idle, without binding
+    /// a network listener, attaching devices, or inheriting previous grants.
+    pub fn open(state: &Path) -> Result<Self> {
+        if !state.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        let mut service = Service::open(state)?;
+        service.embedded = true;
+        let host = Arc::new(service);
+        let owner = host.clone();
+        // Leases must expire even when the application's event loop stalls.
+        let worker = std::thread::Builder::new()
+            .name("knightbus-host".into())
+            .spawn(move || {
+                while !owner.stop.is_cancelled() {
+                    owner.maintain();
+                    std::thread::park_timeout(CAPACITY_POLL);
+                }
+            })
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self {
+            host,
+            worker: Some(worker),
+        })
+    }
+
+    /// Execute locally with the authority of the embedding application.
+    pub fn request(&mut self, command: Command, timeout_ms: u64) -> Result<Reply> {
+        let now = self.host.clock.elapsed().as_millis() as u64;
+        self.host.execute(
+            crate::runtime::ADMIN,
+            command,
+            now.saturating_add(timeout_ms),
+        )
+    }
+
+    /// Stop maintenance and wait for native resources to be released.
+    pub fn close(&mut self) -> Result<()> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
+        self.host.shutdown();
+        worker.thread().unpark();
+        let result = worker.join().map_err(|_| Error::Internal);
+        self.host.drain()?;
+        result
+    }
+}
+impl Drop for EmbeddedHost {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
