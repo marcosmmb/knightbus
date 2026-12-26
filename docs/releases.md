@@ -63,6 +63,21 @@ read `$base/$tag/release.json` and select an entry in `assets` by `component`,
 `os` and `architecture`. Review its `sha256` before updating the pin.
 Release candidates use tags such as `v0.2.0-rc.1`.
 
+### Linux SDK discovery
+
+The Linux SDK includes a relocatable `lib/pkgconfig/knightbus.pc` file.
+From the extracted SDK directory, run these commands to check the version
+and get the C compiler and linker flags.
+
+```sh
+export PKG_CONFIG_PATH="$PWD/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --modversion knightbus
+pkg-config --cflags --libs knightbus
+```
+
+Applications using the C++ runtime loader can query the `includedir` and `libdir`
+variables separately and load `libknightbus.so` by absolute path.
+
 ## Native deployment matrix
 
 | Target | Artifacts | Service mode | Embedded mode |
@@ -71,10 +86,12 @@ Release candidates use tags such as `v0.2.0-rc.1`.
 | Windows 11 x64 | SDK, service, desktop | Installing administrator's login task and filtered worker; not SYSTEM | Native importer/exporter privileges and separately installed drivers required |
 | Linux x64, glibc | SDK, service | Unprivileged account with explicitly provisioned USB/sysfs permissions; optional systemd user unit | Same native permissions as service mode |
 
-Linux packages inherit the build machine's glibc baseline (CI uses Ubuntu 24.04);
-they are not universal Linux binaries. No Linux desktop, Windows ARM64, or Linux
-ARM64 distribution is claimed. macOS import is experimental and excludes ISO,
-SuperSpeed and remote wakeup. See [adapter limits](architecture.md#native-adapters).
+Release CI builds the Linux SDK and service on Ubuntu 22.04 (glibc 2.35).
+Check `runtime_baseline` in each release. The v0.2.0-rc.1 and v0.2.0-rc.2 Linux
+packages were built on Ubuntu 24.04 and lack pkg-config metadata.
+KnightBus currently ships no Linux desktop, Windows ARM64 or Linux ARM64 package.
+macOS import is experimental and excludes ISO, SuperSpeed and remote wakeup.
+See [adapter limits](architecture.md#native-adapters).
 CI exercises native HID control/feature/interrupt forwarding for all nine OS pairs;
 that does not establish compatibility with every physical device class. Shared
 contract tests cover Embedded/Service semantics; native parity and performance
