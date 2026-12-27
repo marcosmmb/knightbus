@@ -27,7 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          # Build both native Linux packages against the AppImage glibc baseline.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
@@ -70,6 +71,9 @@ jobs:
           WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING }}
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
         run: python tests/release/build.py --expected-target "${{ matrix.target }}" --output "${{ runner.temp }}/knightbus-packages" ${{ inputs.commit && '--release-version' || '' }}
+      - name: Verify Linux SDK discovery and C ABI
+        if: runner.os == 'Linux'
+        run: python tests/release/linux_sdk.py "$RUNNER_TEMP/knightbus-packages/downloads/knightbus-sdk-linux-x64.zip"
       - name: Test native release packages
         run: python tests/release/run.py --packages "${{ runner.temp }}/knightbus-packages"
       - name: Upload tested downloads
@@ -106,6 +110,8 @@ jobs:
           path: ${{ runner.temp }}/inputs
       - name: Test complete download set without publishing
         run: python3 tools/publish_release.py --inputs "$RUNNER_TEMP/inputs" --output "$RUNNER_TEMP/dist"
+      - name: Test the same Linux SDK on Ubuntu 24.04
+        run: python3 tests/release/linux_sdk.py "$RUNNER_TEMP/dist/knightbus-sdk-linux-x64.zip"
   soak:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

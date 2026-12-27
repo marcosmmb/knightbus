@@ -184,6 +184,21 @@ def stage(args, system, directory, target):
         shutil.copytree(ROOT / "crates/knightbus-ffi/include", directory / "include")
         shutil.copytree(ROOT / "crates/knightbus-ffi/examples", directory / "examples")
         version = sdk_version(release / names[0])
+        if system == "Linux":
+            # Keep an extracted SDK relocatable, including under a packaging prefix.
+            pkgconfig = directory / "lib/pkgconfig"
+            pkgconfig.mkdir()
+            (pkgconfig / "knightbus.pc").write_text(
+                "prefix=${pcfiledir}/../..\n"
+                "libdir=${prefix}/lib\n"
+                "includedir=${prefix}/include\n\n"
+                "Name: KnightBus\n"
+                "Description: KnightBus USB forwarding SDK\n"
+                f"Version: {version.removeprefix('v')}\n"
+                "Libs: -L${libdir} -lknightbus\n"
+                "Cflags: -I${includedir}\n",
+                encoding="utf-8",
+            )
         if system == "Darwin":
             # Applications must find their bundled SDK through their own rpath.
             run("install_name_tool", "-id", "@rpath/libknightbus.dylib", str(directory / "lib" / names[0]))
