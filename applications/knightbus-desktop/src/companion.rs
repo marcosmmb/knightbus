@@ -196,10 +196,61 @@ pub async fn start_service(
         {
             return start_installed_windows();
         }
+        #[cfg(target_os = "linux")]
+        {
+            // Never create a competing identity when an installed service is reachable.
+            if let Ok(endpoint) = knightbus_sdk::service_endpoint() {
+                if endpoint.try_exists().map_err(|e| e.to_string())? || !daemon.is_file() {
+                    return start_installed_linux(&endpoint);
+                }
+            } else if !daemon.is_file() {
+                return Err("Start KnightBus from your desktop login session with XDG_RUNTIME_DIR set, or select an existing service socket in Settings.".into());
+            }
+        }
         start(&directory, &daemon, &mut child)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "linux")]
+fn start_installed_linux(endpoint: &Path) -> Result<Value, String> {
+    start_user_service(endpoint, || {
+        let result = Command::new("/usr/bin/systemctl")
+            .args(["--user", "--no-ask-password", "--no-block", "start", "knightbus.service"])
+            .output()
+            .map_err(|e| format!("Could not start the systemd user service: {e}. Select an existing socket in Settings."))?;
+        if !result.status.success() {
+            return Err(format!(
+                "Install and link the KnightBus service for this account or select its socket in Settings. {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            ));
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn start_user_service(
+    endpoint: &Path,
+    start_unit: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
+    let mut start_unit = Some(start_unit);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        match knightbus_sdk::connect_local(endpoint) {
+            Ok(_) => return Ok(json!({"endpoint":endpoint, "started":start_unit.is_none()})),
+            Err(Error::Unavailable) => {}
+            Err(e) => return Err(super::failure(e)),
+        }
+        if let Some(start) = start_unit.take() {
+            start()?;
+        } else if Instant::now() >= deadline {
+            return Err("The service did not respond. Check systemctl --user status knightbus.service and retry.".into());
+        } else {
+            std::thread::sleep(CONTROL_POLL_INTERVAL);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -319,11 +370,26 @@ mod tests {
         assert!(!directory.join("identity").exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
+    #[cfg(target_os = "linux")]
     #[test]
-    fn existing_authenticated_service_is_reused_without_a_companion() {
+    fn failed_user_unit_start_preserves_the_endpoint_and_does_not_create_an_identity() {
         let directory = directory();
-        let listener = Listener::bind(&endpoint(&directory))
-            .unwrap_or_else(|error| panic!("Bind {}: {error:?}", endpoint(&directory).display()));
+        let socket = endpoint(&directory);
+        let result = start_user_service(&socket, || Err("unit unavailable".into()));
+        assert_eq!(result.unwrap_err(), "unit unavailable");
+        assert!(!socket.exists());
+        assert!(!directory.join("identity").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn serve(
+        directory: &Path,
+    ) -> (
+        Arc<Service>,
+        thread::JoinHandle<knightbus_sdk::core::Result<()>>,
+    ) {
+        let listener = Listener::bind(&endpoint(directory))
+            .unwrap_or_else(|error| panic!("Bind {}: {error:?}", endpoint(directory).display()));
         let service = Arc::new(
             Service::open_with_protection(
                 &directory.join("identity"),
@@ -333,6 +399,39 @@ mod tests {
         );
         let running = service.clone();
         let worker = thread::spawn(move || running.serve(&listener));
+        (service, worker)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn starting_user_unit_waits_for_its_socket() {
+        let directory = directory();
+        let socket = endpoint(&directory);
+        let mut unit = None;
+        let reply = start_user_service(&socket, || {
+            unit = Some(serve(&directory));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reply, json!({"endpoint": socket, "started": true}));
+        let (service, worker) = unit.unwrap();
+        service.shutdown();
+        worker.join().unwrap().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn existing_authenticated_service_is_reused_without_a_companion() {
+        let directory = directory();
+        let (service, worker) = serve(&directory);
+        #[cfg(target_os = "linux")]
+        {
+            let reply = start_user_service(&endpoint(&directory), || {
+                panic!("service is already running")
+            })
+            .unwrap();
+            assert_eq!(reply["started"], false);
+        }
         let reply = start(&directory, &directory.join("missing"), &mut None).unwrap();
         assert_eq!(reply["started"], false);
         let mut client = knightbus_sdk::connect_local(&endpoint(&directory)).unwrap();

@@ -133,7 +133,7 @@ class Downloads(unittest.TestCase):
             folder = self.root / f"knightbus-{target}"
             folder.mkdir()
             records = []
-            for component in assets.components(target):
+            for component in assets.COMPONENTS:
                 path = folder / assets.filename(target, component)
                 metadata = dict(component=component, target=target, version=TAG, source_commit=COMMIT,
                                 signing=SIGNING[system], compatibility=release.compatibility(),
@@ -151,9 +151,10 @@ class Downloads(unittest.TestCase):
 
     def test_complete_release(self):
         entries = self.assemble()
-        self.assertEqual(len(entries), 11)
+        self.assertEqual(len(entries), 12)
         directory = self.root / "dist"
-        self.assertEqual(len(list(directory.iterdir())), 13)
+        self.assertEqual(len(list(directory.iterdir())), 14)
+        self.assertTrue((directory / "knightbus-desktop-linux-x64.deb").is_file())
         self.assertTrue((directory / "knightbus-desktop-windows-x64.exe").is_file())
         self.assertTrue((directory / "knightbus-desktop-macos-arm64.dmg").is_file())
         self.assertEqual(json.loads((directory / assets.INDEX).read_text())["assets"], entries)

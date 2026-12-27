@@ -241,6 +241,15 @@ impl Client {
         self.request(command, CONTROL_TIMEOUT_MS)
     }
 }
+/// Management endpoint of the installed service for this account.
+/// Linux requires an absolute XDG_RUNTIME_DIR for the systemd user socket.
+pub fn service_endpoint() -> Result<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    return Ok(SYSTEM_ENDPOINT.into());
+    #[cfg(not(target_os = "macos"))]
+    knightbus_platform::application::endpoint()
+}
+
 /// Connect to the installed system service or an explicitly selected same-account endpoint.
 pub fn connect_local(path: &Path) -> Result<Client> {
     #[cfg(target_os = "macos")]

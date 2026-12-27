@@ -9,7 +9,7 @@ Neither mode requires the desktop manager.
 | --- | --- | --- |
 | `sdk` | Shared and static libraries, Windows import library, C/C++ headers, example, API documentation | Owned by the consuming application; bundle before application signing |
 | `service` | `knightbus`, `knightbusd`, platform launcher/setup, documentation | Shared component, installed and removed explicitly by its owner |
-| `desktop` | macOS app bundle or Windows per-user installer/executable, documentation | Optional UI; connects to an existing compatible service |
+| `desktop` | macOS app bundle, Windows per-user installer/executable, or Linux Debian package with documentation | Optional UI; connects to an existing compatible service |
 | Native drivers | Separately installed OS or third-party components | Never removed by a desktop-only uninstall |
 
 Every artifact includes `release.json`, `SHA256SUMS`, an SPDX 2.3 build dependency
@@ -29,10 +29,11 @@ the following files. Replace `<platform>` with `macos-arm64`, `macos-x64`,
 
 - `knightbus-service-<platform>.zip` supplies the background service and CLI.
   Reuse a compatible installed service when possible.
-- `knightbus-desktop-macos-arm64.dmg`, `knightbus-desktop-macos-x64.dmg` and
-  `knightbus-desktop-windows-x64.exe` install only the optional UI.
+- `knightbus-desktop-macos-arm64.dmg`, `knightbus-desktop-macos-x64.dmg`,
+  `knightbus-desktop-windows-x64.exe` and `knightbus-desktop-linux-x64.deb`
+  install only the optional UI.
 - `knightbus-sdk-<platform>.zip` supplies the development files.
-- The top-level `release.json` lists all eleven downloads with their exact URLs,
+- The top-level `release.json` lists all twelve downloads with their exact URLs,
   SHA-256 digests, target triples, runtime requirements and publisher signing
   status. It also records product, source and API versions. `SHA256SUMS` covers
   the downloads and this index.
@@ -69,11 +70,11 @@ Release candidates use tags such as `v0.2.0-rc.1`.
 | --- | --- | --- | --- |
 | macOS 13+, Apple Silicon / Intel | SDK, service, desktop | Signed privileged broker; network worker runs unprivileged; same-account IPC | Host must arrange native USB permissions; ordinary sandboxed apps cannot assume access |
 | Windows 11 x64 | SDK, service, desktop | Installing administrator's login task and filtered worker; not SYSTEM | Native importer/exporter privileges and separately installed drivers required |
-| Linux x64, glibc | SDK, service | Unprivileged account with explicitly provisioned USB/sysfs permissions; optional systemd user unit | Same native permissions as service mode |
+| Linux x64, glibc | SDK, service, desktop | Unprivileged account with explicitly provisioned USB/sysfs permissions; optional systemd user unit | Same native permissions as service mode |
 
-Linux packages inherit the build machine's glibc baseline (CI uses Ubuntu 24.04);
-they are not universal Linux binaries. No Linux desktop, Windows ARM64, or Linux
-ARM64 distribution is claimed. macOS import is experimental and excludes ISO,
+Linux packages target Ubuntu 24.04 x64 and inherit the build machine's glibc
+baseline. The desktop uses GTK 3 and WebKitGTK 4.1. Windows and Linux ARM64
+packages are currently unavailable. macOS import is experimental and excludes ISO,
 SuperSpeed and remote wakeup. See [adapter limits](architecture.md#native-adapters).
 CI exercises native HID control/feature/interrupt forwarding for all nine OS pairs;
 that does not establish compatibility with every physical device class. Shared
@@ -160,7 +161,18 @@ only this user unit, run `systemctl --user daemon-reload`, and remove its execut
 directory. Retain the private identity directory. Do not force-kill a host that has
 not completed native cleanup.
 
-**Desktop only:** on macOS open the DMG and copy `KnightBus.app` to Applications.
+**Linux desktop** installs separately from the service. Install the matching
+service as described above, then run `sudo apt install ./knightbus-desktop-linux-x64.deb`.
+Open **KnightBus** from your applications menu or run `knightbus-desktop` as
+your regular user. It looks for the service at `$XDG_RUNTIME_DIR/knightbus/control`.
+**Start local service** starts the linked systemd user unit. For a manually
+started service, choose its socket in **Connection settings**. Closing the
+window leaves the service and active sharing running. **Quit KnightBus**
+requests service shutdown. Close the window before upgrading or running
+`sudo apt remove knightbus-desktop` to remove just the UI.
+
+**macOS and Windows desktop** installations also use a separate service.
+On macOS open the DMG and copy `KnightBus.app` to Applications.
 On Windows run `knightbus-desktop-windows-x64.exe` as your normal account.
 Windows desktop requires WebView2. Configure the installed service endpoint in
 Settings. These distributions contain no daemon; **Start local service** requires

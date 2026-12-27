@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=KnightBus
+Comment=Manage local and remote USB devices
+Exec=/usr/bin/knightbus-desktop
+Icon=io.knightbus
+Terminal=false
+Categories=Utility;
+Keywords=USB;sharing;

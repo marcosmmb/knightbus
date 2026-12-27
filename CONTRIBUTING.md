@@ -18,8 +18,11 @@ Bug reports should include the OS, device and steps to reproduce the problem.
 
 Install Rust and native build tools: Xcode Command Line Tools on macOS, Visual
 Studio C++ Build Tools on Windows, or a C/C++ toolchain on Linux. The repository
-pins Rust 1.88.0. The desktop app uses macOS's system webview or WebView2 on
-Windows; native desktop builds are checked on those two platforms.
+pins Rust 1.88.0. The desktop app uses macOS's system webview, WebView2 on
+Windows and WebKitGTK on Linux. For native builds on Ubuntu 24.04, install
+`pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev`.
+Building the desktop Debian package also requires `dpkg-dev desktop-file-utils`.
+The Linux release smoke test uses `dbus-daemon xvfb xauth xdotool iproute2`.
 
 The Makefile needs GNU Make and a POSIX shell. On Windows, use Git Bash with GNU
 Make installed, or run the Cargo commands directly. From the repository root:
@@ -290,7 +293,9 @@ native artifacts. See [release policy](docs/releases.md) for signing and platfor
 requirements. `make package-test` includes the release inventory/archive regressions.
 `python3 tests/release/build.py --output lab/releases/check` builds supported native
 components, and `python3 tests/release/run.py --packages lab/releases/check` tests them through the
-real C ABI and IPC. It selects no USB device. CI additionally tests Windows desktop
+real C ABI and IPC. It selects no USB device. On Linux the test also extracts
+the Debian package, opens the manager under Xvfb and checks its connection to a
+private service. CI additionally tests Windows desktop
 installation/removal under a disposable ordinary account while the independent
 service stays available. The manually triggered control soak complements fuzzing, dependency
 audit and the native nine-pair USB matrix; it does not replace hardware endurance

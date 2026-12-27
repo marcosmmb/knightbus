@@ -21,6 +21,7 @@ import tempfile
 import zipfile
 
 import package
+import linux_desktop
 from release_arch import check_architecture
 from release_inventory import inventory, json_write
 
@@ -112,8 +113,6 @@ def checksums(directory):
 
 
 def validate(args, system, target):
-    if args.component == "desktop" and system == "Linux":
-        raise ValueError("Linux desktop distribution is not validated; use SDK or service")
     if args.output.exists() or Path(str(args.output) + ".zip").exists():
         raise ValueError("Output exists; use a new versioned output path")
     if bool(args.sign) != bool(args.team_id):
@@ -220,8 +219,9 @@ def stage(args, system, directory, target):
             (contents / "Info.plist").write_bytes(plistlib.dumps(info))
             executables.append(directory / "KnightBus.app")
         else:
-            shutil.copy2(release / "knightbus-desktop.exe", directory)
-            executables.append(directory / "knightbus-desktop.exe")
+            binary = "knightbus-desktop" + suffix
+            shutil.copy2(release / binary, directory)
+            executables.append(directory / binary)
     # Inspect each native application before signing or embedding it in NSIS.
     # The installer bootstrap itself runs under WOW64 on x64 Windows.
     if args.component != "sdk":
@@ -340,6 +340,8 @@ def main():
         sign(args, system, paths)
         if system == "Windows" and desktop:
             desktop_installer(args, directory, version, env)
+        if system == "Linux" and desktop:
+            linux_desktop.build(directory, version, epoch)
         if args.notary_profile:
             notary_archive = Path(temporary) / "notary.zip"
             run("ditto", "-c", "-k", "--keepParent", str(directory), str(notary_archive))

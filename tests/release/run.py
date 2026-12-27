@@ -44,10 +44,13 @@ def run(packages, seconds=SHORT_SOAK_SECONDS, report=None):
     command = [sys.executable, str(ROOT / 'tests/release/smoke.py'),
                '--sdk', str(packages / 'sdk'), '--service', str(packages / 'service'),
                '--report', str(report or packages / 'smoke.json')]
-    if sys.platform == 'darwin':
+    if sys.platform in ('darwin', 'linux'):
         command.extend(['--desktop', str(packages / 'desktop')])
     if sys.platform != 'win32':
         subprocess.run([*command, '--seconds', str(seconds)], check=True, cwd=ROOT)
+        if sys.platform == 'linux':
+            subprocess.run(['xvfb-run', '-a', 'dbus-run-session', '--', sys.executable,
+                            str(ROOT / 'tests/release/linux_ui.py'), str(packages)], check=True, cwd=ROOT)
         return
     # Verification must succeed before running any installer. Stage runtime
     # files privately and retire them even if compilation or a fixture fails.
