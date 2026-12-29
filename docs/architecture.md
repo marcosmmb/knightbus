@@ -80,6 +80,13 @@ Malformed frames and unauthorized sequence/device references remain fatal.
 
 ## Native adapters
 
+All exporters use the same [one-session storage approval](control-api.md#one-session-storage-approval)
+contract. The SDK matches the live USB selection and asks the exporter for a
+read-only media snapshot. After peer authentication, the shared plan checks
+the snapshot before and after native preparation. Each exporter checks the disk
+again when the lazy worker takes control. A missing or ambiguous mapping fails
+closed. Only platform adapters interpret disk names and native identifiers.
+
 Windows exporter discovery reads UsbDk's cached descriptors without capturing.
 Device selection combines the driver identity with the Windows PnP arrival time;
 ambiguous PnP matches fail closed. The broker creates a lazy capture worker, and
@@ -90,9 +97,10 @@ cancellation targets that exact request. Release returns the device to Windows.
 
 The Windows exporter accepts one configuration and control, bulk, interrupt and
 ASAP isochronous transfers. UsbDk cannot change configurations, so switching or
-unconfiguring is rejected. Storage capture is rejected until the adapter can
-verify Windows volume dismounts. No automatic driver installation occurs during
-discovery or capture; the signed UsbDk runtime is a separate prerequisite.
+unconfiguring is rejected. Storage requires a single direct PnP disk child.
+The exporter checks the USB and disk arrival times and verifies the offline
+attribute on the disk interface. It holds the queried handle through UsbDk
+redirection. Install the signed UsbDk runtime separately.
 
 Linux exporter discovery reads kernel-cached sysfs metadata without claiming
 interfaces. Authorized acquisition opens the exact selected USB device node,
@@ -100,7 +108,10 @@ checks its incarnation, detaches interface drivers, and submits asynchronous
 libusb transfers. Cancellation retains each buffer until its terminal callback.
 Release drains transfers, restores the original configuration, and reattaches
 drivers detached by that owner. A crash may require rebinding or replugging the
-device; normal capture never changes persistent driver binding rules.
+device. Storage selection resolves the USB sysfs path to a single whole disk
+and checks its disk sequence, device number and partition identities. The
+mount table provides an early rejection. An exclusive whole-disk open guards
+the actual driver handoff against local mounts.
 
 The macOS importer uses Apple's `IOUSBHostControllerInterface`. A private serial
 queue owns the controller, endpoint state machines and mapped kernel buffers.
@@ -357,12 +368,12 @@ bytes are reported through the OS log at most once per minute, with a final repo
 on shutdown. The launcher imposes no regular-file size limit on identity or other
 daemon writes.
 
-Mass-storage capture holds a scoped Disk Arbitration claim and mount-approval
+On macOS, storage capture holds a scoped Disk Arbitration claim and mount-approval
 callback from before the final unmounted-state check until the USB device and its
 native operations are released. Claims use the physical USB incarnation and exact
 IOMedia registry identities, so a reused BSD disk name does not authorize a
-replacement drive. Every volume must already be cleanly unmounted; capture never
-force-unmounts it. Mount and competing-claim attempts are rejected while the guard
+replacement drive. The macOS provider can request a clean unmount before the
+claim. Mount and competing-claim attempts are rejected while the guard
 is held. Synthesized APFS layouts currently fail closed as Unsupported pending
 validation of their complete physical-store mapping; a consent flag cannot bypass
 that check.

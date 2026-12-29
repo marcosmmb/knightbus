@@ -260,9 +260,10 @@ and run transcript/domain-separation, wrong-PIN, malformed-proof, source-binding
 and cross-version enrollment tests. Keep an exact version after that review.
 
 Host status includes `process_id` for waiting for complete service exit,
-`capture_ready` for macOS administrator capture, and an optional Windows `driver`
-preflight (`missing`, `staged`, or `unavailable`). Driver preflight queries an
-read-only SetupAPI information set; it never creates a controller. The `staged`
+`capture_ready` for an available capture backend, and an optional Windows `driver`
+preflight (`missing`, `staged`, or `unavailable`). Capture still requires access
+to the selected device. Driver preflight queries a read-only SetupAPI
+information set without creating a controller. The `staged`
 value means a USB/IP UDE controller is present, not successful device attachment. Restart the
 service after changing driver packages. Physical host inventory excludes USB hubs
 and billboard devices; raw CLI enumeration remains available for inspection.
@@ -428,7 +429,7 @@ app or retries denied operations with different privileges.
    model and stable selector. Restore them with `selection::saved`.
 2. Open `KB_EXPORT` and call `share` with those selections, the agreed USB
    and control ports, an identity exchange function, a cancellation predicate
-   and a failure handler. The SDK rejects storage, checks the selected devices
+   and a failure handler. The SDK excludes storage by default, checks selections
    before exchange and verifies them again before pairing. The exchange function
    sends the public identity over your authenticated channel and returns the
    authenticated peer's public identity. Both identities are JSON objects.
@@ -444,6 +445,42 @@ app or retries denied operations with different privileges.
    are synchronous. Never reenter the session from a callback. Destruction joins
    the worker and releases the session.
 
+### One-session storage approval
+
+The same SDK calls work on all exporters. Ordinary device selection excludes
+mass storage, including storage interfaces on composite devices. For an
+unselectable entry, call `session.storage_candidate(registry)` to check whether
+the current drive qualifies for a separate approval. This read-only check grants
+no access. Only one physical disk can be approved per session.
+
+Show the live drive and the intended host to the user. Ask before **each**
+stream and explain that local access will stop and that losing the connection
+during a write can corrupt data. Keep approval in memory only. Pass the approved
+registry ID as the last argument to `share` alongside the matching device
+selection. Omit it or pass zero for ordinary sharing. The same rules apply to
+`prepare_export` and `start_export`. C callers use `inspect_storage` with a
+decimal `registry` string and supply that string as the optional
+`storage_registry` field of `prepare`.
+
+The exchange callback must verify that the authenticated host accepts storage.
+The SDK checks the selected USB device and disk again after the exchange,
+before granting access. A failed start consumes the approval. Refresh the
+inventory and request fresh approval to retry. KnightBus never forces a busy
+volume offline.
+
+| Exporting system | Local preparation |
+| --- | --- |
+| Linux | Cleanly unmount all partitions before selection. The exporting account needs access to the USB device and read access to the whole block device. The kernel must expose `diskseq` and allow an exclusive open. |
+| Windows | Put the disk offline before selection. Only a single direct disk child with a verified offline state is supported. Removing a drive letter is insufficient. KnightBus never changes the disk's online state. |
+| macOS | The SDK requests privacy access after authentication and can request a clean unmount using a unique partition UUID. Unmount manually first if that identifier is unavailable. Synthesized APFS layouts are unsupported. |
+
+Before ending a stream, eject the disk on the importing computer and wait
+for confirmation. Closing an SDK session revokes access but cannot flush
+another operating system's filesystem. A lost connection is an unexpected
+removal. After release or failed setup, bring the drive online or remount it locally if needed.
+
+### Lower-level managed session calls
+
 For separate setup steps use `prepare_export` and `start_export`, or
 `begin_import` and `run_import`. C callers can read the same inspected inventory
 with `kb_application_inventory` and supply a device event visitor to
@@ -451,7 +488,7 @@ with `kb_application_inventory` and supply a device event visitor to
 
 C callers can open the same sessions with `kb_application_open` and issue
 `kb_application_json` requests with `KB_APPLICATION_VERSION`. The operation
-field selects `devices`, `inspect` (decimal registry string), `prepare`
+field selects `devices`, `inspect` or `inspect_storage` (decimal registry string), `prepare`
 (devices as in begin_export), `begin` (peer, numeric IP address string,
 numeric usb and control ports), or `poll`. Responses are respectively an
 array, a boolean, a public identity, a public identity and a status array.

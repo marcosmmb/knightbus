@@ -63,6 +63,11 @@ fn setup_is_local_only_pairing_is_explicit_and_deadlines_precede_mutation() {
     assert_eq!(s.peers.len(), 1);
     assert_eq!(s.role, host::Role::Idle);
     assert_eq!(s.discovery, cfg!(feature = "mdns"));
+    // Direct exporters check permissions at capture, without an inherited broker.
+    assert_eq!(
+        s.capture_ready,
+        s.exporter && knightbus_platform::broker_exporter().is_none()
+    );
     assert_eq!(
         service.execute(ADMIN, Command::List, u64::MAX),
         Ok(Reply::Devices(vec![]))

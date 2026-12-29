@@ -334,20 +334,17 @@ fn due(renewed: Instant, ctx: &Context<'_>) -> Result<bool> {
     Ok(elapsed >= Duration::from_millis(RENEW_INTERVAL_MS))
 }
 
-fn storage(device: &Device) -> bool {
-    device
-        .configurations
-        .iter()
-        .flat_map(|c| &c.interfaces)
-        .any(|i| i.class.class == topology::CLASS_MASS_STORAGE)
-}
 struct Preflight {
     identity: Identity,
     physical: Vec<host::Physical>,
     inspected: std::collections::BTreeMap<String, DeviceKey>,
 }
 
-fn preflight(selections: Option<&[Selection]>, ctx: &mut Context<'_>) -> Result<Preflight> {
+fn preflight(
+    selections: Option<&[Selection]>,
+    storage_registry: Option<&str>,
+    ctx: &mut Context<'_>,
+) -> Result<Preflight> {
     if let Some(devices) = selections {
         if devices.is_empty() || devices.len() > MAX_IMPORT_ATTACHMENTS {
             return Err(Error::Invalid);
@@ -404,6 +401,7 @@ fn preflight(selections: Option<&[Selection]>, ctx: &mut Context<'_>) -> Result<
             return Err(Error::Invalid);
         };
         let mut selected = Vec::with_capacity(selections.len());
+        let mut consent = storage_registry;
         for selection in selections {
             let device = physical
                 .iter()
@@ -422,10 +420,18 @@ fn preflight(selections: Option<&[Selection]>, ctx: &mut Context<'_>) -> Result<
             };
             inspected.insert(selection.id.clone(), descriptors.key);
             selected.push(device.clone());
-            // This facade carries neither storage-unmount nor privacy consent.
-            if storage(&descriptors) {
-                return Err(Error::Unsupported);
+            if descriptors.is_storage() {
+                // Never infer consent from a remembered model, USB port or disk name.
+                let approved = consent.take().ok_or(Error::Unsupported)?;
+                if approved != device.registry
+                    || descriptors.key.id.0 != crate::config::number(&device.id)?
+                {
+                    return Err(Error::NotFound);
+                }
             }
+        }
+        if consent.is_some() {
+            return Err(Error::NotFound);
         }
         selected
     } else {
@@ -438,11 +444,16 @@ fn preflight(selections: Option<&[Selection]>, ctx: &mut Context<'_>) -> Result<
     })
 }
 
+struct Prepared {
+    inspected: std::collections::BTreeMap<String, DeviceKey>,
+    storage: Option<(String, platform::StoragePlan)>,
+}
+
 /// One application activity per serialized SDK handle. Drop does not issue I/O;
 /// callers stop explicitly, with daemon-enforced lease expiry as crash cleanup.
 #[derive(Default)]
 pub struct Activity {
-    prepared: Option<std::collections::BTreeMap<String, DeviceKey>>,
+    prepared: Option<Prepared>,
     state: Option<State>,
 }
 impl Activity {
@@ -512,6 +523,7 @@ impl Activity {
         }
     }
     fn stop(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        self.prepared = None;
         if let Some(state) = self.state.as_mut() {
             state.stop(ctx)?;
             self.state = None;
@@ -519,6 +531,7 @@ impl Activity {
         Ok(())
     }
     fn begin(&mut self, request: Request, ctx: &mut Context<'_>) -> Result<Value> {
+        let prepared = self.prepared.take();
         let (peer, usb, control, selections) = match request {
             Request::BeginExport {
                 peer,
@@ -539,18 +552,39 @@ impl Activity {
                 return Err(Error::Invalid);
             }
         }
+        let (expected, storage) = match prepared {
+            Some(p) => (Some(p.inspected), p.storage),
+            None => (None, None),
+        };
+        let storage_registry = storage.as_ref().map(|(registry, _)| registry.as_str());
         let Preflight {
             identity,
             physical,
             inspected,
-        } = preflight(selections.as_deref(), ctx)?;
-        if self
-            .prepared
-            .take()
-            .is_some_and(|expected| inspected != expected)
-        {
+        } = preflight(selections.as_deref(), storage_registry, ctx)?;
+        if expected.is_some_and(|keys| inspected != keys) {
             return Err(Error::NotFound);
         }
+        // A device already prepared by another session has no binding to
+        // this consent. Never adopt it or change its volumes.
+        let storage_registry = if let Some((registry, plan)) = storage {
+            let id = physical
+                .iter()
+                .find(|p| p.registry == registry)
+                .ok_or(Error::NotFound)?;
+            let id = DeviceId(crate::config::number(&id.id)?);
+            let Reply::Devices(inventory) = ctx.request(Command::List)? else {
+                return Err(Error::Invalid);
+            };
+            if inventory.iter().any(|device| device.key.id == id) {
+                return Err(Error::State);
+            }
+            plan.apply(ctx.cancelled)?;
+            Some(registry)
+        } else {
+            None
+        };
+        let storage_registry = storage_registry.as_deref();
         ctx.request(Command::Host(host::Request::Pair {
             certificate: peer.certificate,
             fingerprint: peer.fingerprint.clone(),
@@ -584,7 +618,10 @@ impl Activity {
                     return Err(Error::Invalid);
                 };
                 if let Some(existing) = inventory.iter().find(|d| d.key.id == id) {
-                    if existing.shared || existing.busy {
+                    if existing.shared
+                        || existing.busy
+                        || storage_registry == Some(device.registry.as_str())
+                    {
                         return Err(Error::State);
                     }
                     state.request(
@@ -604,7 +641,7 @@ impl Activity {
                             usb: usb.clone(),
                             control: control.clone(),
                             capture: true,
-                            storage_unmounted: false,
+                            storage_unmounted: storage_registry == Some(device.registry.as_str()),
                             announce: false,
                         }),
                     )?;
@@ -623,7 +660,10 @@ impl Activity {
                 else {
                     return Err(Error::Invalid);
                 };
-                if inspected.get(&selection.id) != Some(&current.key) || current.key.id != key.id {
+                if inspected.get(&selection.id) != Some(&current.key)
+                    || current.key.id != key.id
+                    || current.is_storage() != (storage_registry == Some(device.registry.as_str()))
+                {
                     return Err(Error::State);
                 }
                 state.renew(ctx)?;
@@ -1040,6 +1080,133 @@ mod tests {
         );
         assert!(poll(&mut fake).is_empty());
         fake.run(&mut activity, Request::Stop {}).unwrap();
+    }
+
+    #[test]
+    fn device_class_alone_requires_storage_approval() {
+        let mut device = descriptors(device(1).key, false);
+        assert!(!device.is_storage());
+        device.wire.class = topology::CLASS_MASS_STORAGE;
+        assert!(device.is_storage());
+        let json = crate::json::reply(Reply::Inspection(Box::new(device))).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&json).unwrap()["storage"],
+            true
+        );
+    }
+
+    #[test]
+    fn storage_approval_is_checked_before_unmount_and_consumed_on_failure() {
+        for scenario in [
+            "wrong_registry",
+            "wrong_class",
+            "replacement",
+            "existing",
+            "busy",
+            "approved",
+        ] {
+            let mut fake = Fake {
+                storage: scenario != "wrong_class",
+                ..Default::default()
+            };
+            let unmounted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let event = unmounted.clone();
+            let plan = platform::StoragePlan::new(
+                1,
+                || Ok(1),
+                move |_, _| {
+                    event.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if scenario == "busy" {
+                        Err(Error::Denied)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            let mut activity = Activity {
+                prepared: Some(Prepared {
+                    inspected: [("1".to_owned(), device(1).key)].into(),
+                    storage: Some(("1".into(), plan)),
+                }),
+                ..Default::default()
+            };
+            if scenario == "existing" {
+                fake.devices.push(device(1));
+            }
+            if scenario == "wrong_registry" {
+                fake.physical[0].registry = "2".into();
+            }
+            if scenario == "replacement" {
+                activity
+                    .prepared
+                    .as_mut()
+                    .unwrap()
+                    .inspected
+                    .get_mut("1")
+                    .unwrap()
+                    .generation += 1;
+            }
+            let result = activity.begin(
+                export(&[1]),
+                &mut Context {
+                    call: &mut |c, t| fake.call(c, t),
+                    cancelled: &|| false,
+                    now: &Instant::now,
+                    timeout: 1000,
+                },
+            );
+            let unmounted = unmounted.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(activity.prepared.is_none());
+            assert_eq!(unmounted, matches!(scenario, "busy" | "approved"));
+            if scenario == "approved" {
+                result.unwrap();
+                assert!(fake.calls.iter().any(|c| matches!(
+                    c,
+                    Command::Host(host::Request::Export {
+                        storage_unmounted: true,
+                        ..
+                    })
+                )));
+                assert_eq!(fake.count("lease_grant"), 1);
+                fake.run(&mut activity, Request::Stop {}).unwrap();
+                assert_eq!(fake.count("release_grant"), 1);
+                assert_eq!(
+                    fake.run(&mut activity, export(&[1])),
+                    Err(Error::Unsupported)
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(match scenario {
+                        "busy" => Error::Denied,
+                        "existing" => Error::State,
+                        _ => Error::NotFound,
+                    })
+                );
+                assert_eq!(fake.count("pair"), 0);
+                assert_eq!(fake.count("export"), 0);
+                assert_eq!(fake.count("lease_grant"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn one_drive_approval_never_authorizes_a_second_storage_device() {
+        let mut fake = Fake {
+            storage: true,
+            physical: vec![physical(1), physical(2)],
+            ..Default::default()
+        };
+        let mut ctx = Context {
+            call: &mut |c, t| fake.call(c, t),
+            cancelled: &|| false,
+            now: &Instant::now,
+            timeout: 1000,
+        };
+        assert!(matches!(
+            preflight(Some(&[selection(1), selection(2)]), Some("1"), &mut ctx),
+            Err(Error::Unsupported)
+        ));
     }
 
     #[test]

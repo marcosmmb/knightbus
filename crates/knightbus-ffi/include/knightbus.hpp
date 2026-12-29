@@ -6,6 +6,9 @@
  */
 #pragma once
 #include "knightbus.h"
+
+/** Managed one-shot storage approval is available in this header. */
+#define KB_MANAGED_STORAGE 1
 #include <atomic>
 #include <chrono>
 #include <charconv>
@@ -273,12 +276,12 @@ public:
      * Only the cancellation and failure callbacks are retained after setup.
      */
     void share(const std::vector<selection>& devices, uint16_t usb, uint16_t control,
-               const exchange& authenticate, const cancellation& cancelled, failure failed) {
+               const exchange& authenticate, const cancellation& cancelled, failure failed, uint64_t storage_registry = 0) {
         require(KB_EXPORT);
         try {
             if (!authenticate || !cancelled || !usb || !control) { throw error(KB_INVALID); }
             if (cancelled()) { throw error(KB_CANCELLED); }
-            const auto local = prepare_export(devices, cancelled);
+            const auto local = prepare_export(devices, cancelled, storage_registry);
             if (cancelled()) { throw error(KB_CANCELLED); }
             const auto peer = authenticate(local);
             if (cancelled()) { throw error(KB_CANCELLED); }
@@ -318,8 +321,18 @@ public:
         return execute(R"({"operation":"inspect","registry":")" + std::to_string(registry) + R"("})") == "true";
     }
 
-    /** @brief Verify all selections and obtain consent before requesting a peer identity. */
-    std::string prepare_export(const std::vector<selection>& devices, const cancellation& cancelled = {}) {
+    /** @brief Read-only eligibility for a separate, explicitly approved storage workflow. */
+    bool storage_candidate(uint64_t registry) {
+        require(KB_INVENTORY);
+        return execute(R"({"operation":"inspect_storage","registry":")" + std::to_string(registry) + R"("})") == "true";
+    }
+
+    /** @brief Bind an optional one-time approval to the exact live storage registry.
+     * Pass zero unless the user authorized sharing with this peer and any
+     * required clean unmount. Never save approval or reuse it for another session.
+     */
+    std::string prepare_export(const std::vector<selection>& devices, const cancellation& cancelled = {},
+                               uint64_t storage_registry = 0) {
         require(KB_EXPORT);
         if (devices.empty() || devices.size() > KB_MAX_ACTIVITY_DEVICES) { throw error(KB_INVALID); }
         std::string request = R"({"operation":"prepare","devices":[)";
@@ -328,7 +341,11 @@ public:
             request += R"({"id":")" + std::to_string(d.id) + R"(","vendor":)" + std::to_string(d.vendor)
                 + R"(,"product":)" + std::to_string(d.product) + "}";
         }
-        return execute(request + "]}", cancelled);
+        request += ']';
+        if (storage_registry) {
+            request += R"(,"storage_registry":")" + std::to_string(storage_registry) + '"';
+        }
+        return execute(request + "}", cancelled);
     }
 
     /** @brief Grant the authenticated peer access and renew until close or cancellation. */

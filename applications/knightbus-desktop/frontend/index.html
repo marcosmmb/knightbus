@@ -100,7 +100,7 @@
 </dialog>
 <dialog id="share-dialog" aria-labelledby="share-title">
   <div class="dialog-heading"><h2 id="share-title">Share device</h2><button class="icon-button" data-close="share-dialog" aria-label="Close sharing">×</button></div><p id="share-device"></p>
-  <form id="share"><label>Computer<select id="share-peer" required></select></label><p>This computer can access the device and its data. The device may become unavailable locally while in use.</p><div id="storage-confirmation" hidden><p>Unmount all volumes on this device before sharing to avoid data loss.</p><label class="check"><input id="storage-unmounted" type="checkbox">All volumes on this device are cleanly unmounted.</label></div><button data-exporter>Share device</button><p id="share-message" role="status"></p></form>
+  <form id="share"><label>Computer<select id="share-peer" required></select></label><p>This computer can access the device and its data. The device may become unavailable locally while in use.</p><div id="storage-confirmation" hidden><p>Unmount all volumes before sharing. On Windows, also take the disk offline. Eject the disk on the receiving computer before disconnecting.</p><label class="check"><input id="storage-unmounted" type="checkbox">All volumes on this device are cleanly unmounted.</label></div><button data-exporter>Share device</button><p id="share-message" role="status"></p></form>
 </dialog>
 <dialog id="service-guide" aria-labelledby="guide-title">
   <div class="dialog-heading"><h2 id="guide-title">Service setup</h2><button class="icon-button" data-close="service-guide" aria-label="Close setup help">×</button></div>

@@ -477,12 +477,13 @@ test('Linux reports kernel prerequisites and blocks attach with a missing contro
   await expect(page.getByRole('alert')).toContainText('vhci_hcd');
   expect(await page.evaluate(()=>fixture.calls.some(c=>c.kind==='control'&&c.value[0]==='attach'))).toBe(false);
 });
-test('Linux sharing keeps unmount consent and bypasses Mac helper installation', async({page}) => {
-  await fixture(page,'idle','linux');
+for (const platform of ['linux','windows']) test(`${platform} sharing requires unmount consent without helper installation`, async({page}) => {
+  await fixture(page,'idle',platform);
   await page.evaluate(()=>{fixture.captureReady=false;fixture.consentReady=false;fixture.storage=true;});
   await page.getByRole('button',{name:'Refresh local devices'}).click();
   await share(page);
   await expect(page.getByRole('alert')).toContainText('Unmount all volumes');
+  if (platform==='windows') await expect(page.locator('#storage-confirmation')).toContainText('take the disk offline');
   expect(await page.evaluate(()=>fixture.calls.some(c=>c.value.operation==='export'))).toBe(false);
   await page.getByRole('button',{name:'Close error'}).click();
   await page.locator('#storage-unmounted').check();

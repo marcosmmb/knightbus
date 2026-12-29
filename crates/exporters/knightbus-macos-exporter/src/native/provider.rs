@@ -26,6 +26,9 @@ impl ExporterProvider for Provider {
         let key = id.device_key();
         Ok(native::inspect(id, key)?.device)
     }
+    fn storage_plan(&self, registry: u64) -> Result<StoragePlan> {
+        super::storage::plan(registry)
+    }
     fn prepare(&self, capture: Capture, budget: &Budget) -> Result<PreparedExport> {
         if capture.generation == 0 {
             return Err(Error::Invalid);

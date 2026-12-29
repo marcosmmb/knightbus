@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
     assert(session.close() == KB_OK);
     assert(session.close() == KB_OK);
     session.open(library, KB_EXPORT, "SdkClient", KB_SERVICE, argv[2]);
+    fails(KB_STATE, [&] { session.storage_candidate(1); });
     bool exchanged = false;
     fails(KB_CANCELLED, [&] {
         session.share({{1,2,3}}, 3337, 3338, [&](const auto& json) {

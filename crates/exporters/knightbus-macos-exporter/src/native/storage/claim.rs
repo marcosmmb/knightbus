@@ -173,18 +173,14 @@ impl StorageClaim {
         Ok(claim)
     }
 }
-fn validate_layout(media: &[Media]) -> Result<()> {
-    let whole: Vec<_> = media.iter().filter(|m| whole_disk_name(&m.name)).collect();
-    if whole.is_empty() {
-        return Err(Error::NotFound);
-    }
+pub(super) fn validate_layout(media: &[Media]) -> Result<()> {
+    let disk =
+        knightbus_core::platform::single_disk(media.iter().filter(|m| whole_disk_name(&m.name)))?;
     for entry in media {
         if APFS_CONTENT
             .iter()
             .any(|content| entry.content.eq_ignore_ascii_case(content))
-            || !whole
-                .iter()
-                .any(|disk| member_name(&entry.name, &disk.name))
+            || !member_name(&entry.name, &disk.name)
         {
             return Err(Error::Unsupported);
         }
@@ -321,16 +317,18 @@ mod tests {
             content: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7".into(),
         };
         assert_eq!(validate_layout(&[whole.clone(), partition.clone()]), Ok(()));
-        partition.content = APFS_CONTENT[0].into();
+        partition.content = APFS_CONTENT[0].to_ascii_lowercase();
         assert_eq!(
             validate_layout(&[whole.clone(), partition.clone()]),
             Err(Error::Unsupported)
         );
         partition.content.clear();
-        partition.name = "disk5s1".into();
-        assert_eq!(
-            validate_layout(&[whole, partition]),
-            Err(Error::Unsupported)
-        );
+        for invalid in ["disk5s1", "disk40s1", "disk5"] {
+            partition.name = invalid.into();
+            assert_eq!(
+                validate_layout(&[whole.clone(), partition.clone()]),
+                Err(Error::Unsupported)
+            );
+        }
     }
 }

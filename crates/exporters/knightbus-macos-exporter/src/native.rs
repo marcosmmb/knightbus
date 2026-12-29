@@ -584,13 +584,7 @@ impl Native {
     /// `capture` explicitly opts into displacing the OS owner. The hosting engine
     /// must authorize this exact generation first; this function never elevates.
     pub fn open(snapshot: Snapshot, capture: bool, budget: Budget) -> Result<Self> {
-        let storage = snapshot.device.wire.class == usb::CLASS_MASS_STORAGE
-            || snapshot
-                .device
-                .configurations
-                .iter()
-                .flat_map(|c| &c.interfaces)
-                .any(|interface| interface.class.class == usb::CLASS_MASS_STORAGE);
+        let storage = snapshot.device.is_storage();
         let bytes = limits::NATIVE_METADATA_MULTIPLIER
             * (snapshot.descriptor.capacity()
                 + snapshot.configurations.capacity() * std::mem::size_of::<Vec<u8>>()

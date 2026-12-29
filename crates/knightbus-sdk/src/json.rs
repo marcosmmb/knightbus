@@ -90,7 +90,7 @@ pub fn reply(reply: Reply) -> Result<Vec<u8>> {
         }}),
         Reply::Inspection(d) => json!({
             "key":key(d.key),"text":crate::cli::format_reply(&Reply::Inspection(d.clone())),
-            "storage":d.configurations.iter().flat_map(|c| &c.interfaces).any(|i| i.class.class == topology::CLASS_MASS_STORAGE),
+            "storage":d.is_storage(),
             "speed":d.wire.speed,
             "device": {"vendor":d.wire.vendor_id,"product":d.wire.product_id,
                 "revision":d.wire.device_bcd,"class":d.wire.class,

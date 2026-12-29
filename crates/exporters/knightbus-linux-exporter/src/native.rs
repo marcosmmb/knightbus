@@ -1,5 +1,6 @@
 //! Asynchronous libusb ownership. Each buffer survives until its terminal callback.
 mod provider;
+mod storage;
 use crate::{
     CAPABILITIES, SLOTS,
     inventory::{Snapshot, io_error},
@@ -203,15 +204,23 @@ impl Native {
         storage_unmounted: bool,
         budget: Budget,
     ) -> Result<Self> {
-        if !capture
-            || (!storage_unmounted
-                && snapshot
-                    .device
-                    .configurations
-                    .iter()
-                    .flat_map(|c| &c.interfaces)
-                    .any(|i| i.class.class == usb::CLASS_MASS_STORAGE))
-        {
+        if !capture || (snapshot.device.is_storage() && !storage_unmounted) {
+            return Err(Error::Denied);
+        }
+        let disk = snapshot
+            .device
+            .is_storage()
+            .then(|| storage::inspect(&snapshot.identity))
+            .transpose()?;
+        Self::open_checked(snapshot, disk, budget)
+    }
+
+    fn open_checked(
+        snapshot: Snapshot,
+        disk: Option<storage::Disk>,
+        budget: Budget,
+    ) -> Result<Self> {
+        if snapshot.device.is_storage() != disk.is_some() {
             return Err(Error::Denied);
         }
         if !snapshot.identity.present() {
@@ -266,6 +275,9 @@ impl Native {
             .ok_or(Error::Invalid)?
             .clone();
         owner.configuration = configuration.value;
+        let _claim = disk
+            .map(|disk| disk.claim(&owner.snapshot.identity))
+            .transpose()?;
         owner.claim(&configuration)?;
         let context = owner.context.clone();
         let reactor = owner.reactor.clone();

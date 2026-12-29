@@ -44,16 +44,72 @@ impl Capture {
         if self.generation == 0 {
             return Err(Error::Invalid);
         }
-        let storage = device.wire.class == crate::topology::CLASS_MASS_STORAGE
-            || device
-                .configurations
-                .iter()
-                .flat_map(|c| &c.interfaces)
-                .any(|i| i.class.class == crate::topology::CLASS_MASS_STORAGE);
-        if storage && !self.storage_unmounted {
+        if device.is_storage() && !self.storage_unmounted {
             return Err(Error::Denied);
         }
         Ok(())
+    }
+}
+
+impl Device {
+    /// Storage consent applies to the device class and every configuration,
+    /// including inactive interfaces on composite USB devices.
+    pub fn is_storage(&self) -> bool {
+        self.wire.class == crate::topology::CLASS_MASS_STORAGE
+            || self
+                .configurations
+                .iter()
+                .flat_map(|c| &c.interfaces)
+                .any(|i| i.class.class == crate::topology::CLASS_MASS_STORAGE)
+    }
+}
+
+/// A single approval cannot cover multiple disks behind one USB bridge.
+pub fn single_disk<T>(disks: impl IntoIterator<Item = T>) -> Result<T> {
+    let mut disks = disks.into_iter();
+    let disk = disks.next().ok_or(Error::NotFound)?;
+    if disks.next().is_some() {
+        return Err(Error::Unsupported);
+    }
+    Ok(disk)
+}
+
+type PrepareStorage = dyn FnOnce(&dyn Fn() -> bool) -> Result<()> + Send + Sync;
+
+/// One use of a native media snapshot. No file handles or mount changes are
+/// needed to keep a plan while the application authenticates the remote peer.
+pub struct StoragePlan(Box<PrepareStorage>);
+impl StoragePlan {
+    /// Bind the provider's stable media identity and layout to this approval.
+    /// Access checks and any clean unmount run only after the exchange.
+    pub fn new<T: Eq + Send + Sync + 'static>(
+        expected: T,
+        inspect: impl Fn() -> Result<T> + Send + Sync + 'static,
+        prepare: impl FnOnce(&T, &dyn Fn() -> bool) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Box::new(move |cancelled| {
+            let recheck = || {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if inspect()? != expected {
+                    return Err(Error::State);
+                }
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            };
+            recheck()?;
+            prepare(&expected, cancelled)?;
+            recheck()
+        }))
+    }
+
+    /// Consume the approval even on failure. Native attachment must still
+    /// exclude local mounts when it takes control of the USB interfaces.
+    pub fn apply(self, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        (self.0)(cancelled)
     }
 }
 
@@ -73,6 +129,11 @@ pub trait ExporterProvider: Sync {
     fn list(&self, inventory: Inventory) -> Result<Vec<PhysicalDevice>>;
     /// Inspect the selected incarnation without capturing interfaces.
     fn inspect(&self, registry: u64) -> Result<Device>;
+    /// Inspect storage without claiming or unmounting it. Providers must
+    /// verify a single physical disk and guard it again at native capture.
+    fn storage_plan(&self, _registry: u64) -> Result<StoragePlan> {
+        Err(Error::Unsupported)
+    }
     /// Prepare a lazy worker after caller authorization; enforce native consent.
     fn prepare(&self, capture: Capture, budget: &Budget) -> Result<PreparedExport>;
     /// User-facing setup requirements for this backend.

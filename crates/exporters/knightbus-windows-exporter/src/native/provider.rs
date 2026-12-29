@@ -32,8 +32,8 @@ fn path(info: &Info) -> Result<String> {
         text(&info.id.instance)?
     ))
 }
-const MAX_PNP_ID_UNITS: u32 = 64 * 1024;
-fn node(info: &Info) -> Result<u32> {
+pub(super) const MAX_PNP_ID_UNITS: u32 = 64 * 1024;
+pub(super) fn node(info: &Info) -> Result<u32> {
     let mut node = 0;
     let id: Vec<_> = path(info)?.encode_utf16().chain(Some(0)).collect();
     // SAFETY: terminated device instance ID and writable node output.
@@ -99,7 +99,9 @@ fn node(info: &Info) -> Result<u32> {
     found.ok_or(Error::NotFound)
 }
 pub(super) fn arrival(info: &Info) -> Result<u64> {
-    let node = node(info)?;
+    node_arrival(node(info)?)
+}
+pub(super) fn node_arrival(node: u32) -> Result<u64> {
     let mut value = 0u64;
     let mut kind = 0;
     let mut bytes = size_of::<u64>() as u32;
@@ -235,6 +237,11 @@ impl ExporterProvider for Provider {
         let (info, when) = select(&api, registry)?;
         Ok(inspect(&api, info, when, registry)?.device)
     }
+    fn storage_plan(&self, registry: u64) -> Result<StoragePlan> {
+        let api = Api::load()?;
+        let (info, when) = select(&api, registry)?;
+        super::storage::plan(info, when)
+    }
     fn prepare(&self, capture: Capture, budget: &Budget) -> Result<PreparedExport> {
         if capture.generation == 0 {
             return Err(Error::Invalid);
@@ -243,11 +250,16 @@ impl ExporterProvider for Provider {
         let (info, when) = select(&api, capture.registry)?;
         let snapshot = inspect(&api, info, when, capture.generation)?;
         capture.validate(&snapshot.device)?;
-        crate::policy::admit(&snapshot.device)?;
+        let disk = snapshot
+            .device
+            .is_storage()
+            .then(|| super::storage::inspect(&snapshot.info, snapshot.arrival))
+            .transpose()?;
+        crate::policy::admit(&snapshot.device, disk.is_some())?;
         let device = snapshot.device.clone();
         let budget_clone = budget.clone();
         let backend = exporter::Backend::new(device.clone(), budget, move || {
-            Native::open(Arc::clone(&api), snapshot, budget_clone)
+            Native::open(Arc::clone(&api), snapshot, disk, budget_clone)
         })?;
         Ok(PreparedExport {
             device,
@@ -256,6 +268,6 @@ impl ExporterProvider for Provider {
         })
     }
     fn guidance(&self, _: bool) -> &'static str {
-        "Windows export requires the UsbDk capture driver and the KnightBus broker. Capture is temporary; the original driver returns on release. Storage and multiple-configuration devices are not supported."
+        "Windows export requires the UsbDk capture driver and the KnightBus broker. Capture is temporary; the original driver returns on release. Storage requires a single offline disk. Multiple configurations are unsupported."
     }
 }

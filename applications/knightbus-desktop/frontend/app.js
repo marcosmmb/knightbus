@@ -908,7 +908,7 @@ $("share").addEventListener("submit", (event) => {
         );
     if (shareInspection.storage && !$("storage-unmounted").checked)
         return error(
-            "Unmount all volumes on this storage device, then confirm before sharing.",
+            "Unmount all volumes and confirm before sharing. On Windows, also take the disk offline.",
         );
     act("Device access allowed", async () => {
         if (
