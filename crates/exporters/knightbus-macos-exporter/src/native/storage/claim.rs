@@ -173,27 +173,14 @@ impl StorageClaim {
         Ok(claim)
     }
 }
-pub(super) fn single_disk(media: &[Media]) -> Result<()> {
-    validate_layout(media)?;
-    // A bridge with multiple LUNs must not unmount additional drives.
-    if media.iter().filter(|m| whole_disk_name(&m.name)).count() != 1 {
-        return Err(Error::Unsupported);
-    }
-    Ok(())
-}
-
-fn validate_layout(media: &[Media]) -> Result<()> {
-    let whole: Vec<_> = media.iter().filter(|m| whole_disk_name(&m.name)).collect();
-    if whole.is_empty() {
-        return Err(Error::NotFound);
-    }
+pub(super) fn validate_layout(media: &[Media]) -> Result<()> {
+    let disk =
+        knightbus_core::platform::single_disk(media.iter().filter(|m| whole_disk_name(&m.name)))?;
     for entry in media {
         if APFS_CONTENT
             .iter()
             .any(|content| entry.content.eq_ignore_ascii_case(content))
-            || !whole
-                .iter()
-                .any(|disk| member_name(&entry.name, &disk.name))
+            || !member_name(&entry.name, &disk.name)
         {
             return Err(Error::Unsupported);
         }
@@ -292,33 +279,6 @@ impl Drop for StorageClaim {
 mod tests {
     use super::*;
     #[test]
-    fn managed_unmount_rejects_containers_other_disks_and_multiple_luns() {
-        let disk = Media {
-            name: "disk4".into(),
-            registry: 42,
-            content: "GUID_partition_scheme".into(),
-        };
-        let mut volume = Media {
-            name: "disk4s1".into(),
-            registry: 43,
-            content: "Microsoft Basic Data".into(),
-        };
-        assert_eq!(single_disk(&[disk.clone(), volume.clone()]), Ok(()));
-        volume.content = APFS_CONTENT[0].to_ascii_lowercase();
-        assert_eq!(
-            single_disk(&[disk.clone(), volume.clone()]),
-            Err(Error::Unsupported)
-        );
-        volume.content.clear();
-        for name in ["disk40s1", "disk5"] {
-            volume.name = name.into();
-            assert_eq!(
-                single_disk(&[disk.clone(), volume.clone()]),
-                Err(Error::Unsupported)
-            );
-        }
-    }
-    #[test]
     fn reused_bsd_names_do_not_claim_a_replacement_incarnation() {
         let media = [Media {
             name: "disk4".into(),
@@ -357,16 +317,18 @@ mod tests {
             content: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7".into(),
         };
         assert_eq!(validate_layout(&[whole.clone(), partition.clone()]), Ok(()));
-        partition.content = APFS_CONTENT[0].into();
+        partition.content = APFS_CONTENT[0].to_ascii_lowercase();
         assert_eq!(
             validate_layout(&[whole.clone(), partition.clone()]),
             Err(Error::Unsupported)
         );
         partition.content.clear();
-        partition.name = "disk5s1".into();
-        assert_eq!(
-            validate_layout(&[whole, partition]),
-            Err(Error::Unsupported)
-        );
+        for invalid in ["disk5s1", "disk40s1", "disk5"] {
+            partition.name = invalid.into();
+            assert_eq!(
+                validate_layout(&[whole.clone(), partition.clone()]),
+                Err(Error::Unsupported)
+            );
+        }
     }
 }

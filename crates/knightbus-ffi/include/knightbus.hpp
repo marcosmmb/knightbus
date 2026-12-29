@@ -328,8 +328,8 @@ public:
     }
 
     /** @brief Bind an optional one-time approval to the exact live storage registry.
-     * Pass zero unless the user has explicitly authorized clean unmount and sharing
-     * with this peer. Never save this approval or reuse it for a new session.
+     * Pass zero unless the user authorized sharing with this peer and any
+     * required clean unmount. Never save approval or reuse it for another session.
      */
     std::string prepare_export(const std::vector<selection>& devices, const cancellation& cancelled = {},
                                uint64_t storage_registry = 0) {

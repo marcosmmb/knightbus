@@ -57,7 +57,7 @@ pub(crate) fn io_error(error: std::io::Error) -> Error {
         _ => Error::Unavailable,
     }
 }
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .map_err(io_error)?
@@ -69,7 +69,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn attribute(path: &Path, name: &str) -> Result<String> {
+pub(crate) fn attribute(path: &Path, name: &str) -> Result<String> {
     String::from_utf8(read(&path.join(name), MAX_ATTRIBUTE)?).map_err(|_| Error::Invalid)
 }
 fn number(path: &Path, name: &str, radix: u32) -> Result<u16> {

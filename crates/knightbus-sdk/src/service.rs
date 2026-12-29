@@ -388,7 +388,8 @@ impl Service {
                     process_id: knightbus_broker::client::owner_pid(),
                     // Direct providers enforce OS access when a device is claimed.
                     capture_ready: capture_ready()
-                        || (self.embedded && knightbus_platform::exporter().is_some()),
+                        || (knightbus_platform::exporter().is_some()
+                            && (self.embedded || knightbus_platform::broker_exporter().is_none())),
                     storage_consent_ready: capture_ready() && self.app_context,
                     driver: self.driver,
                     role,

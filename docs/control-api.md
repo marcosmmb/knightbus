@@ -260,9 +260,10 @@ and run transcript/domain-separation, wrong-PIN, malformed-proof, source-binding
 and cross-version enrollment tests. Keep an exact version after that review.
 
 Host status includes `process_id` for waiting for complete service exit,
-`capture_ready` for macOS administrator capture, and an optional Windows `driver`
-preflight (`missing`, `staged`, or `unavailable`). Driver preflight queries an
-read-only SetupAPI information set; it never creates a controller. The `staged`
+`capture_ready` for an available capture backend, and an optional Windows `driver`
+preflight (`missing`, `staged`, or `unavailable`). Capture still requires access
+to the selected device. Driver preflight queries a read-only SetupAPI
+information set without creating a controller. The `staged`
 value means a USB/IP UDE controller is present, not successful device attachment. Restart the
 service after changing driver packages. Physical host inventory excludes USB hubs
 and billboard devices; raw CLI enumeration remains available for inspection.
@@ -444,33 +445,39 @@ app or retries denied operations with different privileges.
    are synchronous. Never reenter the session from a callback. Destruction joins
    the worker and releases the session.
 
-### One-session storage approval on macOS
+### One-session storage approval
 
-Storage stays ineligible for ordinary forwarding. For an unselectable inventory
-entry, call `session.storage_candidate(registry)` to check for a supported USB
-disk. This read-only check grants no access. Show the current drive and paired
-host to the user and ask before **each** stream. Explain that all volumes on
-that drive will be unmounted and that losing the stream during a write can
-corrupt data. Keep the approval in memory only.
+The same SDK calls work on all exporters. Ordinary device selection excludes
+mass storage, including storage interfaces on composite devices. For an
+unselectable entry, call `session.storage_candidate(registry)` to check whether
+the current drive qualifies for a separate approval. This read-only check grants
+no access. Only one physical disk can be approved per session.
 
-Pass the approved live registry ID as the last argument of `share` alongside
-the matching device selection. The default is zero. Only one physical disk is
-supported. For C callers, use `inspect_storage` with a decimal `registry`
-string, then supply that string as the optional `storage_registry` field of
-`prepare`. The same rules apply to `prepare_export` and `start_export`.
+Show the live drive and the intended host to the user. Ask before **each**
+stream and explain that local access will stop and that losing the connection
+during a write can corrupt data. Keep approval in memory only. Pass the approved
+registry ID as the last argument to `share` alongside the matching device
+selection. Omit it or pass zero for ordinary sharing. The same rules apply to
+`prepare_export` and `start_export`. C callers use `inspect_storage` with a
+decimal `registry` string and supply that string as the optional
+`storage_registry` field of `prepare`.
 
-The exchange callback must verify the intended host accepts the drive. Only
-after the authenticated exchange succeeds does the SDK request foreground
-privacy access and run `diskutil unmountDisk` with a unique partition UUID.
-Mounted drives without such an identifier must be cleanly unmounted by the
-user first. The SDK never forces a busy volume offline. Replacements, multiple disks on one bridge and
-synthesized APFS layouts are refused. Native attachment independently checks
-closed media under a mount guard. Failed setup can leave volumes unmounted.
+The exchange callback must verify that the authenticated host accepts storage.
+The SDK checks the selected USB device and disk again after the exchange,
+before granting access. A failed start consumes the approval. Refresh the
+inventory and request fresh approval to retry. KnightBus never forces a busy
+volume offline.
+
+| Exporting system | Local preparation |
+| --- | --- |
+| Linux | Cleanly unmount all partitions before selection. The exporting account needs access to the USB device and read access to the whole block device. The kernel must expose `diskseq` and allow an exclusive open. |
+| Windows | Put the disk offline before selection. Only a single direct disk child with a verified offline state is supported. Removing a drive letter is insufficient. KnightBus never changes the disk's online state. |
+| macOS | The SDK requests privacy access after authentication and can request a clean unmount using a unique partition UUID. Unmount manually first if that identifier is unavailable. Synthesized APFS layouts are unsupported. |
 
 Before ending a stream, eject the disk on the importing computer and wait
 for confirmation. Closing an SDK session revokes access but cannot flush
 another operating system's filesystem. A lost connection is an unexpected
-removal. After release, remount the drive locally if needed.
+removal. After release or failed setup, bring the drive online or remount it locally if needed.
 
 ### Lower-level managed session calls
 

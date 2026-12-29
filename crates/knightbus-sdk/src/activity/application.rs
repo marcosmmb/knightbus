@@ -100,7 +100,16 @@ pub struct InventoryItem {
     pub selectable: bool,
 }
 
-fn inspect(registry: String, call: &mut dyn FnMut(Command, u64) -> Result<Reply>) -> Result<bool> {
+fn storage_plan(registry: &str) -> Result<platform::StoragePlan> {
+    knightbus_platform::exporter()
+        .ok_or(Error::Unsupported)?
+        .storage_plan(crate::config::number(registry)?)
+}
+
+fn is_storage(
+    registry: String,
+    call: &mut dyn FnMut(Command, u64) -> Result<Reply>,
+) -> Result<bool> {
     let Reply::Inspection(device) = call(
         Command::Host(host::Request::Inspect { registry }),
         MAX_TIMEOUT_MS,
@@ -108,7 +117,7 @@ fn inspect(registry: String, call: &mut dyn FnMut(Command, u64) -> Result<Reply>
     else {
         return Err(Error::Invalid);
     };
-    Ok(!storage(&device))
+    Ok(device.is_storage())
 }
 
 fn devices(call: &mut dyn FnMut(Command, u64) -> Result<Reply>) -> Result<Vec<host::Physical>> {
@@ -173,8 +182,9 @@ impl Application {
                 next.insert(key, entry);
                 entry.1
             } else {
-                match inspect(device.registry.clone(), call) {
-                    Ok(value) => {
+                match is_storage(device.registry.clone(), call) {
+                    Ok(storage) => {
+                        let value = !storage;
                         next.insert(key, (Instant::now(), value));
                         value
                     }
@@ -268,14 +278,13 @@ impl Application {
                     return Err(Error::Cancelled);
                 }
                 self.inspections.retain(|(_, id), _| *id != registry);
-                json!(inspect(registry, call)?)
+                json!(!is_storage(registry, call)?)
             }
             Operation::InspectStorage { registry } if self.role == Role::Inventory => {
-                let id = crate::config::number(&registry)?;
                 if cancelled() {
                     return Err(Error::Cancelled);
                 }
-                json!(native::storage_candidate(id) && !inspect(registry, call)?)
+                json!(is_storage(registry.clone(), call)? && storage_plan(&registry).is_ok())
             }
             Operation::Prepare {
                 devices,
@@ -284,11 +293,9 @@ impl Application {
                 self.selected = None;
                 activity.prepared = None;
                 let checked = preflight(Some(&devices), storage_registry.as_deref(), &mut ctx)?;
-                if let Some(registry) = &storage_registry
-                    && !native::storage_candidate(crate::config::number(registry)?)
-                {
-                    return Err(Error::Unsupported);
-                }
+                let storage = storage_registry
+                    .map(|registry| storage_plan(&registry).map(|plan| (registry, plan)))
+                    .transpose()?;
                 if self.direct {
                     for device in &checked.physical {
                         if cancelled() {
@@ -302,7 +309,7 @@ impl Application {
                 }
                 activity.prepared = Some(Prepared {
                     inspected: checked.inspected,
-                    storage_registry,
+                    storage,
                 });
                 self.selected = Some(devices);
                 json!(checked.identity)

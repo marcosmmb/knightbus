@@ -63,8 +63,10 @@ it does not mean an OS-owned interface can be captured. `NotFound` means that
 exact physical generation is absent. A descriptor access or later native claim
 failure is distinct from absence. Select by the displayed generation, never by
 VID/PID alone. Do not capture a keyboard, mounted storage, or another device in
-active use. Storage capture additionally requires cleanly unmounting every volume
-and setting `storage_unmounted=true`.
+active use. Before setting `storage_unmounted=true`, cleanly unmount every
+volume and [prepare the disk for the exporting system](control-api.md#one-session-storage-approval).
+Windows also requires taking the disk offline. Eject the disk on the receiving
+computer before disconnecting.
 
 Create a separate identity directory on each machine:
 

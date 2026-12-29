@@ -1,5 +1,6 @@
 //! Pure admission and native-result validation, also tested off Windows.
 use knightbus_core::{Device, Error, Result, usbip::status};
+#[cfg(test)]
 use knightbus_usb as usb;
 
 // USBD_STATUS codes from the Windows USB driver ABI. Keep transport statuses separate.
@@ -30,20 +31,12 @@ pub(crate) fn length(actual: u64, capacity: usize) -> Result<usize> {
     }
     Ok(actual)
 }
-pub(crate) fn admit(device: &Device) -> Result<()> {
+pub(crate) fn admit(device: &Device, verified_disk: bool) -> Result<()> {
     crate::CAPABILITIES.device(device)?;
     if device.configurations.len() != 1 || device.wire.configuration == 0 {
         return Err(Error::Unsupported);
     }
-    // Consent alone cannot prove that Windows volumes are safely dismounted.
-    // Reject every storage interface until volume-to-USB verification exists.
-    if device.wire.class == usb::CLASS_MASS_STORAGE
-        || device
-            .configurations
-            .iter()
-            .flat_map(|c| &c.interfaces)
-            .any(|i| i.class.class == usb::CLASS_MASS_STORAGE)
-    {
+    if device.is_storage() != verified_disk {
         return Err(Error::Unsupported);
     }
     Ok(())
@@ -257,24 +250,24 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn storage_is_rejected_in_device_and_composite_interface_classes() {
-        assert!(admit(&device(0, 3)).is_ok());
-        assert_eq!(
-            admit(&device(usb::CLASS_MASS_STORAGE, 3)),
-            Err(Error::Unsupported)
-        );
-        assert_eq!(
-            admit(&device(0, usb::CLASS_MASS_STORAGE)),
-            Err(Error::Unsupported)
-        );
+    fn storage_requires_verified_disk_in_device_and_composite_interface_classes() {
+        assert!(admit(&device(0, 3), false).is_ok());
+        assert!(admit(&device(0, 3), true).is_err());
+        for storage in [
+            device(usb::CLASS_MASS_STORAGE, 3),
+            device(0, usb::CLASS_MASS_STORAGE),
+        ] {
+            assert_eq!(admit(&storage, false), Err(Error::Unsupported));
+            assert_eq!(admit(&storage, true), Ok(()));
+        }
     }
     #[test]
     fn unsupported_configurations_are_rejected_before_capture() {
         let mut d = device(0, 3);
         d.wire.configurations = 2;
-        assert_eq!(admit(&d), Err(Error::Unsupported));
+        assert_eq!(admit(&d, false), Err(Error::Unsupported));
         d.wire.configurations = 1;
         d.wire.configuration = 0;
-        assert_eq!(admit(&d), Err(Error::Unsupported));
+        assert_eq!(admit(&d, false), Err(Error::Unsupported));
     }
 }

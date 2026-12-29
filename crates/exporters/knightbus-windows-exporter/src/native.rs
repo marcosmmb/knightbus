@@ -1,6 +1,7 @@
 //! Exclusive UsbDk capture with overlapped request owners retained until retirement.
 mod api;
 mod provider;
+mod storage;
 use crate::{CAPABILITIES, SLOTS, policy};
 use api::{Api, Kind};
 use knightbus_core::{
@@ -321,8 +322,13 @@ pub struct Native {
     _credit: MemoryReservation,
 }
 impl Native {
-    fn open(api: Arc<Api>, snapshot: Snapshot, budget: Budget) -> Result<Self> {
-        policy::admit(&snapshot.device)?;
+    fn open(
+        api: Arc<Api>,
+        snapshot: Snapshot,
+        disk: Option<storage::Disk>,
+        budget: Budget,
+    ) -> Result<Self> {
+        policy::admit(&snapshot.device, disk.is_some())?;
         if provider::arrival(&snapshot.info)? != snapshot.arrival
             || !api::unique_identity(&api.devices()?, &snapshot.info)
         {
@@ -330,6 +336,10 @@ impl Native {
         }
         let credit =
             budget.reserve_memory(NATIVE_OWNER_BYTES + snapshot.device.storage_bytes()?)?;
+        // Keep the verified offline disk handle through the UsbDk handoff.
+        let _claim = disk
+            .map(|d| d.claim(&snapshot.info, snapshot.arrival))
+            .transpose()?;
         // SAFETY: exact selected native identity; this call temporarily detaches its local driver.
         let handle = unsafe { (api.start)(&snapshot.info.id) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {

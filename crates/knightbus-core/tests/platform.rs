@@ -57,3 +57,68 @@ fn storage_consent_does_not_allow_zero_capture_generation() {
     };
     assert_eq!(capture.validate(&device()), Err(Error::Invalid));
 }
+
+#[test]
+fn single_drive_policy_rejects_missing_and_ambiguous_media() {
+    use platform::single_disk;
+    assert_eq!(single_disk::<u64>([]), Err(Error::NotFound));
+    assert_eq!(single_disk([42]), Ok(42));
+    assert_eq!(single_disk([42, 43]), Err(Error::Unsupported));
+}
+
+#[test]
+fn storage_preparation_requires_the_same_media_before_and_after() {
+    use platform::StoragePlan;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    for (initial, after, result) in [
+        (1, 1, Ok(())),
+        (2, 1, Err(Error::State)),
+        (1, 2, Err(Error::State)),
+    ] {
+        let changed = Arc::new(AtomicBool::new(false));
+        let observed = changed.clone();
+        let prepared = changed.clone();
+        let plan = StoragePlan::new(
+            1,
+            move || {
+                Ok(if observed.load(Ordering::Relaxed) {
+                    after
+                } else {
+                    initial
+                })
+            },
+            move |_, _| {
+                prepared.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        assert!(!changed.load(Ordering::Relaxed));
+        assert_eq!(plan.apply(&|| false), result);
+        assert_eq!(changed.load(Ordering::Relaxed), initial == 1);
+    }
+}
+
+#[test]
+fn cancellation_during_media_discovery_prevents_unmount() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = cancelled.clone();
+    let plan = platform::StoragePlan::new(
+        1,
+        move || {
+            flag.store(true, Ordering::Relaxed);
+            Ok(1)
+        },
+        |_, _| panic!("cancelled disk must not be prepared"),
+    );
+    assert_eq!(
+        plan.apply(&|| cancelled.load(Ordering::Relaxed)),
+        Err(Error::Cancelled)
+    );
+}

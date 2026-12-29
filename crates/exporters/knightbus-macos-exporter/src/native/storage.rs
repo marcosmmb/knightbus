@@ -9,23 +9,28 @@ struct Media {
     content: String,
 }
 
-/// Validate an external USB drive without opening or unmounting any volume.
-pub fn storage_candidate(registry: u64) -> Result<()> {
+/// Snapshot the USB media without opening or unmounting any volume.
+pub(super) fn plan(registry: u64) -> Result<knightbus_core::platform::StoragePlan> {
     let id = storage_identity(registry)?;
     let media = media_records(id, false)?;
-    claim::single_disk(&media)?;
-    if media_records(id, true).is_err() {
-        unmount_target(&media)?;
+    claim::validate_layout(&media)?;
+    match media_records(id, true) {
+        Ok(closed) if closed == media => {}
+        Ok(_) => return Err(Error::State),
+        Err(Error::Denied) => {
+            unmount_target(&media)?;
+        }
+        Err(error) => return Err(error),
     }
-    Ok(())
+    Ok(knightbus_core::platform::StoragePlan::new(
+        media,
+        move || media_records(id, false),
+        move |before, cancelled| unmount(id, before, cancelled),
+    ))
 }
 
-/// Request foreground privacy consent, then ask Disk Arbitration to unmount.
-/// A denial, busy volume or replaced device aborts setup before any grant.
-pub fn unmount_storage(registry: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
-    let id = storage_identity(registry)?;
-    let before = media_records(id, false)?;
-    claim::single_disk(&before)?;
+fn unmount(id: Identity, before: &[Media], cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let registry = id.registry_id;
     request_storage_consent(registry)?;
     if cancelled() {
         return Err(Error::Cancelled);
@@ -37,7 +42,7 @@ pub fn unmount_storage(registry: u64, cancelled: &dyn Fn() -> bool) -> Result<()
         Ok(now) if now == before => Ok(()),
         Ok(_) => Err(Error::State),
         Err(Error::Denied) => {
-            let uuid = unmount_target(&before)?;
+            let uuid = unmount_target(before)?;
             if cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -202,7 +207,7 @@ fn media_records(id: Identity, require_closed: bool) -> Result<Vec<Media>> {
         return Err(Error::Unavailable);
     }
     let iterator = Service(iterator);
-    let mut names = Vec::new();
+    let mut names: Vec<Media> = Vec::new();
     for _ in 0..MAX_MEDIA_ENTRIES {
         // SAFETY: The retained iterator stays live; Service owns each returned reference.
         let media = Service(unsafe { IOIteratorNext(iterator.0) });
@@ -214,6 +219,7 @@ fn media_records(id: Identity, require_closed: bool) -> Result<Vec<Media>> {
             return if names.is_empty() {
                 Err(Error::NotFound)
             } else {
+                names.sort_by_key(|entry| entry.registry);
                 Ok(names)
             };
         }

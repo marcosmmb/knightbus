@@ -282,7 +282,7 @@ pub struct Status {
     /// Host process, used to wait for complete service shutdown.
     #[serde(default)]
     pub process_id: u32,
-    /// macOS service has the privileges needed for explicit device capture.
+    /// A capture backend is available. Device-specific access is checked at acquisition.
     #[serde(default)]
     pub capture_ready: bool,
     /// The desktop helper was started in the app's user session for privacy consent.

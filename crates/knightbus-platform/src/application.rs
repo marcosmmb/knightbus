@@ -78,30 +78,6 @@ pub fn needs_service(importing: bool, privileged: bool) -> Result<bool> {
     }
 }
 
-/// Only advertise storage where the platform verifies the physical media,
-/// can unmount without force, and holds a mount exclusion during capture.
-pub fn storage_candidate(registry: u64) -> bool {
-    #[cfg(target_os = "macos")]
-    return knightbus_macos_exporter::native::storage_candidate(registry).is_ok();
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = registry;
-        false
-    }
-}
-
-/// Exercise one explicit approval in the foreground application, even when a
-/// privileged service will perform the subsequent native claim.
-pub fn unmount_storage(registry: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    return knightbus_macos_exporter::native::unmount_storage(registry, cancelled);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (registry, cancelled);
-        Err(Error::Unsupported)
-    }
-}
-
 /// Request any native interactive permission required for direct capture.
 pub fn authorize_capture(registry: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
