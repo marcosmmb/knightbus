@@ -60,8 +60,8 @@ and OS permissions; see the [adapter limits](docs/architecture.md#native-adapter
 
 Choose a version from [GitHub Releases](https://github.com/marcosmmb/knightbus/releases).
 Download the service for your platform and add the desktop manager if desired.
-On Ubuntu 24.04 x64, the desktop comes as a `.deb` and connects to the service
-running under your account. Developers can download the SDK separately. Check the signing status and
+On Ubuntu 22.04 and 24.04 x64, the desktop comes as a `.deb` and connects to
+the service running under your account. Developers can download the SDK separately. Check the signing status and
 [installation guide](docs/releases.md) first. Ad-hoc macOS builds cannot install
 the privileged USB service. See [standalone operation](docs/standalone.md) for
 the daemon and CLI.

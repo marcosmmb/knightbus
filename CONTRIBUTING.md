@@ -19,7 +19,7 @@ Bug reports should include the OS, device and steps to reproduce the problem.
 Install Rust and native build tools: Xcode Command Line Tools on macOS, Visual
 Studio C++ Build Tools on Windows, or a C/C++ toolchain on Linux. The repository
 pins Rust 1.88.0. The desktop app uses macOS's system webview, WebView2 on
-Windows and WebKitGTK on Linux. For native builds on Ubuntu 24.04, install
+Windows and WebKitGTK on Linux. For builds on updated Ubuntu 22.04 or 24.04, install
 `pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev`.
 Building the desktop Debian package also requires `dpkg-dev desktop-file-utils`.
 The Linux release smoke test uses `dbus-daemon xvfb xauth xdotool iproute2`.

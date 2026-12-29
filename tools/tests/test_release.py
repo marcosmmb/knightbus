@@ -149,7 +149,13 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue((directory/'include/knightbus.hpp').is_file())
             self.assertFalse((directory/'knightbusd').exists())
             self.assertFalse((directory/'driver').exists())
-            self.assertEqual({p.name for p in (directory/'lib').iterdir()},{'libknightbus.so','libknightbus.a'})
+            self.assertEqual({p.name for p in (directory/'lib').iterdir()}, {*names, 'pkgconfig'})
+            metadata = (directory / 'lib/pkgconfig/knightbus.pc').read_text()
+            self.assertIn('prefix=${pcfiledir}/../..', metadata)
+            self.assertIn(f'Version: {release.VERSION}-1234567', metadata)
+            self.assertIn('Libs: -L${libdir} -lknightbus', metadata)
+            self.assertIn('Cflags: -I${includedir}', metadata)
+            self.assertNotIn(str(root), metadata)
 
     def test_linux_desktop_stages_only_the_verified_manager(self):
         with tempfile.TemporaryDirectory() as temporary:
