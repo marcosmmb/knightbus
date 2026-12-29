@@ -6,6 +6,7 @@ import shutil
 import zipfile
 
 import release
+import linux_desktop
 
 # The public filenames stay stable across versions. The Rust triple identifies
 # the compiler and architecture that produced a package.
@@ -15,6 +16,7 @@ PLATFORMS = {
     "x86_64-pc-windows-msvc": ("windows", "x64"),
     "x86_64-unknown-linux-gnu": ("linux", "x64"),
 }
+COMPONENTS = ("sdk", "service", "desktop")
 INDEX = "release.json"
 CHECKSUMS = "SHA256SUMS"
 
@@ -31,13 +33,9 @@ def signing_policy():
             "linux": "unsigned"}
 
 
-def components(target):
-    return ("sdk", "service") if PLATFORMS[target][0] == "linux" else ("sdk", "service", "desktop")
-
-
 def filename(target, component):
     system, arch = PLATFORMS[target]
-    suffix = {"macos": "dmg", "windows": "exe"}[system] if component == "desktop" else "zip"
+    suffix = {"macos": "dmg", "windows": "exe", "linux": "deb"}[system] if component == "desktop" else "zip"
     return f"knightbus-{component}-{system}-{arch}.{suffix}"
 
 
@@ -51,7 +49,7 @@ def stage(packages, target, identity=None, profile=None):
     destination = packages / "downloads"
     destination.mkdir()
     records = []
-    for component in components(target):
+    for component in COMPONENTS:
         payload = packages / component
         metadata = json.loads((payload / INDEX).read_text())
         asset = destination / filename(target, component)
@@ -60,6 +58,8 @@ def stage(packages, target, identity=None, profile=None):
             if (packages / f"{archive.name}.sha256").read_text().strip() != f"{digest(archive)}  {archive.name}":
                 raise ValueError(f"Archive checksum mismatch for {component}")
             shutil.copyfile(archive, asset)
+        elif asset.suffix == ".deb":
+            shutil.copyfile(payload / linux_desktop.INSTALLER, asset)
         elif asset.suffix == ".exe":
             shutil.copyfile(payload / "KnightBus-Desktop-Setup-x64.exe", asset)
         else:
@@ -82,7 +82,7 @@ def assemble(inputs, destination, repository, tag, commit, signing, official=Tru
     for target, (system, arch) in PLATFORMS.items():
         directory = inputs / f"knightbus-{target}"
         records = json.loads((directory / "packages.json").read_text())
-        expected = {filename(target, c): c for c in components(target)}
+        expected = {filename(target, c): c for c in COMPONENTS}
         if (sorted(r["name"] for r in records) != sorted(expected)
                 or {p.name for p in directory.iterdir()} != set(expected) | {"packages.json"}):
             raise ValueError(f"Unexpected asset list for {target}")

@@ -21,6 +21,7 @@ import tempfile
 import zipfile
 
 import package
+import linux_desktop
 from release_arch import check_architecture
 from release_inventory import inventory, json_write
 
@@ -112,8 +113,6 @@ def checksums(directory):
 
 
 def validate(args, system, target):
-    if args.component == "desktop" and system == "Linux":
-        raise ValueError("Linux desktop distribution is not validated; use SDK or service")
     if args.output.exists() or Path(str(args.output) + ".zip").exists():
         raise ValueError("Output exists; use a new versioned output path")
     if bool(args.sign) != bool(args.team_id):
@@ -184,6 +183,21 @@ def stage(args, system, directory, target):
         shutil.copytree(ROOT / "crates/knightbus-ffi/include", directory / "include")
         shutil.copytree(ROOT / "crates/knightbus-ffi/examples", directory / "examples")
         version = sdk_version(release / names[0])
+        if system == "Linux":
+            # Keep an extracted SDK relocatable, including under a packaging prefix.
+            pkgconfig = directory / "lib/pkgconfig"
+            pkgconfig.mkdir()
+            (pkgconfig / "knightbus.pc").write_text(
+                "prefix=${pcfiledir}/../..\n"
+                "libdir=${prefix}/lib\n"
+                "includedir=${prefix}/include\n\n"
+                "Name: KnightBus\n"
+                "Description: KnightBus USB forwarding SDK\n"
+                f"Version: {version.removeprefix('v')}\n"
+                "Libs: -L${libdir} -lknightbus\n"
+                "Cflags: -I${includedir}\n",
+                encoding="utf-8",
+            )
         if system == "Darwin":
             # Applications must find their bundled SDK through their own rpath.
             run("install_name_tool", "-id", "@rpath/libknightbus.dylib", str(directory / "lib" / names[0]))
@@ -220,8 +234,9 @@ def stage(args, system, directory, target):
             (contents / "Info.plist").write_bytes(plistlib.dumps(info))
             executables.append(directory / "KnightBus.app")
         else:
-            shutil.copy2(release / "knightbus-desktop.exe", directory)
-            executables.append(directory / "knightbus-desktop.exe")
+            binary = "knightbus-desktop" + suffix
+            shutil.copy2(release / binary, directory)
+            executables.append(directory / binary)
     # Inspect each native application before signing or embedding it in NSIS.
     # The installer bootstrap itself runs under WOW64 on x64 Windows.
     if args.component != "sdk":
@@ -340,6 +355,8 @@ def main():
         sign(args, system, paths)
         if system == "Windows" and desktop:
             desktop_installer(args, directory, version, env)
+        if system == "Linux" and desktop:
+            linux_desktop.build(directory, version, epoch)
         if args.notary_profile:
             notary_archive = Path(temporary) / "notary.zip"
             run("ditto", "-c", "-k", "--keepParent", str(directory), str(notary_archive))

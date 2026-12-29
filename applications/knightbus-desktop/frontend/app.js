@@ -40,7 +40,7 @@ let contacts = {},
 const actions = [];
 let serviceFailure = "";
 let startupFailure = "";
-let localEndpoint = "";
+let platform = "";
 let backgroundRefresh = null;
 let observationRevision = 0;
 let observationSequence = 0;
@@ -494,9 +494,7 @@ function drawDevices() {
             () =>
                 act("Device connection requested", async () => {
                     if (status.driver === "missing")
-                        throw new Error(
-                            "The USB/IP driver is missing on this computer. Run the KnightBus installer again before using remote devices.",
-                        );
+                        throw new Error($("driver-message").textContent);
                     await control("attach", d.key.id, d.key.generation);
                     selectTab("tab-computers");
                 }),
@@ -643,9 +641,11 @@ async function refresh(includeInventory = false) {
             !status.importer ||
             !["missing", "unavailable"].includes(status.driver);
         $("driver-message").textContent =
-            status.driver === "missing"
-                ? "The USB/IP driver is missing. Run the KnightBus installer again to install it, then restart Windows if requested."
-                : "KnightBus could not find a working USB/IP controller. Run the KnightBus installer again and check the controller in Device Manager.";
+            platform === "windows"
+                ? status.driver === "missing"
+                    ? "The USB/IP driver is missing. Run the KnightBus installer again to install it, then restart Windows if requested."
+                    : "KnightBus could not find a working USB/IP controller. Run the KnightBus installer again and check the controller in Device Manager."
+                : status.guidance;
         if (includeInventory || status.role !== "importer") {
             try {
                 inventory = (await control("list")).devices;
@@ -908,12 +908,13 @@ $("share").addEventListener("submit", (event) => {
         );
     if (shareInspection.storage && !$("storage-unmounted").checked)
         return error(
-            "Eject all volumes on this storage device in Finder, then confirm that they are unmounted before sharing.",
+            "Unmount all volumes on this storage device, then confirm before sharing.",
         );
     act("Device access allowed", async () => {
         if (
-            status.capture_ready === false ||
-            status.storage_consent_ready === false
+            platform === "macos" &&
+            (status.capture_ready === false ||
+                status.storage_consent_ready === false)
         ) {
             notice(
                 "macOS authorization is required. Setup restarts the service and clears prepared sharing settings. Paired computers are retained; active devices must be disconnected first.",
@@ -1397,7 +1398,6 @@ $("start-service").addEventListener("click", async () => {
     $("error").hidden = true;
     try {
         await backgroundRefresh;
-        if (localEndpoint) $("endpoint").value = localEndpoint;
         const result = await invoke("start_service");
         $("endpoint").value = result.endpoint;
         epoch = null;
@@ -1539,7 +1539,9 @@ try {
     $("computer-name").placeholder = defaults.name || "";
     $("local-address").placeholder = defaults.address || "";
     $("listen-address").placeholder = effective("local-address") || "0.0.0.0";
-    localEndpoint = defaults.localEndpoint || "";
+    platform = defaults.platform;
+    $("linux-guide").hidden = platform !== "linux";
+    $("setup-guide").hidden = platform === "linux";
     $("endpoint").value =
         typeof preferences.endpoint === "string" && preferences.endpoint
             ? preferences.endpoint

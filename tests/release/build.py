@@ -45,7 +45,7 @@ def main():
                           "--timestamp-url", os.environ["WINDOWS_TIMESTAMP_URL"]])
         else:
             flags.append("--allow-unsigned")
-    for component in release_assets.components(target):
+    for component in release_assets.COMPONENTS:
         subprocess.run([sys.executable, str(ROOT / "tools/release.py"), "--component", component,
                         "--target-dir", str(args.target_dir), "--output", str(args.output / component),
                         *flags], check=True, cwd=ROOT)

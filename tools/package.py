@@ -65,8 +65,8 @@ def main():
     if output.exists():
         parser.error("Output already exists; select a new directory to preserve prior artifacts")
     system = platform.system()
-    if system not in ("Darwin", "Windows"):
-        parser.error("Native packages currently support macOS and Windows")
+    if system not in ("Darwin", "Windows", "Linux"):
+        parser.error("Native packages currently support macOS, Windows and Linux")
     if system == "Windows" and platform.machine().lower() not in ("amd64", "x86_64"):
         parser.error("The pinned signed USB/IP driver supports Windows x64 only")
     if bool(args.sign) != bool(args.team_id) or (args.notary_profile and not args.sign):
@@ -147,6 +147,8 @@ def main():
         sign(output / "KnightBus.app")
         for name in ("knightbus", "knightbusd", "knightbus-launcher"):
             sign(output / name)
+    elif system == "Linux":
+        shutil.copy2(release / "knightbus-desktop", output)
     else:
         shutil.copy2(release / "knightbus-desktop.exe", output / "knightbus-desktop.exe")
         for name in ("knightbus.exe", "knightbusd.exe", "knightbus-desktop.exe"):
@@ -162,7 +164,8 @@ def main():
         run("ditto", "-c", "-k", "--keepParent", str(output), str(archive))
         run("xcrun", "notarytool", "submit", str(archive), "--keychain-profile", args.notary_profile, "--wait")
         run("xcrun", "stapler", "staple", str(output / "KnightBus.app"))
-    for source in ("LICENSE", "tools/install/INSTALL.md", "docs/standalone.md", "docs/architecture.md"):
+    guide = "docs/releases.md" if system == "Linux" else "tools/install/INSTALL.md"
+    for source in ("LICENSE", guide, "docs/standalone.md", "docs/architecture.md"):
         shutil.copy2(ROOT / source, output)
     def checksums():
         records = []

@@ -27,7 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          # Keep all Linux packages on the Ubuntu 22.04 glibc baseline.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
@@ -47,6 +48,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.13'
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: bash tools/install/linux-desktop-ci.sh
       - name: Packaging regressions
         run: python -m unittest discover -s tools/tests -v
       - name: Configure Developer ID and notarization
@@ -70,6 +74,9 @@ jobs:
           WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING }}
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
         run: python tests/release/build.py --expected-target "${{ matrix.target }}" --output "${{ runner.temp }}/knightbus-packages" ${{ inputs.commit && '--release-version' || '' }}
+      - name: Verify Linux SDK discovery and C ABI
+        if: runner.os == 'Linux'
+        run: python tests/release/linux_sdk.py "$RUNNER_TEMP/knightbus-packages/downloads/knightbus-sdk-linux-x64.zip"
       - name: Test native release packages
         run: python tests/release/run.py --packages "${{ runner.temp }}/knightbus-packages"
       - name: Upload tested downloads
@@ -106,6 +113,12 @@ jobs:
           path: ${{ runner.temp }}/inputs
       - name: Test complete download set without publishing
         run: python3 tools/publish_release.py --inputs "$RUNNER_TEMP/inputs" --output "$RUNNER_TEMP/dist"
+      - name: Test the same Linux SDK on Ubuntu 24.04
+        run: python3 tests/release/linux_sdk.py "$RUNNER_TEMP/dist/knightbus-sdk-linux-x64.zip"
+      - name: Check desktop package dependencies on Ubuntu 24.04
+        run: |
+          sudo apt-get update
+          apt-get --simulate install "$RUNNER_TEMP/dist/knightbus-desktop-linux-x64.deb"
   soak:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -114,7 +127,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Build SDK and headless service
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: bash tools/install/linux-desktop-ci.sh
+      - name: Build Linux packages
         run: python3 tests/release/build.py --output "${{ runner.temp }}/knightbus-packages"
       - name: Sustained authenticated control lifecycle soak
         run: python3 tests/release/run.py --packages "${{ runner.temp }}/knightbus-packages" --seconds 1800 --report "${{ runner.temp }}/soak.json"

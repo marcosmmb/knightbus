@@ -100,13 +100,20 @@
 </dialog>
 <dialog id="share-dialog" aria-labelledby="share-title">
   <div class="dialog-heading"><h2 id="share-title">Share device</h2><button class="icon-button" data-close="share-dialog" aria-label="Close sharing">×</button></div><p id="share-device"></p>
-  <form id="share"><label>Computer<select id="share-peer" required></select></label><p>This computer can access the device and its data. The device may become unavailable locally while in use.</p><div id="storage-confirmation" hidden><p>Eject all volumes on this device in Finder before sharing to avoid data loss.</p><label class="check"><input id="storage-unmounted" type="checkbox">All volumes on this device are cleanly unmounted.</label></div><button data-exporter>Share device</button><p id="share-message" role="status"></p></form>
+  <form id="share"><label>Computer<select id="share-peer" required></select></label><p>This computer can access the device and its data. The device may become unavailable locally while in use.</p><div id="storage-confirmation" hidden><p>Unmount all volumes on this device before sharing to avoid data loss.</p><label class="check"><input id="storage-unmounted" type="checkbox">All volumes on this device are cleanly unmounted.</label></div><button data-exporter>Share device</button><p id="share-message" role="status"></p></form>
 </dialog>
 <dialog id="service-guide" aria-labelledby="guide-title">
   <div class="dialog-heading"><h2 id="guide-title">Service setup</h2><button class="icon-button" data-close="service-guide" aria-label="Close setup help">×</button></div>
   <p>KnightBus uses a background process named <code>knightbusd</code> to handle devices. The app connects to that process.</p>
+  <div id="linux-guide" hidden>
+    <p>Install the matching Linux service package and link its <code>knightbus.service</code> user unit. Choose <strong>Start local service</strong> or run <code>systemctl --user start knightbus.service</code>. For a manually started service, choose its socket in Connection settings.</p>
+    <p>Run KnightBus as your regular user. Sharing requires access to the selected USB device and may detach local drivers. Remote devices need the <code>vhci_hcd</code> kernel module and access to its attach and detach controls.</p>
+    <p>Closing this window exits the app and leaves sharing active. Reopen KnightBus to manage devices or choose <strong>Quit KnightBus</strong> to stop the service.</p>
+  </div>
+  <div id="setup-guide">
   <ol><li>Choose <strong>Start local service</strong> to restart the installed service, or run the bundled account service. macOS may ask for administrator approval.</li><li>If the companion is missing, reinstall the complete KnightBus package. On macOS it belongs inside KnightBus.app; on Windows keep knightbusd.exe next to the app.</li><li>For an existing system service, use <strong>Connection settings</strong> to check its endpoint, then retry. Use its installer to repair permissions or mismatched versions.</li></ol>
   <p>The first Share device action on macOS offers administrator setup for USB capture. Windows USB import requires the USB/IP driver included with the KnightBus installer.</p>
+  </div>
 </dialog>
 <dialog id="inspection-dialog" aria-labelledby="inspection-title"><div class="dialog-heading"><h2 id="inspection-title">Device details</h2><button class="icon-button" data-close="inspection-dialog" aria-label="Close device details">×</button></div><pre id="inspection"></pre></dialog>
 <dialog id="consent" aria-labelledby="consent-title"><h2 id="consent-title">Confirm action</h2><p id="consent-message"></p><form method="dialog"><button value="cancel" class="secondary" autofocus>Cancel</button><button value="confirm">Confirm</button></form></dialog>
