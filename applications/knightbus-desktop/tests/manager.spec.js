@@ -1,12 +1,12 @@
 import {test,expect} from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 const PEER = 'a'.repeat(64);
-async function fixture(page,role='exporter') {
-  await page.addInitScript(({role,peer}) => {
+async function fixture(page,role='exporter',platform='macos') {
+  await page.addInitScript(({role,peer,platform}) => {
     window.fixture = {role,peer,peers:[peer],online:true,epoch:'9007199254740993',calls:[],devices:[{key:{id:'9007199254740995',generation:'18446744073709551615'},busy:false,shared:false,vendor:1133,product:49685,speed:2,class:0}],sessions:[],deny:false};
     window.__TAURI__ = {core:{invoke:async (command,args) => {
       const f=window.fixture;
-      if(command==='defaults') return {version:'v0.1.0-512514d',endpoint:'/test/control',localEndpoint:'/test/local-control',name:'Test Mac',address:'192.168.1.42'};
+      if(command==='defaults') return {platform,version:'v0.1.0-512514d',endpoint:'/test/control',name:'Test Mac',address:'192.168.1.42'};
       if(command==='quit_service') { f.quitCalls=(f.quitCalls||0)+1; if(f.quitFailure) throw f.quitFailure; f.quit=true; return; }
       if(command==='enable_capture') { f.captureCalls=(f.captureCalls||0)+1; if(f.captureFailure) throw f.captureFailure; f.captureReady=true; f.consentReady=true; f.role='idle'; return '/test/control'; }
       if(command==='start_service') {
@@ -19,7 +19,7 @@ async function fixture(page,role='exporter') {
       const req=args.request; f.calls.push(req);
       if(req.kind==='host') {
         const r=req.value;
-        if(r.operation==='status') return {host:{value:{fingerprint:peer,certificate:'cafe',peers:f.peers,exporter:role!=='importer',importer:role!=='exporter',discovery:f.discovery!==false,pin_pairing:f.pinSupport!==false,capture_ready:f.captureReady,storage_consent_ready:f.consentReady,driver:f.driver,role:f.role,selection:'Selected backend',guidance:'Capture permission is untested.'}}};
+        if(r.operation==='status') return {host:{value:{fingerprint:peer,certificate:'cafe',peers:f.peers,exporter:role!=='importer',importer:role!=='exporter',discovery:f.discovery!==false,pin_pairing:f.pinSupport!==false,capture_ready:f.captureReady,storage_consent_ready:f.consentReady,driver:f.driver,role:f.role,selection:'Selected backend',guidance:f.guidance||'Capture permission is untested.'}}};
         if(r.operation==='pairing_start') { f.pinProgress={state:'waiting',expires_in:120,attempts_left:5}; return {host:{value:{pin:'123456',address:'192.168.1.42:45678',expires_in:120}}}; }
         if(r.operation==='pairing_join') { f.pinProgress={state:'connecting'}; return {text:'done'}; }
         if(r.operation==='pairing_cancel') { f.pinProgress={state:'idle'}; return {text:'done'}; }
@@ -50,7 +50,7 @@ async function fixture(page,role='exporter') {
       if(op==='detach') {f.sessions[0].state='Closed';return {text:'done'};}
       return {text:'done'};
     }}};
-  },{role,peer:PEER});
+  },{role,peer:PEER,platform});
   await page.goto('/');
   await expect(page.getByRole('button',{name:'Add a computer'})).toBeEnabled();
 }
@@ -454,8 +454,44 @@ test('full quit requires confirmation and failed cleanup keeps the app open', as
   await page.getByRole('button',{name:'Confirm',exact:true}).click();
   await expect.poll(()=>page.evaluate(()=>fixture.quit)).toBe(true);
 });
+test('Linux service recovery preserves the socket and explains user unit setup',async({page})=>{
+  await fixture(page,'idle','linux');
+  await page.evaluate(()=>{fixture.online=false;fixture.startFailure='Link the KnightBus user unit.';});
+  await settings(page);
+  await page.getByRole('button',{name:'Reconnect service'}).click();
+  await page.getByRole('button',{name:'Start local service',exact:true}).click();
+  await expect(page.locator('#service-message')).toContainText('Link the KnightBus user unit');
+  await expect(page.locator('#endpoint')).toHaveValue('/test/control');
+  await page.getByRole('button',{name:'Setup help'}).click();
+  await expect(page.locator('#linux-guide')).toBeVisible();
+  await expect(page.locator('#linux-guide')).toContainText('systemctl --user start knightbus.service');
+  await expect(page.locator('#setup-guide')).toBeHidden();
+});
+
+test('Linux reports kernel prerequisites and blocks attach with a missing controller', async({page}) => {
+  await fixture(page,'importer','linux');
+  await page.evaluate(()=>{fixture.driver='missing';fixture.guidance='Load vhci_hcd before using remote devices.';});
+  await page.getByRole('button',{name:'Refresh remote devices'}).click();
+  await expect(page.locator('#driver-setup')).toContainText('vhci_hcd');
+  await page.getByRole('button',{name:'Use device',exact:true}).click();
+  await expect(page.getByRole('alert')).toContainText('vhci_hcd');
+  expect(await page.evaluate(()=>fixture.calls.some(c=>c.kind==='control'&&c.value[0]==='attach'))).toBe(false);
+});
+test('Linux sharing keeps unmount consent and bypasses Mac helper installation', async({page}) => {
+  await fixture(page,'idle','linux');
+  await page.evaluate(()=>{fixture.captureReady=false;fixture.consentReady=false;fixture.storage=true;});
+  await page.getByRole('button',{name:'Refresh local devices'}).click();
+  await share(page);
+  await expect(page.getByRole('alert')).toContainText('Unmount all volumes');
+  expect(await page.evaluate(()=>fixture.calls.some(c=>c.value.operation==='export'))).toBe(false);
+  await page.getByRole('button',{name:'Close error'}).click();
+  await page.locator('#storage-unmounted').check();
+  await page.getByRole('button',{name:'Share device',exact:true}).click();
+  await expect.poll(()=>page.evaluate(()=>fixture.calls.some(c=>c.value.operation==='export'&&c.value.storage_unmounted))).toBe(true);
+  expect(await page.evaluate(()=>fixture.captureCalls||0)).toBe(0);
+});
 test('missing Windows driver is explained before any remote capture', async({page}) => {
-  await fixture(page,'importer');
+  await fixture(page,'importer','windows');
   await page.evaluate(()=>fixture.driver='missing');
   await page.getByRole('button',{name:'Refresh remote devices'}).click();
   await expect(page.locator('#driver-setup')).toContainText('driver is missing');
@@ -617,7 +653,7 @@ test('storage consent is visible and required before sharing',async({page})=>{
   await expect(page.locator('#storage-confirmation')).toBeVisible();
   await expect(page.locator('#share-message')).toBeEmpty();
   await page.getByRole('button',{name:'Share device',exact:true}).click();
-  await expect(page.locator('#error-message')).toContainText('Eject all volumes');
+  await expect(page.locator('#error-message')).toContainText('Unmount all volumes');
   expect(await page.evaluate(()=>fixture.calls.some(c=>c.value.operation==='export'))).toBe(false);
   await page.locator('#storage-unmounted').check();
   await page.getByRole('button',{name:'Share device',exact:true}).click();

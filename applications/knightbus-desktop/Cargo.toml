@@ -16,6 +16,11 @@ custom-protocol = ["tauri/custom-protocol"]
 knightbus-sdk = { path = "../../crates/knightbus-sdk" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+tauri = "=2.11.6"
+
+# A Linux desktop need not provide a system tray. Closing its last window
+# exits only the UI, leaving the independently owned service running.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 tauri = { version = "=2.11.6", features = ["tray-icon"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

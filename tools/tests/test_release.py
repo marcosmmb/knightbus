@@ -157,6 +157,30 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn('Cflags: -I${includedir}', metadata)
             self.assertNotIn(str(root), metadata)
 
+    def test_linux_desktop_stages_only_the_verified_manager(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binaries = root / 'target/release'
+            binaries.mkdir(parents=True)
+            for name in ('knightbus-desktop', 'knightbusd', 'knightbus'):
+                (binaries / name).write_bytes(b'ELF fixture')
+            payload = root / 'payload'
+            payload.mkdir()
+            target = 'x86_64-unknown-linux-gnu'
+            args = argparse.Namespace(target_dir=root / 'target', component='desktop', release_version=False)
+            version = 'v' + release.VERSION + '-1234567'
+            with patch.object(release.package, 'product_version', return_value=version), patch.object(
+                    release, 'check_architecture') as inspect:
+                release.stage(args, 'Linux', payload, target)
+            inspect.assert_called_once_with(payload / 'knightbus-desktop', target)
+            self.assertEqual([p.name for p in payload.glob('knightbus*')], ['knightbus-desktop'])
+
+    def test_debian_version_distinguishes_prereleases_and_development_builds(self):
+        version = release.linux_desktop.debian_version
+        self.assertEqual(version('v1.2.3'), '1.2.3')
+        self.assertEqual(version('v1.2.3-rc.2'), '1.2.3~rc.2')
+        self.assertEqual(version('v1.2.3-rc.2-1234567'), '1.2.3~rc.2~1234567')
+
     def test_desktop_staging_has_no_shared_service_or_driver(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);binaries=root/'target/release';binaries.mkdir(parents=True)

@@ -15,8 +15,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
+use tauri::Manager;
+#[cfg(not(target_os = "linux"))]
 use tauri::{
-    Emitter, Manager,
+    Emitter,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
 };
@@ -250,18 +252,14 @@ fn fingerprint(peer: core::PeerId) -> String {
 }
 #[tauri::command]
 async fn defaults(app: tauri::AppHandle) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
-    let endpoint = SYSTEM_ENDPOINT;
-    #[cfg(windows)]
-    let endpoint = r"\\.\pipe\knightbus-control";
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let endpoint = "/run/knightbus/control";
     let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
+        let endpoint =
+            knightbus_sdk::service_endpoint().unwrap_or_else(|_| companion::endpoint(&directory));
         json!({
             "version": core::VERSION,
+            "platform": std::env::consts::OS,
             "endpoint": endpoint,
-            "localEndpoint": companion::endpoint(&directory),
             "name": computer::name(),
             "address": computer::address(),
         })
@@ -279,7 +277,7 @@ fn main() {
     if let Err(error) = knightbus_sdk::macos::IdentityTransfer::cleanup_stale() {
         eprintln!("Installation snapshot cleanup failed: {error}");
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(State::default())
         .manage(companion::Launcher::default())
         .invoke_handler(tauri::generate_handler![
@@ -288,7 +286,9 @@ fn main() {
             companion::start_service,
             shutdown::quit_service,
             capture::enable_capture
-        ])
+        ]);
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Open KnightBus", true, None::<&str>)?;
             let quit = MenuItem::with_id(
@@ -333,7 +333,8 @@ fn main() {
                 api.prevent_close();
                 let _ = window.hide();
             }
-        })
+        });
+    builder
         .run(tauri::generate_context!())
         .expect("Could not start KnightBus desktop");
 }

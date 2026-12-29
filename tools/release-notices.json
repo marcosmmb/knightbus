@@ -102,5 +102,23 @@
       "madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-APACHE.txt": "0c9a5f6fe28e27015e12506ffe58c9e007cead169af9670ec15c1df0d14e4f2a",
       "madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-ZLIB.txt": "fced3e7fedc235fa83ed0108b0df74d86b435d06436356f46917a903cbadd80a"
     }
+  },
+  {
+    "packages": [
+      "dlopen2@0.8.2",
+      "dlopen2_derive@0.4.3"
+    ],
+    "files": {
+      "OpenByteDev/dlopen2/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE": "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+    }
+  },
+  {
+    "packages": [
+      "libappindicator-sys@0.9.0"
+    ],
+    "files": {
+      "tauri-apps/libappindicator-rs/eafd1e3682a1247f595410266091e9684021cb6f/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "tauri-apps/libappindicator-rs/eafd1e3682a1247f595410266091e9684021cb6f/LICENSE-MIT": "eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b"
+    }
   }
 ]
